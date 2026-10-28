@@ -80,13 +80,37 @@
 //!   (`WorkCounts::host_imports_remapped`). The lock is a leaf: nothing else is locked, and no buffer, pages hold or
 //!   deallocator is dropped, while it is held (the imports noted are weak), so the call may be
 //!   made from any thread, a deallocator's among them.
+//! - **LOCAL (Atlas): a remap over imports that follow their address.** On a driver whose pointer
+//!   imports follow their address (`DriverFact::PointerImportsFollowTheirAddress`), an import of
+//!   the pointer reads the pages mapped there at each submission, the new ones from a remap on, as
+//!   an import made after it would. There a reported remap keeps a memory whose every live
+//!   import is by pointer ([`HostAliases::remapped_keeping`]): a later buffer over the same bytes
+//!   joins its key and lies in its import, one `VkDeviceMemory` again, where it would otherwise
+//!   import the same pages anew. A memory with an import of dma-bufs (which keeps its pages)
+//!   still ends.
+//! - **LOCAL (Atlas): two imports of the same pages.** Each import is a `VkDeviceMemory` of its
+//!   own, mapped at a GPU address of its own, and on ANV (Mesa 26.2.4, the Arrow Lake iGPU) a
+//!   barrier from a pass's color writes through one to a read through another of the same pages
+//!   left about 2% of the texels stale within one submission: those still in the GPU's L3 under
+//!   the writer's address. A barrier whose access types hold `MEMORY_WRITE` on either side
+//!   (ANV's full flush, the tile cache's among it) read them all fresh; one that adds
+//!   `MEMORY_READ` to the reads (every cache invalidated) did not (`surface_aliases`, a texture
+//!   rendered in place, `host_rt.rs`). So each placement notes the import its key lies in, and a
+//!   use added for a key of another import (another range met, or a key of its range in another
+//!   import: one made after a remap, a heap's own buffer, another memory class) takes
+//!   `MEMORY_WRITE` among the access types of its reads and of its writes ([`apart`]): a barrier
+//!   between it and any use of the key it is added for carries it. Uses of keys in one import (a
+//!   joined buffer's, a rebound one's) take nothing. Its cost is that full flush in the barriers
+//!   of the keys over pages another import holds, their barriers within one import too (both
+//!   take the added uses).
 
 use super::buffer::HostImport;
 use super::device::lock;
 use super::key_hash::KeyMap;
 use super::memory::MemoryClass;
 use super::resource::ResourceKey;
-use super::tracker::{Use, UseRange};
+use super::tracker::{Access, Use, UseRange};
+use ash::vk;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -279,6 +303,13 @@ impl<I> HostAliases<I> {
         }
     }
 
+    /// LOCAL (Atlas): [`remapped_keeping`](Self::remapped_keeping), keeping no memory (the
+    /// tests' form, upstream's call).
+    #[cfg(test)]
+    pub(super) fn remapped(&self, start: u64, end: u64, unit: u64) -> usize {
+        self.remapped_keeping(start, end, unit, |_| false)
+    }
+
     /// The caller replaced the pages under the host addresses `start..end`
     /// (`Device::host_range_remapped`): every live buffer made over memory with a byte among
     /// them leaves it, as a rebound buffer does ([`HostAliases::leave`]), keeping its pages, its
@@ -292,16 +323,40 @@ impl<I> HostAliases<I> {
     /// have a page among those `start..end` covers, rounded out to `unit` bytes, the import's
     /// unit: the imports whose pages the replacement touches, which a driver's import by pointer
     /// takes anew at its next submission (`WorkCounts::host_imports_remapped`).
-    pub(super) fn remapped(&self, start: u64, end: u64, unit: u64) -> usize {
+    ///
+    /// LOCAL (Atlas): but a memory each of whose live imports `keeps` (an import of the pointer
+    /// on a driver whose pointer imports follow their address, which reads the pages the remap
+    /// put there: the module docs) stays, so a later buffer over its bytes joins it and lies in
+    /// its import. A memory with no live import ends.
+    pub(super) fn remapped_keeping(
+        &self,
+        start: u64,
+        end: u64,
+        unit: u64,
+        keeps: impl Fn(&I) -> bool,
+    ) -> usize {
         if start >= end
             || (self.noted.load(Ordering::Relaxed) == 0 && self.placed.load(Ordering::Relaxed) == 0)
         {
             return 0;
         }
+        // The imports looked at, dropped once the lock is let go: an import's last hold dropped
+        // under it would free it, and run deallocators, under the leaf lock.
+        let mut looked: Vec<Arc<I>> = Vec::new();
         let mut inner = lock(&self.inner);
-        let ended: Vec<(u64, u64)> = inner.memories.overlapping(start, end).collect();
-        for memory in ended {
-            inner.memories.remove(memory);
+        let overlapping: Vec<(u64, u64)> = inner.memories.overlapping(start, end).collect();
+        for memory in overlapping {
+            let kept = inner.memories.get(memory).is_some_and(|noted| {
+                let live: Vec<Arc<I>> = (noted.imports.iter())
+                    .filter_map(|(_, import)| import.upgrade())
+                    .collect();
+                let kept = !live.is_empty() && live.iter().all(|import| keeps(import));
+                looked.extend(live);
+                kept
+            });
+            if !kept {
+                inner.memories.remove(memory);
+            }
         }
         self.noted.store(inner.memories.len(), Ordering::Relaxed);
         // An import's pages are its bytes rounded out to the unit: one has a page the remap
@@ -309,7 +364,10 @@ impl<I> HostAliases<I> {
         let unit = unit.max(1);
         let from = start - start % unit;
         let to = end.div_ceil(unit).saturating_mul(unit);
-        inner.placements.ranges.overlapping(from, to).count()
+        let touched = inner.placements.ranges.overlapping(from, to).count();
+        drop(inner);
+        drop(looked);
+        touched
     }
 
     /// Whether the bytes `start..end`, rounded out to `unit` bytes, the import's unit, lie within
@@ -355,11 +413,12 @@ impl<I> HostAliases<I> {
     /// The buffer of `key` (a no-copy buffer, or a no-copy heap's own buffer, whose uses are of
     /// bytes counted from its first) lies over the host bytes `at` (its first byte's address and
     /// its length) from now on, made or rebound there, and no longer where it lay before
-    /// ([`Placements`]).
-    pub(super) fn place(&self, key: ResourceKey, at: (u64, u64)) {
+    /// ([`Placements`]). LOCAL (Atlas): in the import `import` names (its address; 0 for one not
+    /// known, which no other import is taken to be: the module docs).
+    pub(super) fn place(&self, key: ResourceKey, at: (u64, u64), import: u64) {
         let mut inner = lock(&self.inner);
         inner.placements.unplace(key);
-        inner.placements.place(key, at);
+        inner.placements.place(key, at, import);
         self.crowded
             .store(inner.placements.crowded(), Ordering::Relaxed);
         (self.placed).store(inner.placements.ranges.len(), Ordering::Relaxed);
@@ -425,6 +484,12 @@ impl<I> HostAliases<I> {
     }
 }
 
+/// LOCAL (Atlas): the note of `import` in the placements: its address, which no other live
+/// import shares (the module docs).
+pub(super) fn import_note<I>(import: &Arc<I>) -> u64 {
+    Arc::as_ptr(import) as usize as u64
+}
+
 /// One live buffer less over the memory `over` names: the memory is forgotten with its last,
 /// unless a remap ended it already.
 fn release<I>(memories: &mut Memories<Memory<I>>, over: Over) {
@@ -461,13 +526,15 @@ pub(super) fn augmented(
     // buffer) takes the uses of every byte the key lies over: a render pass's write through one
     // import of a surface's pages is ordered before a read through another import of them (the
     // `surface_aliases` lane's surface made after a remap), as a byte use is. It orders more than
-    // the texels need, never less. Asked once a call, at its first image use.
+    // the texels need, never less. Asked once a call, at its first image use: while the switch
+    // is on, and once any such texture was made in place (its image keeps its form when the
+    // switch goes off).
     let mut images = None;
     let whole = 0..u64::MAX;
     for used in uses {
         let bytes = match &used.range {
             UseRange::Bytes(bytes) => bytes,
-            UseRange::Image { .. } if *images.get_or_insert_with(crate::host_rt::switched) => {
+            UseRange::Image { .. } if *images.get_or_insert_with(crate::host_rt::orders_images) => {
                 &whole
             }
             UseRange::Image { .. } => continue,
@@ -481,27 +548,57 @@ pub(super) fn augmented(
                 UseRange::Image { .. } => UseRange::Bytes(whole.clone()),
                 range => range.clone(),
             };
-            add(Use {
-                key,
-                range,
-                ..used.clone()
-            });
+            // LOCAL (Atlas): a buffer that joined a memory lies in its import but where two
+            // were made over it at once (the module docs): one placed in another import than
+            // the memory's key's is apart.
+            let other = placements.is_some_and(|placements| placements.apart(used.key, key));
+            add(apart(
+                Use {
+                    key,
+                    range,
+                    ..used.clone()
+                },
+                other,
+            ));
         }
         let Some(placements) = placements else {
             continue;
         };
-        placements.sharing(used.key, bytes, |key, range| {
+        placements.sharing(used.key, bytes, |key, range, other| {
             // The memory's key carries the same bytes already.
             if Some(key) != joined || range != *bytes {
-                add(Use {
-                    key,
-                    range: UseRange::Bytes(range),
-                    ..used.clone()
-                });
+                add(apart(
+                    Use {
+                        key,
+                        range: UseRange::Bytes(range),
+                        ..used.clone()
+                    },
+                    other,
+                ));
             }
         });
     }
     !all.is_empty()
+}
+
+/// LOCAL (Atlas): `used`, a use added for a key of another import of the same pages where
+/// `other` (the module docs), with `MEMORY_WRITE` among the access types of its reads and of its
+/// writes: a barrier between it and any use of the key it is added for then carries
+/// `MEMORY_WRITE` on its side, which ANV takes as its full flush, so a write through one import
+/// is in the pages before a read through the other. Its stages stay its own (`MEMORY_WRITE` is
+/// valid in every stage), and a barrier inside a render pass keeps to its subpass's dependency,
+/// which masks the access types (`render_target.rs`).
+fn apart(mut used: Use<ResourceKey>, other: bool) -> Use<ResourceKey> {
+    if !other {
+        return used;
+    }
+    let strong = |side: Access| match side.is_empty() {
+        true => side,
+        false => Access::new(side.stages, side.access | vk::AccessFlags2::MEMORY_WRITE),
+    };
+    used.read = strong(used.read);
+    used.write = strong(used.write);
+    used
 }
 
 /// The bytes each buffer over host pages lies over now, by key, and the ranges of bytes some key
@@ -509,8 +606,10 @@ pub(super) fn augmented(
 /// there (the module docs).
 #[derive(Default)]
 pub(super) struct Placements {
-    /// Each placed key's bytes: their first byte's host address and their length.
-    at: KeyMap<ResourceKey, (u64, u64)>,
+    /// Each placed key's bytes: their first byte's host address and their length; LOCAL
+    /// (Atlas): and the import it lies in ([`import_note`]; 0: not known, apart from every
+    /// other).
+    at: KeyMap<ResourceKey, ((u64, u64), u64)>,
     /// Each range of bytes some key lies over, by its first byte's address and its length.
     ranges: Memories<Placed>,
     /// How many ranges are crowded ([`Placed::crowded`]).
@@ -527,9 +626,13 @@ struct Placed {
     keys: usize,
     /// Whether its key lies over it still.
     first: bool,
+    /// LOCAL (Atlas): the import its key lies in, kept once the key went: the key's uses still
+    /// recorded lie there, and hold the import, whose address no other import takes meanwhile.
+    import: u64,
     /// The other ranges that meet it (share a byte with it), each with its key (a range's key
-    /// is its own while it lives), in the order the lookup by address finds them ([`seat`]).
-    meets: Vec<((u64, u64), ResourceKey)>,
+    /// is its own while it lives) and LOCAL (Atlas) that key's import, in the order the lookup by
+    /// address finds them ([`seat`]).
+    meets: Vec<((u64, u64), ResourceKey, u64)>,
 }
 
 impl Placed {
@@ -539,23 +642,33 @@ impl Placed {
         self.keys > 1 || !self.first || !self.meets.is_empty()
     }
 
-    /// The range over `at`, whose key is `key`, meets it from now on.
-    fn meet(&mut self, at: (u64, u64), key: ResourceKey) {
+    /// The range over `at`, whose key is `key`, in `import`, meets it from now on.
+    fn meet(&mut self, at: (u64, u64), key: ResourceKey, import: u64) {
         let index = self
             .meets
-            .partition_point(|&(other, _)| seat(other) < seat(at));
-        self.meets.insert(index, (at, key));
+            .partition_point(|&(other, _, _)| seat(other) < seat(at));
+        self.meets.insert(index, (at, key, import));
     }
 
     /// The range over `at` meets it no longer.
     fn part(&mut self, at: (u64, u64)) {
         let index = self
             .meets
-            .partition_point(|&(other, _)| seat(other) < seat(at));
-        if self.meets.get(index).is_some_and(|&(other, _)| other == at) {
+            .partition_point(|&(other, _, _)| seat(other) < seat(at));
+        if self
+            .meets
+            .get(index)
+            .is_some_and(|&(other, _, _)| other == at)
+        {
             self.meets.remove(index);
         }
     }
+}
+
+/// LOCAL (Atlas): whether two imports, as placements note them (0: not known), are apart:
+/// either not known, or two.
+fn imports_apart(a: u64, b: u64) -> bool {
+    a == 0 || b == 0 || a != b
 }
 
 /// Where the lookup by address finds the range over `at` among others ([`Memories::candidates`]):
@@ -570,12 +683,13 @@ impl Placements {
         self.crowded > 0
     }
 
-    /// Place `key`, lying over no bytes, over `at`.
-    pub(super) fn place(&mut self, key: ResourceKey, at: (u64, u64)) {
+    /// Place `key`, lying over no bytes, over `at`, in the import `import` names (LOCAL
+    /// (Atlas)).
+    pub(super) fn place(&mut self, key: ResourceKey, at: (u64, u64), import: u64) {
         if at.1 == 0 {
             return;
         }
-        self.at.insert(key, at);
+        self.at.insert(key, (at, import));
         if let Some(range) = self.ranges.get_mut(at) {
             let was = range.crowded();
             range.keys += 1;
@@ -588,15 +702,16 @@ impl Placements {
         for other in met {
             if let Some(range) = self.ranges.get_mut(other) {
                 let was = range.crowded();
-                range.meet(at, key);
+                range.meet(at, key, import);
                 self.crowded += usize::from(!was && range.crowded());
-                meets.push((other, range.key));
+                meets.push((other, range.key, range.import));
             }
         }
         let range = Placed {
             key,
             keys: 1,
             first: true,
+            import,
             meets,
         };
         self.crowded += usize::from(range.crowded());
@@ -605,7 +720,7 @@ impl Placements {
 
     /// `key` lies over no bytes from now on.
     pub(super) fn unplace(&mut self, key: ResourceKey) {
-        let Some(at) = self.at.remove(&key) else {
+        let Some((at, _)) = self.at.remove(&key) else {
             return;
         };
         let Some(range) = self.ranges.get_mut(at) else {
@@ -625,7 +740,7 @@ impl Placements {
         let Some(gone) = self.ranges.remove(at) else {
             return;
         };
-        for (other, _) in gone.meets {
+        for (other, _, _) in gone.meets {
             if let Some(range) = self.ranges.get_mut(other) {
                 let was = range.crowded();
                 range.part(at);
@@ -634,10 +749,20 @@ impl Placements {
         }
     }
 
+    /// LOCAL (Atlas): whether the placed keys `a` and `b` lie in two imports, or either in one not
+    /// known (the module docs); `false` where either is not placed.
+    pub(super) fn apart(&self, a: ResourceKey, b: ResourceKey) -> bool {
+        match (self.at.get(&a), self.at.get(&b)) {
+            (Some(&(_, a)), Some(&(_, b))) => imports_apart(a, b),
+            _ => false,
+        }
+    }
+
     /// For a use of `bytes` of `key` (counted from its first byte), each other key those bytes
     /// share, and the bytes of it they are (counted from its range's first byte), to `each`: its
     /// own range's key where another, and each other range's the bytes meet, clipped to it, in
-    /// the order the lookup by address finds them. The ranges the bytes may meet are those that
+    /// the order the lookup by address finds them; LOCAL (Atlas): and whether that key lies in
+    /// another import than `key` ([`imports_apart`]). The ranges the bytes may meet are those that
     /// meet the key's own range, which it keeps: they are read from there while no more than the
     /// classes of length the lookup by address visits (a range query each, where a kept range is
     /// a comparison); a use of a range met by more, as one over many others' bytes is, looks up
@@ -646,9 +771,9 @@ impl Placements {
         &self,
         key: ResourceKey,
         bytes: &std::ops::Range<u64>,
-        mut each: impl FnMut(ResourceKey, std::ops::Range<u64>),
+        mut each: impl FnMut(ResourceKey, std::ops::Range<u64>, bool),
     ) {
-        let Some(&at) = self.at.get(&key) else {
+        let Some(&(at, import)) = self.at.get(&key) else {
             return;
         };
         let Some(own) = self.ranges.get(at) else {
@@ -658,7 +783,7 @@ impl Placements {
             return;
         }
         if own.key != key {
-            each(own.key, bytes.clone());
+            each(own.key, bytes.clone(), imports_apart(import, own.import));
         }
         if own.meets.is_empty() {
             return;
@@ -666,16 +791,20 @@ impl Placements {
         // The host bytes the use covers, within the key's own.
         let start = at.0.saturating_add(bytes.start.min(at.1));
         let end = at.0.saturating_add(bytes.end.min(at.1));
-        let mut clipped = |other: (u64, u64), key: ResourceKey| {
+        let mut clipped = |other: (u64, u64), key: ResourceKey, theirs: u64| {
             let from = start.max(other.0);
             let to = end.min(other.0.saturating_add(other.1));
             if from < to {
-                each(key, from - other.0..to - other.0);
+                each(
+                    key,
+                    from - other.0..to - other.0,
+                    imports_apart(import, theirs),
+                );
             }
         };
         if own.meets.len() <= self.ranges.held_classes() {
-            for &(other, key) in &own.meets {
-                clipped(other, key);
+            for &(other, key, theirs) in &own.meets {
+                clipped(other, key, theirs);
             }
             return;
         }
@@ -685,7 +814,7 @@ impl Placements {
                 continue;
             }
             if let Some(range) = self.ranges.get(other) {
-                clipped(other, range.key);
+                clipped(other, range.key, range.import);
             }
         }
     }

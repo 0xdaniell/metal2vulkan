@@ -2226,6 +2226,7 @@ impl Device {
                                 match made {
                                     Ok((image, pitched)) => {
                                         if !checking {
+                                            crate::host_rt::note_made();
                                             let counts = &self.shared().counts;
                                             counts.host_texture_in_place(class, pitched);
                                             if tried.usage.contains(

@@ -28,7 +28,12 @@
 //! the first lived ([`Arrival::AfterRemap`]). Neither joins the first, as joining keeps to the
 //! memory a buffer was made over; the runtime orders their uses by the bytes each lies over now
 //! (`host_aliases.rs`'s placements), so their reads are fresh wherever one buffer's would be, two
-//! queues in submission order included.
+//! queues in submission order included. LOCAL (Atlas): the one made after a remap imports the
+//! pages anew, a second `VkDeviceMemory` of them (on a driver whose pointer imports follow their
+//! address it joins the first and lies in its import instead), and its uses through that import
+//! carry `MEMORY_WRITE`, so their barriers flush what a pass wrote through the other: on ANV a
+//! pass's color writes in place (`host_rt_in_place`) read about 2% stale in one command buffer
+//! without it.
 //!
 //! The consumer's conversion of a two-plane YCbCr surface reads the second import as a plain
 //! buffer: the guest writes the surface through a texture over the first import, and the consumer's
@@ -169,7 +174,8 @@ enum Arrival {
     /// Made over other pages, then rebound to the surface's: it joins nothing.
     Rebound,
     /// Made over them after the program reported their range remapped while the first lived
-    /// (with no remap made): it joins nothing, and imports them anew.
+    /// (with no remap made): it joins nothing, and imports them anew (LOCAL (Atlas): on a driver
+    /// whose pointer imports follow their address it joins the first instead).
     AfterRemap,
 }
 

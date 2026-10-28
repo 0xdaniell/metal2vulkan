@@ -147,6 +147,9 @@ fn a_buffer_over_the_bytes_another_covers_lies_in_its_import() {
 /// The host page of the tests that name none of their own: an import's unit.
 const PAGE: u64 = 0x1000;
 
+/// LOCAL (Atlas): the import the tests that name none place every key in: one import.
+const ONE: u64 = 1;
+
 /// A reported remap counts the ranges placed buffers lie over that have a page among its bytes
 /// rounded out to the import's unit, with or without memories noted: none for bytes beside
 /// them, one for a byte of a page one lies on, and none at all with nothing placed.
@@ -155,11 +158,11 @@ fn a_reported_remap_counts_the_placed_ranges_it_touches() {
     let aliases = Aliases::default();
     assert_eq!(aliases.remapped(0, u64::MAX, PAGE), 0, "nothing placed");
     let (first, second, third) = (ResourceKey::new(), ResourceKey::new(), ResourceKey::new());
-    aliases.place(first, (0x40000, 0x8000));
+    aliases.place(first, (0x40000, 0x8000), ONE);
     // A second key over the same bytes: one range, one import.
-    aliases.place(second, (0x40000, 0x8000));
+    aliases.place(second, (0x40000, 0x8000), ONE);
     // Bytes in the middle of a page past the first range's.
-    aliases.place(third, (0x50010, 0x20));
+    aliases.place(third, (0x50010, 0x20), ONE);
     assert_eq!(
         aliases.remapped(0x30000, 0x40000, PAGE),
         0,
@@ -425,9 +428,9 @@ fn keys_over_one_range_share_the_first_placed_there() {
     let aliases = Aliases::default();
     let (first, second, third) = (ResourceKey::new(), ResourceKey::new(), ResourceKey::new());
     let surface = (0x7f00_0000_0000, 0x7e_9000);
-    aliases.place(first, surface);
+    aliases.place(first, surface, ONE);
     assert_eq!(aliases.augment(&[write(first, 0..0x7e_9000)]), None);
-    aliases.place(second, surface);
+    aliases.place(second, surface, ONE);
     assert_eq!(aliases.of(second), None, "joined nothing");
     let uses = [sample(second, 0..0x7e_9000)];
     assert_eq!(
@@ -441,7 +444,7 @@ fn keys_over_one_range_share_the_first_placed_there() {
         Some(vec![uses[0].clone(), sample(first, 0..0x7e_9000)])
     );
     aliases.forget(second);
-    aliases.place(third, surface);
+    aliases.place(third, surface, ONE);
     assert_eq!(aliases.augment(&[sample(third, 0..64)]), None);
 }
 
@@ -452,9 +455,9 @@ fn keys_over_one_range_share_the_first_placed_there() {
 fn a_use_takes_the_keys_of_the_ranges_its_bytes_meet_clipped() {
     let aliases = Aliases::default();
     let (a, b, c) = (ResourceKey::new(), ResourceKey::new(), ResourceKey::new());
-    aliases.place(a, (0x10000, 0x8000));
-    aliases.place(b, (0x14000, 0x8000));
-    aliases.place(c, (0x40000, 0x1000));
+    aliases.place(a, (0x10000, 0x8000), ONE);
+    aliases.place(b, (0x14000, 0x8000), ONE);
+    aliases.place(c, (0x40000, 0x1000), ONE);
     // a's bytes 0x5000..0x7000 lie at 0x15000..0x17000: b's 0x1000..0x3000.
     let uses = [write(a, 0x5000..0x7000), write(c, 0..64)];
     assert_eq!(
@@ -480,7 +483,7 @@ fn a_use_takes_the_keys_of_the_ranges_its_bytes_meet_clipped() {
     );
     assert_eq!(aliases.augment(&[write(a, 0..0x1000)]), None);
     // b rebound beside c: a is on its own, b and c meet.
-    aliases.place(b, (0x40800, 0x1000));
+    aliases.place(b, (0x40800, 0x1000), ONE);
     assert_eq!(aliases.augment(&[write(a, 0x5000..0x7000)]), None);
     assert_eq!(
         aliases.augment(&[write(c, 0..0x1000)]),
@@ -500,8 +503,8 @@ fn a_sample_through_a_second_key_waits_for_a_render_through_the_first() {
     let aliases = Aliases::default();
     let (rendered, sampled) = (ResourceKey::new(), ResourceKey::new());
     let surface = (0x7f00_0000_0000, 0x7e_9000);
-    aliases.place(rendered, surface);
-    aliases.place(sampled, surface);
+    aliases.place(rendered, surface, ONE);
+    aliases.place(sampled, surface, ONE);
     let summary = |uses: &[Use<ResourceKey>]| {
         let mut encoder = EncoderUses::new(true);
         let uses = aliases.augment(uses).unwrap_or_else(|| uses.to_vec());
@@ -544,9 +547,9 @@ fn a_use_reads_the_ranges_its_range_keeps_while_few() {
     let aliases = Aliases::default();
     let (whole, indices, rects) = (ResourceKey::new(), ResourceKey::new(), ResourceKey::new());
     // Three classes of length: a page, two pages and three (up to four).
-    aliases.place(whole, (0x10_0000, 0x3000));
-    aliases.place(indices, (0x10_0000, 0x1000));
-    aliases.place(rects, (0x10_1000, 0x2000));
+    aliases.place(whole, (0x10_0000, 0x3000), ONE);
+    aliases.place(indices, (0x10_0000, 0x1000), ONE);
+    aliases.place(rects, (0x10_1000, 0x2000), ONE);
     let uses = [sample(indices, 0x100..0x200), sample(rects, 0..0x2000)];
     let carried = vec![
         uses[0].clone(),
@@ -570,7 +573,7 @@ fn a_use_reads_the_ranges_its_range_keeps_while_few() {
     // classes, it looks them up; each quarter page, met by two, reads them.
     let quarters: Vec<ResourceKey> = (0..4).map(|_| ResourceKey::new()).collect();
     for (quarter, &key) in (0..4u64).zip(&quarters) {
-        aliases.place(key, (0x10_0000 + quarter * 0x800, 0x400));
+        aliases.place(key, (0x10_0000 + quarter * 0x800, 0x400), ONE);
     }
     assert_eq!(
         aliases.augment(&[write(whole, 0x1800..0x1c00)]),
@@ -683,7 +686,7 @@ fn a_use_takes_the_ranges_its_bytes_meet_kept_or_looked_up() {
                 model_unplace(&mut model, key, at[index].take());
                 model.entry(place).or_insert((key, 0, true)).1 += 1;
                 at[index] = Some(place);
-                aliases.place(key, place);
+                aliases.place(key, place, ONE);
             }
             _ => {}
         }
@@ -738,12 +741,146 @@ fn the_version_counts_each_change_augment_reads() {
         assert!(now > last, "{what}");
         last = now;
     };
-    aliases.place(placed, (0x80000, 0x2000));
+    aliases.place(placed, (0x80000, 0x2000), ONE);
     changed("placed");
-    aliases.place(placed, (0x90000, 0x2000));
+    aliases.place(placed, (0x90000, 0x2000), ONE);
     changed("rebound");
     aliases.unplace(placed);
     changed("unplaced");
     aliases.forget(second);
     changed("forgotten");
+}
+
+/// LOCAL (Atlas): `used` as a use added for a key of another import takes it: `MEMORY_WRITE`
+/// among the access types of its reads and of its writes.
+fn apart(mut used: Use<ResourceKey>) -> Use<ResourceKey> {
+    for side in [&mut used.read, &mut used.write] {
+        if !side.is_empty() {
+            *side = Access::new(side.stages, side.access | vk::AccessFlags2::MEMORY_WRITE);
+        }
+    }
+    used
+}
+
+/// LOCAL (Atlas): keys over one surface's pages in two imports (one made after a remap of them):
+/// a use of the second's bytes carries a use of the first's key with `MEMORY_WRITE` among its
+/// access types, where a key in the first's import carries it as it was; a range in a third
+/// import that meets the surface's last page carries the first's key so too, clipped; and a key
+/// of an import not known is apart from every other.
+#[test]
+fn a_use_added_for_a_key_of_another_import_takes_memory_write() {
+    let aliases = Aliases::default();
+    let [first, second, third, beside, unknown] = [(); 5].map(|()| ResourceKey::new());
+    let surface = (0x7f00_0000_0000, 0x7e_9000);
+    aliases.place(first, surface, 1);
+    aliases.place(second, surface, 2);
+    aliases.place(third, surface, 1);
+    let uses = [sample(second, 0..64)];
+    assert_eq!(
+        aliases.augment(&uses),
+        Some(vec![uses[0].clone(), apart(sample(first, 0..64))])
+    );
+    let uses = [write(third, 0..64)];
+    assert_eq!(
+        aliases.augment(&uses),
+        Some(vec![uses[0].clone(), write(first, 0..64)])
+    );
+    assert_eq!(aliases.augment(&[write(first, 0..64)]), None);
+    let last = surface.0 + surface.1 - PAGE;
+    aliases.place(beside, (last, 2 * PAGE), 3);
+    let uses = [write(beside, 0..PAGE)];
+    assert_eq!(
+        aliases.augment(&uses),
+        Some(vec![
+            uses[0].clone(),
+            apart(write(first, surface.1 - PAGE..surface.1))
+        ])
+    );
+    aliases.place(unknown, surface, 0);
+    let uses = [write(unknown, 0..64)];
+    assert_eq!(
+        aliases.augment(&uses),
+        Some(vec![uses[0].clone(), apart(write(first, 0..64))])
+    );
+    // The first gone, the others still carry its key, as its import.
+    aliases.forget(first);
+    let uses = [write(third, 0..64)];
+    assert_eq!(
+        aliases.augment(&uses),
+        Some(vec![uses[0].clone(), write(first, 0..64)])
+    );
+}
+
+/// LOCAL (Atlas): two buffers made at once over one memory, each importing it: the second joins
+/// the first's key, and where they are placed in two imports its uses carry the first's key with
+/// `MEMORY_WRITE`; in one import, as they were.
+#[test]
+fn a_joined_buffer_of_another_import_takes_memory_write() {
+    let aliases = Aliases::default();
+    let memory = (0x50000, 0x4000);
+    let [a, b, c] = [(); 3].map(|()| ResourceKey::new());
+    let (one, two) = (Arc::new(1), Arc::new(2));
+    assert_eq!(aliases.join(a, memory, MemoryClass::Shared, &one), None);
+    assert_eq!(
+        aliases.join(b, memory, MemoryClass::Shared, &two),
+        Some(Alias { key: a })
+    );
+    assert_eq!(
+        aliases.join(c, memory, MemoryClass::Shared, &one),
+        Some(Alias { key: a })
+    );
+    aliases.place(a, memory, 1);
+    aliases.place(b, memory, 2);
+    aliases.place(c, memory, 1);
+    let uses = [write(b, 0..64)];
+    assert_eq!(
+        aliases.augment(&uses),
+        Some(vec![uses[0].clone(), apart(write(a, 0..64))])
+    );
+    let uses = [write(c, 0..64)];
+    assert_eq!(
+        aliases.augment(&uses),
+        Some(vec![uses[0].clone(), write(a, 0..64)])
+    );
+    drop((one, two));
+}
+
+/// LOCAL (Atlas): a remap over a memory each of whose live imports follows its address keeps
+/// it: a later buffer over its bytes lies in its import and joins its key. One whose import does
+/// not, or with no import live, ends.
+#[test]
+fn a_remap_keeps_a_memory_whose_imports_follow_their_address() {
+    let aliases = Aliases::default();
+    let memory = (0x40000, 0x8000);
+    let [first, after, again, gone] = [(); 4].map(|()| ResourceKey::new());
+    let follows = |import: &u32| *import == 7;
+    let import = Arc::new(7);
+    assert_eq!(
+        aliases.join(first, memory, MemoryClass::Shared, &import),
+        None
+    );
+    aliases.remapped_keeping(0x44000, 0x45000, PAGE, follows);
+    assert!(Arc::ptr_eq(
+        &aliases.import(memory, MemoryClass::Shared).unwrap(),
+        &import
+    ));
+    assert_eq!(
+        aliases.join(after, memory, MemoryClass::Shared, &import),
+        Some(Alias { key: first })
+    );
+    // An import that keeps its pages: the memory ends, and the next buffer joins nothing.
+    let kept = Arc::new(8);
+    let other = (0x60000, 0x2000);
+    assert_eq!(aliases.join(again, other, MemoryClass::Shared, &kept), None);
+    aliases.remapped_keeping(0x60000, 0x61000, PAGE, follows);
+    assert!(aliases.import(other, MemoryClass::Shared).is_none());
+    // A memory whose import went ends too.
+    let elsewhere = (0x70000, 0x1000);
+    assert_eq!(join(&aliases, gone, elsewhere), None);
+    aliases.remapped_keeping(0x70000, 0x71000, PAGE, |_| true);
+    assert!(aliases.import(elsewhere, MemoryClass::Shared).is_none());
+    for key in [first, after, again, gone] {
+        aliases.forget(key);
+    }
+    drop((import, kept));
 }

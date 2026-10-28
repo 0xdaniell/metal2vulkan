@@ -34,6 +34,7 @@ use super::texture::Remade;
 use super::values::{ResourceOptions, StorageMode};
 use super::work_counts::Counters;
 use super::Device;
+use crate::live::LiveFacts as _; // LOCAL (Atlas): live fact switches
 use crate::release;
 use ash::vk;
 use std::ptr::NonNull;
@@ -358,13 +359,17 @@ impl Device {
     /// none. A `length` of 0 tells nothing.
     ///
     /// The call may come at the unmap or after the new map, but before a buffer is made over the
-    /// new pages: a buffer made over those bytes while it runs may lie in either pages. The bytes
-    /// are an address range only, never read: they may be unmapped, and may cover a whole
-    /// reservation of many buffers. The call is safe from any thread while other calls run on
-    /// others, a no-copy buffer's deallocator among them (the runtime holds no lock this call
-    /// takes while it runs a deallocator). It is cheap: with no no-copy buffer live it returns at
-    /// once, and otherwise it finds the buffers over the range by address, whether the range
-    /// covers none of them or many, never reading them all.
+    /// new pages: a buffer made over those bytes while it runs may lie in either pages. LOCAL
+    /// (Atlas): where the driver's pointer imports follow their address, a live buffer's import of
+    /// the pointer reads the new pages from the call on, as a new import would: a buffer made
+    /// after the call over the bytes a live one was made over, of its memory class, lies in its
+    /// import still, and joins its key, unless an import of the memory is of dma-bufs
+    /// (`host_aliases.rs`). The bytes are an address range only, never read: they may be unmapped,
+    /// and may cover a whole reservation of many buffers. The call is safe from any thread while
+    /// other calls run on others, a no-copy buffer's deallocator among them (the runtime holds no
+    /// lock this call takes while it runs a deallocator). It is cheap: with no no-copy buffer
+    /// live it returns at once, and otherwise it finds the buffers over the range by address,
+    /// whether the range covers none of them or many, never reading them all.
     pub fn host_range_remapped(&self, bytes: NonNull<u8>, length: u64) {
         let start = bytes.as_ptr() as u64;
         let shared = self.shared();
@@ -372,7 +377,15 @@ impl Device {
         // covers is taken anew at its next submission.
         let unit = (shared.host_import.as_ref())
             .map_or(1, |importer| importer.page.max(importer.alignment));
-        let imports = (shared.aliases).remapped(start, start.saturating_add(length), unit);
+        // LOCAL (Atlas): on a driver whose pointer imports follow their address, a memory whose
+        // imports are all of the pointer stays: they read the new pages from the remap on, as
+        // an import made after it would, so a later buffer over the bytes lies in one of them
+        // (`host_aliases.rs`).
+        let follows = (self.properties().driver_facts)
+            .live_has(metal2vulkan::device::DriverFact::PointerImportsFollowTheirAddress);
+        let keeps = |import: &super::buffer::HostImport| follows && import.by_pointer();
+        let end = start.saturating_add(length);
+        let imports = (shared.aliases).remapped_keeping(start, end, unit, keeps);
         shared.counts.host_range_remapped(imports);
     }
 
@@ -498,7 +511,9 @@ impl Device {
             shared
                 .aliases
                 .join(buffer.identity().key, made_over, class, &import);
-            shared.aliases.place(buffer.identity().key, made_over);
+            // LOCAL (Atlas): placed with the import it lies in (`host_aliases.rs`).
+            let note = super::host_aliases::import_note(&import);
+            shared.aliases.place(buffer.identity().key, made_over, note);
             return Ok(buffer);
         }
         // Only a buffer that imports its pages pins them, and so has their writability asked: one
@@ -564,6 +579,9 @@ impl Device {
         // a later one lies in its import; one whose GPU writes are dropped joins none.
         // A buffer just made lies in its pages (`HostCell::current`).
         let current = buffer.host_cell().and_then(|cell| cell.current());
+        // LOCAL (Atlas): the import it lies in, which it is placed with (`host_aliases.rs`).
+        let note =
+            (current.as_ref()).map_or(0, |pages| super::host_aliases::import_note(pages.import()));
         if let (false, false, Some(current)) = (of_heap, drops_writes, current) {
             shared
                 .aliases
@@ -571,7 +589,7 @@ impl Device {
         }
         // Its uses order against every other key's over bytes they meet, a heap's own buffer's
         // too (`host_aliases.rs`).
-        shared.aliases.place(buffer.identity().key, made_over);
+        shared.aliases.place(buffer.identity().key, made_over, note);
         Ok(buffer)
     }
 
@@ -752,8 +770,12 @@ impl Device {
         shared.live_buffers.rebound(buffer, heap);
         // Later buffers over the memory it was made over no longer join it.
         shared.aliases.leave(key);
-        // Its uses from now on order against the keys over the new bytes.
-        shared.aliases.place(key, (pointer.as_ptr() as u64, length));
+        // Its uses from now on order against the keys over the new bytes; LOCAL (Atlas): placed
+        // with the import of its new pages (`host_aliases.rs`).
+        let note = super::host_aliases::import_note(pages.import());
+        shared
+            .aliases
+            .place(key, (pointer.as_ptr() as u64, length), note);
         if let Some(release) = release.of(pointer, length) {
             pages.release_to(release);
         }

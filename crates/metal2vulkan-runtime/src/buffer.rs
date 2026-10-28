@@ -1123,6 +1123,13 @@ impl HostImport {
         self.shape.drops_writes
     }
 
+    /// LOCAL (Atlas): whether its pages were imported by their pointer, neither as dma-bufs nor
+    /// through a read-only view: an import that follows its address where the driver's pointer
+    /// imports do (`host_aliases.rs`).
+    pub(super) fn by_pointer(&self) -> bool {
+        !self.shape.over_dma_buf && !self.shape.drops_writes
+    }
+
     /// Its residency, where the device may release it while idle.
     #[cfg(unix)]
     pub(super) fn residency(&self) -> Option<&Residency> {

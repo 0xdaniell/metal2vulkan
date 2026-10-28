@@ -22,6 +22,7 @@
 //! says so and passes.
 
 use super::blit_holds::{device, over_host, until, Host, Scratch, BYTES};
+use crate::live::LiveFacts as _; // LOCAL (Atlas): live fact switches
 use crate::{
     BlitOption, Buffer, CommandBufferStatus, CommandQueue, Device, Error, Origin, ResourceOptions,
     Size, Texture, TextureDescriptor, WorkCounts,
@@ -330,9 +331,13 @@ fn a_remap_report_counts_the_live_imports_it_touches_and_imports_count_their_byt
     device.host_range_remapped(first_byte(&fresh), BYTES as u64);
     assert_eq!(remaps(&device)[..3], [reported + 2, over + 1, remapped + 1]);
     // A second buffer over the remapped bytes imports them anew (`host_aliases.rs`): two live
-    // imports over the same bytes, one placed range, which a report counts once.
+    // imports over the same bytes, one placed range, which a report counts once. LOCAL (Atlas):
+    // where the driver's pointer imports follow their address, it lies in the first's import,
+    // which reads the new pages: one import, the same range.
     let again = over_host(&device, &imported, &runs).unwrap();
-    assert_eq!(remaps(&device)[3], made + 2);
+    let follows = (device.properties().driver_facts)
+        .live_has(metal2vulkan::device::DriverFact::PointerImportsFollowTheirAddress);
+    assert_eq!(remaps(&device)[3], made + if follows { 1 } else { 2 });
     device.host_range_remapped(inside, 4096);
     assert_eq!(remaps(&device)[..3], [reported + 3, over + 2, remapped + 2]);
     drop((buffer, again));

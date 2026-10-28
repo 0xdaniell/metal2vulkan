@@ -52,11 +52,15 @@
 //!   pass's `Clear` load of the linear image rounds as ANV's linear clears do, one code from the
 //!   optimal image's in places (0.1 into `BGRA8Unorm`: 0x19, where the optimal image and Metal
 //!   write 0x1a; the draws after it blend exactly alike), as upstream's linear images over the
-//!   runtime's own buffers already do; and a read through a second, separate import of the same
+//!   runtime's own buffers already do. A read through a second, separate import of the same
 //!   pages (a buffer made after `host_range_remapped`) in the same command buffer as the pass's
 //!   write read about 2% of its texels stale (`surface_aliases`), where the shadow's merge read
-//!   none; in another command buffer or on another queue, fresh. Imports of one surface's pages
-//!   that join (the usual case) read fresh.
+//!   none: the barrier from the pass's color writes to the read left them in the GPU's L3 under
+//!   the first import's GPU address. A use through another import of the same pages now takes
+//!   `MEMORY_WRITE`, so its barriers carry ANV's full flush, and on a driver whose pointer
+//!   imports follow their address a buffer made after a remap lies in the live import instead
+//!   (`host_aliases.rs`): it reads fresh. Imports of one surface's pages that join (the usual
+//!   case) read fresh, with the barrier as it was.
 //! - **Cost** (`host_rt_frames.rs`, the Arrow Lake iGPU): a pass into a linear image costs far
 //!   more than into an optimal one (blending 1.5 screens of 3440x1440: 0.66 ms into a `Private`
 //!   texture, 4.9 ms into a linear image in the device's own memory, 5.4 ms in place over host
@@ -85,6 +89,22 @@ pub(crate) const SWITCH: &str = "host_rt_in_place";
 /// Whether the switch is on now.
 pub(crate) fn switched() -> bool {
     crate::live::on(SWITCH, false)
+}
+
+/// Whether the process made a texture that renders or writes in place over host pages (a
+/// device's check's own textures aside).
+static MADE: AtomicBool = AtomicBool::new(false);
+
+/// Note a texture that renders or writes made in place over host pages ([`orders_images`]).
+pub(crate) fn note_made() {
+    MADE.store(true, Ordering::Relaxed);
+}
+
+/// Whether an image's use of a key over host pages takes the uses of the key's bytes
+/// (`host_aliases::augmented`): while the switch is on, and once a texture that renders or
+/// writes was made in place, whose image keeps its form when the switch goes off.
+pub(crate) fn orders_images() -> bool {
+    MADE.load(Ordering::Relaxed) || switched()
 }
 
 /// The switch `host_rt_max_texels`: where set, a texture of more texels (its width, height and
