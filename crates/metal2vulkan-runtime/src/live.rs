@@ -46,7 +46,9 @@ fn live() -> Option<&'static Live> {
 
 impl Live {
     fn refresh(&self) {
-        let mtime = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        let mtime = std::fs::metadata(&self.path)
+            .and_then(|m| m.modified())
+            .ok();
         if *self.mtime.read().unwrap() == mtime && mtime.is_some() {
             return;
         }
@@ -79,8 +81,25 @@ impl Live {
     }
 }
 
-/// The switch `name`'s value, where the file sets it.
+/// Switches set in the process ([`set`]), over the file's.
+static SET: RwLock<BTreeMap<String, String>> = RwLock::new(BTreeMap::new());
+
+/// Set the switch `name` to `value` in this process, over the file's (`None` lets the file's
+/// answer again): for a lane that weighs both settings in one run.
+#[doc(hidden)]
+pub fn set(name: &str, value: Option<&str>) {
+    let mut set = SET.write().unwrap();
+    match value {
+        Some(value) => set.insert(name.to_owned(), value.to_owned()),
+        None => set.remove(name),
+    };
+}
+
+/// The switch `name`'s value, where [`set`] or the file sets it.
 pub fn get(name: &str) -> Option<String> {
+    if let Some(value) = SET.read().unwrap().get(name) {
+        return Some(value.clone());
+    }
     live()?.values().get(name).cloned()
 }
 

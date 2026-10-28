@@ -471,6 +471,7 @@ mod grouped_submissions;
 mod guarded_effects;
 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd), target_os = "linux"))]
 mod guest_frame_costs;
+// LOCAL (Atlas): the desktop's frames under the host-page render-target switches.
 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
 mod half_output_blends;
 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -515,6 +516,8 @@ mod host_contract;
 mod host_copied_textures;
 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
 mod host_memory;
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd), target_os = "linux"))]
+mod host_rt_frames;
 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
 mod in_place_textures;
 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -921,6 +924,12 @@ pub(crate) fn made_lane_device(
 ) -> Result<Device, String> {
     fatal_signals::install();
     let mut options = validated_options(messages, cache);
+    // LOCAL (Atlas): `M2V_LANE_IN_PLACE=1` gives every lane device the product's policy for
+    // textures over host pages (`HostPageTexturePolicy::InPlace`) before the lane's own options,
+    // so the lanes over host pages exercise the in-place paths (`host_rt_in_place` among them).
+    if std::env::var_os("M2V_LANE_IN_PLACE").is_some_and(|v| v == "1") {
+        options.policy.host_page_textures = metal2vulkan::device::HostPageTexturePolicy::InPlace;
+    }
     adjust(&mut options);
     LaneChecks::switched().apply(&mut options);
     // The layers the device finally asks for, after `adjust`: what a layer-dependent claim of this

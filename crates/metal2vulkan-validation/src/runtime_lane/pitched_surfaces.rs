@@ -529,7 +529,10 @@ fn in_place_form(
     let shadowed = counts.shadowed_textures - before.shadowed_textures;
     let in_place = counts.host_textures_in_place - before.host_textures_in_place;
     let policy = device.compile_device().policy().host_page_textures;
-    let may_alias = policy == HostPageTexturePolicy::InPlace && usage == TextureUsage::SHADER_READ;
+    // LOCAL (Atlas): under `host_rt_in_place` one that renders or writes may be in place too.
+    let rt = metal2vulkan_runtime::live::on("host_rt_in_place", false);
+    let may_alias =
+        policy == HostPageTexturePolicy::InPlace && (usage == TextureUsage::SHADER_READ || rt);
     // SAFETY: the handle is only compared, while the texture lives.
     let aliased = unsafe { texture.vk_image() }.is_some();
     assert!(

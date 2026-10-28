@@ -456,16 +456,34 @@ pub(super) fn augmented(
         }
         all.push(added);
     };
+    // LOCAL (Atlas): where textures over host pages render or write in place
+    // (`host_rt_in_place`, `host_rt.rs`), an image's use of a key (an image in place, keyed as its
+    // buffer) takes the uses of every byte the key lies over: a render pass's write through one
+    // import of a surface's pages is ordered before a read through another import of them (the
+    // `surface_aliases` lane's surface made after a remap), as a byte use is. It orders more than
+    // the texels need, never less. Asked once a call, at its first image use.
+    let mut images = None;
+    let whole = 0..u64::MAX;
     for used in uses {
-        let UseRange::Bytes(bytes) = &used.range else {
-            continue;
+        let bytes = match &used.range {
+            UseRange::Bytes(bytes) => bytes,
+            UseRange::Image { .. } if *images.get_or_insert_with(crate::host_rt::switched) => {
+                &whole
+            }
+            UseRange::Image { .. } => continue,
         };
         let joined = aliases
             .and_then(|aliases| aliases.get(&used.key))
             .map(|alias| alias.key);
         if let Some(key) = joined {
+            // LOCAL (Atlas): an image's use takes the memory's every byte (above).
+            let range = match &used.range {
+                UseRange::Image { .. } => UseRange::Bytes(whole.clone()),
+                range => range.clone(),
+            };
             add(Use {
                 key,
+                range,
                 ..used.clone()
             });
         }

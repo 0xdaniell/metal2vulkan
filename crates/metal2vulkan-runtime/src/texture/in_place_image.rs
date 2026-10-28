@@ -65,6 +65,28 @@ impl Texture {
             _ => None,
         }
     }
+
+    // LOCAL (Atlas): the render-target check's view of its texture (`host_rt.rs`).
+    /// The texture's image in place, where it is one: its `VkImage`, its format, its usage and its
+    /// hazard key (the submission that names the key makes the image's first move).
+    pub(crate) fn in_place_target(
+        &self,
+    ) -> Option<(
+        vk::Image,
+        vk::Format,
+        vk::ImageUsageFlags,
+        crate::resource::ResourceKey,
+    )> {
+        match &self.0.storage {
+            Storage::Alias { image, .. } => Some((
+                image.raw.get(),
+                image.plan().format.into(),
+                image.plan().usage.into(),
+                image.identity.key,
+            )),
+            _ => None,
+        }
+    }
 }
 
 impl Device {

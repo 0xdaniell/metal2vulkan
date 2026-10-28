@@ -272,15 +272,16 @@ fn check_round(pages: &ClassPages, shape: Shape, round: usize, page: u64) -> Rou
 }
 
 /// The pages of one class's check: its buffer, and the host address of its byte 0.
-struct ClassPages {
-    buffer: Buffer,
-    start: NonNull<u8>,
+// LOCAL (Atlas): crate-visible for the render-target check (`host_rt.rs`).
+pub(crate) struct ClassPages {
+    pub(crate) buffer: Buffer,
+    pub(crate) start: NonNull<u8>,
 }
 
 impl ClassPages {
     /// A buffer of `length` bytes in pages of `class` on `device`, where the device makes one
     /// there; inside a section of its own.
-    fn make(device: &Device, class: PagesClass, length: u64) -> Option<ClassPages> {
+    pub(crate) fn make(device: &Device, class: PagesClass, length: u64) -> Option<ClassPages> {
         let _busy = exit_guard::enter()?;
         match class {
             PagesClass::Pointer => pointer_pages(device, length),
@@ -539,7 +540,8 @@ impl Bytes {
 }
 
 /// The host's page size.
-fn host_page() -> u64 {
+// LOCAL (Atlas): crate-visible for the render-target check (`host_rt.rs`).
+pub(crate) fn host_page() -> u64 {
     #[cfg(unix)]
     {
         // SAFETY: a query of the page size, with no argument.

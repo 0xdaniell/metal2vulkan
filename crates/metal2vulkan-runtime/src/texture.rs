@@ -2212,6 +2212,38 @@ impl Device {
                                 Err((refusal, why)) => ShadowCause::Refused(refusal, why),
                             }
                         }
+                        // LOCAL (Atlas): a texture that renders or writes, in place, where the
+                        // switch `host_rt_in_place` is on and the device's render-target check
+                        // passed for the class (`host_rt.rs`); the check's own textures always.
+                        Err(ShadowCause::RenderTarget | ShadowCause::ShaderWrite)
+                            if checking || self.host_rt_takes(class, layout.extent) =>
+                        {
+                            let plans = host_rt_plans(self, &plan, layout, usage, &facts)?;
+                            let mut refused = None;
+                            for tried in &plans {
+                                let made =
+                                    self.in_place_image(tried, descriptor, &texels, class, &facts)?;
+                                match made {
+                                    Ok((image, pitched)) => {
+                                        if !checking {
+                                            let counts = &self.shared().counts;
+                                            counts.host_texture_in_place(class, pitched);
+                                            if tried.usage.contains(
+                                                ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT,
+                                            ) {
+                                                counts.feedback_loop_alias_image();
+                                            }
+                                        }
+                                        return Ok(Storage::Alias { image, texels });
+                                    }
+                                    Err(why) => refused = Some(why),
+                                }
+                            }
+                            match refused {
+                                Some((refusal, why)) => ShadowCause::Refused(refusal, why),
+                                None => ShadowCause::RenderTarget,
+                            }
+                        }
                         Err(cause) => cause,
                     }
                 };
@@ -2284,6 +2316,14 @@ impl Device {
         {
             return Err(Error::NotImplemented(RuntimeGap::Textures));
         }
+        // LOCAL (Atlas): where the switch `shadow_compressed` is on, a shadow planned mutable to
+        // any format takes the list of the formats its own image is viewed as
+        // (`shadow_compressible`), so a driver that compresses only images of a known list of
+        // compatible formats may compress it (ANV: "Disabling aux: CCS_E incompatible format(s)").
+        let plan = match crate::live::on("shadow_compressed", false) {
+            true => shadow_compressible(plan, layout, usage, &facts),
+            false => plan,
+        };
         // Where the device copies a shadow back faster by a dispatch, the image takes the
         // integer view the dispatch reads (`shadow_copy_back.rs`).
         let (plan, word) = match shadow_copy_back::dispatches(self) {
@@ -2296,6 +2336,21 @@ impl Device {
             Some(_) => (plan, None),
             None => with_unorm_view(plan, &facts),
         };
+        // LOCAL (Atlas) diagnostic: the shadow's plan, where `M2V_SHADOW_PLANS` is set.
+        if std::env::var_os("M2V_SHADOW_PLANS").is_some() {
+            eprintln!(
+                "metal2vulkan shadow plan: {:?} {:?} {}x{} flags {:?} usage {:?} views {:?} \
+                 families {}",
+                descriptor.pixel_format,
+                plan.format,
+                plan.extent[0],
+                plan.extent[1],
+                plan.flags,
+                plan.usage,
+                plan.view_formats,
+                self.shared().sharing().families().len()
+            );
+        }
         let hazard = texels.options().hazard_tracking_mode()?;
         // A depth or stencil texture over a surface's plane copies the aspect the plane holds
         // alone (`copy_plan::surface_depth_unit`); its image's other aspect stays the zeros it
@@ -6008,4 +6063,57 @@ impl Upload<'_> {
             },
         }
     }
+}
+
+/// LOCAL (Atlas): the plans an image in place of a texture over host pages that renders or
+/// writes is tried with (`host_rt.rs`), the first the device makes: as a linear image aliasing a
+/// buffer of the runtime's own is (`Device::storage_over_buffer`'s `None` branch): with the
+/// feedback loop usage, then with the usage the texture lacks, then with its own plan. A linear
+/// image is never compressed, and its memory is the pages', so the wider usage costs it nothing.
+fn host_rt_plans(
+    device: &Device,
+    plan: &ImagePlan,
+    layout: &TextureLayout,
+    usage: TextureUsage,
+    facts: &ImageFacts<'_>,
+) -> Result<Vec<ImagePlan>, Error> {
+    let wider = undeclared_usage(plan.clone(), layout, usage, facts, |_, w| Ok(w))?;
+    let mut plans: Vec<ImagePlan> = feedback_candidate(&wider, device).into_iter().collect();
+    if wider != *plan {
+        plans.push(wider);
+    }
+    plans.push(plan.clone());
+    Ok(plans)
+}
+
+/// LOCAL (Atlas): `plan`, a shadow's image, with the list of the formats the runtime views its own
+/// image as where it is mutable to any format (a texture of `PixelFormatView` usage, or one Metal
+/// keeps uncompressed): the list a plan of the texture's usage without `PixelFormatView` takes, or
+/// its own format alone. A view of a texture over a buffer in another pixel format is a texture of
+/// its own over the same bytes, with an image (or shadow) of its own (`Texture::view_storage`), so
+/// no view of another format is ever made of the shadow's image; the runtime's own views of it
+/// (its sRGB twin, a storage alias, the copies' word view, added after) are those the list holds.
+/// The shadow's compression is not observable: every byte of the texture reaches the buffer
+/// through its copies. Any other plan is returned as it is.
+fn shadow_compressible(
+    mut plan: ImagePlan,
+    layout: &TextureLayout,
+    usage: TextureUsage,
+    facts: &ImageFacts<'_>,
+) -> ImagePlan {
+    let mutable = metal2vulkan::vk::ImageCreateFlags::MUTABLE_FORMAT;
+    if !plan.flags.contains(mutable) || !plan.view_formats.is_empty() {
+        return plan;
+    }
+    let own = plan_image(
+        layout,
+        usage.difference(TextureUsage::PIXEL_FORMAT_VIEW),
+        false,
+        facts,
+    );
+    plan.view_formats = match own {
+        Ok(own) if own.view_formats.first() == Some(&plan.format) => own.view_formats,
+        _ => vec![plan.format],
+    };
+    plan
 }

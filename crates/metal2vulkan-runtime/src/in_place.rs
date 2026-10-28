@@ -302,6 +302,12 @@ impl InPlaceChecks {
         lock(&self.notes).push(line);
     }
 
+    // LOCAL (Atlas): the render-target check's report (`host_rt.rs`).
+    /// What the check noted, a line each.
+    pub(crate) fn notes(&self) -> Vec<String> {
+        lock(&self.notes).clone()
+    }
+
     /// `class`'s verdict now.
     pub(crate) fn verdict(&self, class: PagesClass) -> Verdict {
         let byte = self.verdicts[class.index()].load(Ordering::Acquire);

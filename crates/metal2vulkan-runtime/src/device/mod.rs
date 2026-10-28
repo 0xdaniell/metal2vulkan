@@ -309,6 +309,9 @@ pub(super) struct DeviceShared {
     /// Its check of the first move of an image over host pages, per class of pages, and its
     /// verdicts (`in_place.rs`).
     pub(crate) in_place: crate::in_place::InPlaceChecks,
+    /// LOCAL (Atlas): its check of rendering into an image in place over host pages, per class
+    /// of pages, and its verdicts (`host_rt.rs`).
+    pub(crate) host_rt: crate::in_place::InPlaceChecks,
     /// How no-copy buffers import host memory, or why they are refused.
     pub(super) host_import: Result<Importer, metal2vulkan::error::Unsupported>,
     /// Whether the device imports a pointer to shared memory, once asked
@@ -1766,6 +1769,8 @@ impl Device {
             textures,
             shader_cache,
             in_place: crate::in_place::InPlaceChecks::new(fail_in_place_check),
+            // LOCAL (Atlas): the render-target check (`host_rt.rs`).
+            host_rt: crate::in_place::InPlaceChecks::new(fail_in_place_check),
             host_import,
             shared_pointer_imports: OnceLock::new(),
             extended_dynamic_state,
@@ -1860,6 +1865,9 @@ impl Device {
         }
         // The verdicts of its check of textures over host pages, where a record holds them.
         device.recall_in_place_checks();
+        // LOCAL (Atlas): where the switch `host_rt_in_place` is on as the device is made, its
+        // render-target check starts now, on a thread of its own (`host_rt.rs`).
+        device.start_host_rt_checks_if_switched();
         device.degrade_argument_buffers_unread();
         device.degrade_float_tininess();
         Ok(device)

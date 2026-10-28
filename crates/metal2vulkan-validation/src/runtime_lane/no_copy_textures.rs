@@ -360,8 +360,11 @@ fn read_and_write_the_caller_s_pages_under(
             let in_place = counted.host_textures_in_place - before.host_textures_in_place;
             // Under `Shadow`, and for a texture that renders or writes, a shadow; under `InPlace`
             // one that only reads may be in place, counted so.
-            let may_alias =
-                policy == HostPageTexturePolicy::InPlace && usage == TextureUsage::SHADER_READ;
+            // LOCAL (Atlas): under `host_rt_in_place` one that renders or writes may be in
+            // place too.
+            let rt = metal2vulkan_runtime::live::on("host_rt_in_place", false);
+            let may_alias = policy == HostPageTexturePolicy::InPlace
+                && (usage == TextureUsage::SHADER_READ || rt);
             assert!(
                 !made || may_alias,
                 "{what}: a texture over host pages aliased"

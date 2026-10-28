@@ -120,6 +120,8 @@ mod host_bytes;
 mod host_memory;
 #[cfg(unix)]
 mod host_residency;
+/// LOCAL (Atlas): textures over host pages that render or write, in place (`host_rt_in_place`).
+mod host_rt;
 #[cfg(unix)]
 mod host_shared_pointers;
 mod image_barrier;
