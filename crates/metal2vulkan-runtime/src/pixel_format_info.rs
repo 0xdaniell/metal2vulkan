@@ -58,6 +58,13 @@ impl PixelFormatInfo {
         words: [0; 4],
     };
 
+    /// Metal's description of the raw pixel format value `raw` at the release every device
+    /// answers as: what [`Device::pixel_format_info`] answers on every device, for a caller
+    /// that holds none (a descriptor's setter). No Metal counterpart: Metal's takes a device.
+    pub fn of(raw: u64) -> PixelFormatInfo {
+        pixel_format_info(raw)
+    }
+
     /// Whether Metal describes a format here (any answer but [`INVALID`](Self::INVALID)).
     pub fn describes_a_format(&self) -> bool {
         *self != PixelFormatInfo::INVALID
@@ -208,6 +215,13 @@ pub struct TextureLevelInfo {
 }
 
 impl TextureLevelInfo {
+    /// Metal's layout of the level `query` names at the release every device answers as: what
+    /// [`Device::texture_level_info`] answers on every device, for a caller that holds none. No
+    /// Metal counterpart: Metal's takes a device.
+    pub fn of(query: &TextureLevelQuery) -> TextureLevelInfo {
+        texture_level_info(query)
+    }
+
     /// The 13 words in Metal's order.
     pub fn words(&self) -> [u64; 13] {
         [
