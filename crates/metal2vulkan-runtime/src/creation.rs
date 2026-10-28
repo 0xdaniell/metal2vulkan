@@ -38,7 +38,13 @@ pub(crate) unsafe fn image(
 ) -> Result<vk::Image, Error> {
     vk_made(VkMaking::Image, Location::caller());
     // SAFETY: the caller's.
-    unsafe { device.create_image(info, None) }.map_err(vulkan)
+    let made = unsafe { device.create_image(info, None) }.map_err(vulkan);
+    // LOCAL (Atlas) diagnostic: the image census (`image_log.rs`).
+    if let Ok(image) = made {
+        // SAFETY: the caller's; `image` was just made by `device`.
+        unsafe { crate::image_log::image_made(device, info, image, Location::caller()) };
+    }
+    made
 }
 
 /// A `VkImage` of `info`, made by `device`, or the driver's refusal of it: an image whose making
@@ -57,7 +63,12 @@ pub(crate) unsafe fn image_or_refusal(
     vk_made(VkMaking::Image, Location::caller());
     // SAFETY: the caller's.
     match unsafe { device.create_image(info, None) } {
-        Ok(raw) => Ok(Ok(raw)),
+        Ok(raw) => {
+            // LOCAL (Atlas) diagnostic: the image census (`image_log.rs`).
+            // SAFETY: the caller's; `raw` was just made by `device`.
+            unsafe { crate::image_log::image_made(device, info, raw, Location::caller()) };
+            Ok(Ok(raw))
+        }
         Err(vk::Result::ERROR_DEVICE_LOST) => Err(Error::DeviceLost),
         Err(refusal) => Ok(Err(refusal)),
     }
@@ -92,7 +103,12 @@ pub(crate) unsafe fn image_view(
 ) -> VkResult<vk::ImageView> {
     vk_made(VkMaking::ImageView, Location::caller());
     // SAFETY: the caller's.
-    unsafe { device.create_image_view(info, None) }
+    let made = unsafe { device.create_image_view(info, None) };
+    // LOCAL (Atlas) diagnostic: the object registry (`image_log.rs`).
+    if let Ok(view) = made {
+        crate::image_log::view_made(info, view);
+    }
+    made
 }
 
 /// `VkDeviceMemory` of `info`, allocated by `device`: one call of `vkAllocateMemory`, counted
@@ -110,7 +126,13 @@ pub(crate) unsafe fn allocate_memory(
 ) -> VkResult<vk::DeviceMemory> {
     vk_made(VkMaking::Memory, Location::caller());
     // SAFETY: the caller's.
-    unsafe { device.allocate_memory(info, None) }
+    let made = unsafe { device.allocate_memory(info, None) };
+    // LOCAL (Atlas) diagnostic: the image census's memory kinds (`image_log.rs`).
+    if let Ok(memory) = made {
+        // SAFETY: the caller's: `info` and its chain are valid.
+        unsafe { crate::image_log::memory_made(info, memory) };
+    }
+    made
 }
 
 /// `image` bound to `memory` at `offset`.
@@ -128,7 +150,12 @@ pub(crate) unsafe fn bind_image(
 ) -> VkResult<()> {
     vk_made(VkMaking::ImageBinding, Location::caller());
     // SAFETY: the caller's.
-    unsafe { device.bind_image_memory(image, memory, offset) }
+    let bound = unsafe { device.bind_image_memory(image, memory, offset) };
+    // LOCAL (Atlas) diagnostic: the image census (`image_log.rs`).
+    if bound.is_ok() {
+        crate::image_log::image_bound(image, memory, offset);
+    }
+    bound
 }
 
 /// `buffer` bound to `memory` at `offset`.
@@ -154,12 +181,19 @@ pub(crate) unsafe fn bind_buffer(
 /// # Safety
 ///
 /// As `vkCreateRenderPass`'s: `device` is live, and `info` and its chain are valid for it.
+#[track_caller]
 pub(crate) unsafe fn render_pass(
     device: &ash::Device,
     info: &vk::RenderPassCreateInfo<'_>,
 ) -> Result<vk::RenderPass, Error> {
     // SAFETY: the caller's.
-    unsafe { device.create_render_pass(info, None) }.map_err(vulkan)
+    let made = unsafe { device.create_render_pass(info, None) }.map_err(vulkan);
+    // LOCAL (Atlas) diagnostic: the object registry (`image_log.rs`).
+    if let Ok(pass) = made {
+        // SAFETY: the caller's: `info` is valid.
+        unsafe { crate::image_log::render_pass_made(info, pass, Location::caller()) };
+    }
+    made
 }
 
 /// A `VkRenderPass` of `info` (`vkCreateRenderPass2`), made by `device`.
@@ -168,12 +202,19 @@ pub(crate) unsafe fn render_pass(
 ///
 /// As `vkCreateRenderPass2`'s: `device` is live and of Vulkan 1.2 or later, and `info` and its
 /// chain are valid for it.
+#[track_caller]
 pub(crate) unsafe fn render_pass2(
     device: &ash::Device,
     info: &vk::RenderPassCreateInfo2<'_>,
 ) -> Result<vk::RenderPass, Error> {
     // SAFETY: the caller's.
-    unsafe { device.create_render_pass2(info, None) }.map_err(vulkan)
+    let made = unsafe { device.create_render_pass2(info, None) }.map_err(vulkan);
+    // LOCAL (Atlas) diagnostic: the object registry (`image_log.rs`).
+    if let Ok(pass) = made {
+        // SAFETY: the caller's: `info` and its chain are valid.
+        unsafe { crate::image_log::render_pass2_made(info, pass, Location::caller()) };
+    }
+    made
 }
 
 /// A `VkFramebuffer` of `info`, made by `device`.
@@ -186,5 +227,11 @@ pub(crate) unsafe fn framebuffer(
     info: &vk::FramebufferCreateInfo<'_>,
 ) -> Result<vk::Framebuffer, Error> {
     // SAFETY: the caller's.
-    unsafe { device.create_framebuffer(info, None) }.map_err(vulkan)
+    let made = unsafe { device.create_framebuffer(info, None) }.map_err(vulkan);
+    // LOCAL (Atlas) diagnostic: the object registry (`image_log.rs`).
+    if let Ok(framebuffer) = made {
+        // SAFETY: the caller's: `info` is valid.
+        unsafe { crate::image_log::framebuffer_made(info, framebuffer) };
+    }
+    made
 }

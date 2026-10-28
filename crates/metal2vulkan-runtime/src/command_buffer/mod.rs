@@ -746,6 +746,8 @@ pub(super) struct State {
     /// The device's trail mark as it completed (`trails.rs`): its waiters return once no trail
     /// numbered below is open. 0 before, which waits for none.
     trail_mark: u64,
+    /// LOCAL (Atlas) diagnostic: its pass timer's capture (`pass_times.rs`).
+    pub(super) pass_times: crate::pass_times::CbSlot,
 }
 
 /// A batch whose end went into its last `VkCommandBuffer` ([`State::folds`]).
@@ -1855,6 +1857,8 @@ impl CommandBuffer {
                 replaying_predication: None,
                 predicated: false,
                 trail_mark: 0,
+                // LOCAL (Atlas) diagnostic: the pass timer (`pass_times.rs`).
+                pass_times: Default::default(),
             }),
             changed: Condvar::new(),
             gate: Arc::default(),
@@ -1948,6 +1952,11 @@ impl CommandBuffer {
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn upload_bytes(&self) -> u64 {
         self.state().uploads.bytes()
+    }
+
+    /// LOCAL (Atlas) diagnostic: the key the pass timer finds its capture by (`pass_times.rs`).
+    pub(crate) fn pass_times_key(&self) -> usize {
+        self.0.address()
     }
 
     /// Whether `waiting` holds this command buffer.
@@ -3707,12 +3716,48 @@ impl CommandBufferShared {
         level: vk::CommandBufferLevel,
     ) -> Result<vk::CommandBuffer, Error> {
         if let Some(pool) = &state.rerun_pool {
-            return hand_out(&self.device, &mut lock(pool), level);
+            let raw = hand_out(&self.device, &mut lock(pool), level)?;
+            // LOCAL (Atlas) diagnostic: the pass timer (`pass_times.rs`).
+            self.pass_times_handed_out(state, raw);
+            return Ok(raw);
         }
-        match self.deferred(state, level)? {
-            Some(raw) => Ok(raw),
-            None => self.allocate(state, level),
-        }
+        let raw = match self.deferred(state, level)? {
+            Some(raw) => raw,
+            None => self.allocate(state, level)?,
+        };
+        // LOCAL (Atlas) diagnostic: the pass timer (`pass_times.rs`).
+        self.pass_times_handed_out(state, raw);
+        Ok(raw)
+    }
+
+    /// LOCAL (Atlas) diagnostic: `raw`, handed out, goes to the pass timer's capture of this
+    /// command buffer, decided as it is first asked (`pass_times.rs`).
+    fn pass_times_handed_out(&self, state: &mut State, raw: vk::CommandBuffer) {
+        let key = self.address();
+        crate::pass_times::handed_out(&self.device, &self.queue, key, &mut state.pass_times, raw);
+    }
+
+    /// LOCAL (Atlas) diagnostic: read the pass timer's units, now that its work completed and its
+    /// GPU times were placed: in the completion turn, inside its section (`pass_times.rs`).
+    pub(super) fn read_pass_times(&self) {
+        let mut state = lock(&self.state);
+        let Some(capture) = state.pass_times.take() else {
+            return;
+        };
+        let start = match (state.times.stamped, state.times.gpu) {
+            (Stamped::Read(Some((ticks, _))), Some((host, _))) => Some((ticks, host)),
+            _ => None,
+        };
+        let pair = state.times.pair.map(|reading| reading.pair);
+        let completed = state.times.completed;
+        drop(state);
+        let placement = crate::pass_times::Placement {
+            clock: self.device.shared().timing.clock(),
+            pair,
+            start,
+            completed,
+        };
+        crate::pass_times::read(capture, placement);
     }
 
     /// A deferred command buffer of `level` of its replays, where the device records them so and
@@ -3748,16 +3793,23 @@ impl CommandBufferShared {
         state: &mut State,
         level: vk::CommandBufferLevel,
     ) -> Result<vk::CommandBuffer, Error> {
-        hand_out(&self.device, self.pool(state)?, level)
+        let raw = hand_out(&self.device, self.pool(state)?, level)?;
+        // LOCAL (Atlas) diagnostic: the pass timer (`pass_times.rs`).
+        self.pass_times_handed_out(state, raw);
+        Ok(raw)
     }
 
     /// [`CommandBuffer::encoder_primary`]: a deferred one where the device records them so, to
     /// begin, whose replay takes the primary its replays' pool holds begun ahead (`recorder`).
     fn encoder_primary(&self, state: &mut State) -> Result<(vk::CommandBuffer, bool), Error> {
         if let Some(raw) = self.deferred(state, vk::CommandBufferLevel::PRIMARY)? {
+            // LOCAL (Atlas) diagnostic: the pass timer (`pass_times.rs`).
+            self.pass_times_handed_out(state, raw);
             return Ok((raw, false));
         }
         if let Some(buffer) = self.pool(state)?.take_begun() {
+            // LOCAL (Atlas) diagnostic: the pass timer (`pass_times.rs`).
+            self.pass_times_handed_out(state, buffer);
             return Ok((buffer, true));
         }
         Ok((self.allocate_raw(state)?, false))

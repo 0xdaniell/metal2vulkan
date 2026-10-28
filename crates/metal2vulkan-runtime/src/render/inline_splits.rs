@@ -577,7 +577,12 @@ fn record_kept(
         for step in &instance.before {
             step.record_in(raw, held);
         }
+        // LOCAL (Atlas) diagnostic: an instance after a split, to the pass timer (`pass_times.rs`).
+        let scope = crate::pass_times::scope(crate::pass_times::Tag::Pass(
+            crate::pass_times::PassAt::InlineSplit,
+        ));
         raw.cmd_begin_render_pass(held, &info, vk::SubpassContents::INLINE);
+        drop(scope);
         let begun = crate::work_counts::PassBegun::InlineSplit;
         shared.counts.render_pass_begun(begun);
         let mut draws = kept.room.recordings[..kept.draws].iter();

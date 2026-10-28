@@ -142,6 +142,8 @@ macro_rules! released {
                 const CALL: Call = Call::$call;
 
                 unsafe fn destroy(self, device: &ash::Device, _: Door) {
+                    // LOCAL (Atlas) diagnostic: the image census and registry (`image_log.rs`).
+                    crate::image_log::released(Call::$call, vk::Handle::as_raw(self));
                     // SAFETY: the caller's.
                     unsafe { device.$method(self, None) }
                 }

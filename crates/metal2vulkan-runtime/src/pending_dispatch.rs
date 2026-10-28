@@ -75,6 +75,8 @@ impl Recording {
         command_buffer: vk::CommandBuffer,
         pipelines: &[Arc<RawPipeline>],
     ) {
+        // LOCAL (Atlas) diagnostic: the program's dispatch, to the pass timer (`pass_times.rs`).
+        let _scope = crate::pass_times::scope(crate::pass_times::Tag::Guest);
         // SAFETY: the caller's contract; the gates lie in the command buffer's arena.
         unsafe {
             if let Some(preprocess) = &self.preprocess {

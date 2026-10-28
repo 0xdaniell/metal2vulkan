@@ -453,6 +453,8 @@ fn finish(watch: &Watch, lists: &mut FenceLists, mut finished: Vec<(usize, Submi
         for buffer in &ending {
             buffer.read_stamps();
             buffer.place_gpu_times();
+            // LOCAL (Atlas) diagnostic: the pass timer's units (`pass_times.rs`).
+            buffer.read_pass_times();
         }
     }
     drop(device);

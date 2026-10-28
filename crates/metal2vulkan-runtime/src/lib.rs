@@ -125,6 +125,8 @@ mod host_rt;
 #[cfg(unix)]
 mod host_shared_pointers;
 mod image_barrier;
+// LOCAL (Atlas) diagnostic: the image census and object registry (M2V_IMAGE_LOG).
+mod image_log;
 mod image_plan;
 mod in_place;
 mod in_place_check;
@@ -158,6 +160,8 @@ mod nan_clear;
 mod neutral;
 mod noted_apart;
 mod owned_kernel;
+// LOCAL (Atlas) diagnostic: the pass timer (M2V_PASS_TIMES).
+mod pass_times;
 mod pending_dispatch;
 mod pipeline;
 mod pixel_format_info;

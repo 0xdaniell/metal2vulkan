@@ -147,6 +147,8 @@ impl Vk {
         regions: &[vk::BufferCopy],
     ) {
         (self.copies).count("vkCmdCopyBuffer", Location::caller(), regions.len());
+        // LOCAL (Atlas) diagnostic: the caller's place, for the pass timer (`pass_times.rs`).
+        crate::pass_times::site(Location::caller());
         let splits = regions
             .iter()
             .filter(|region| split(region).is_some())
@@ -194,6 +196,8 @@ impl Vk {
         regions: &[vk::BufferImageCopy],
     ) {
         (self.copies).count("vkCmdCopyBufferToImage", Location::caller(), regions.len());
+        // LOCAL (Atlas) diagnostic: the caller's place, for the pass timer (`pass_times.rs`).
+        crate::pass_times::site(Location::caller());
         // SAFETY: the caller's contract.
         unsafe {
             (self.device).cmd_copy_buffer_to_image(command_buffer, src, dst, layout, regions);
@@ -216,6 +220,8 @@ impl Vk {
         regions: &[vk::BufferImageCopy],
     ) {
         (self.copies).count("vkCmdCopyImageToBuffer", Location::caller(), regions.len());
+        // LOCAL (Atlas) diagnostic: the caller's place, for the pass timer (`pass_times.rs`).
+        crate::pass_times::site(Location::caller());
         // SAFETY: the caller's contract.
         unsafe {
             (self.device).cmd_copy_image_to_buffer(command_buffer, src, layout, dst, regions);
@@ -238,10 +244,183 @@ impl Vk {
         regions: &[vk::ImageCopy],
     ) {
         (self.copies).count("vkCmdCopyImage", Location::caller(), regions.len());
+        // LOCAL (Atlas) diagnostic: the caller's place, for the pass timer (`pass_times.rs`).
+        crate::pass_times::site(Location::caller());
         // SAFETY: the caller's contract.
         unsafe {
             (self.device).cmd_copy_image(command_buffer, src, src_layout, dst, dst_layout, regions);
         }
+    }
+}
+
+/// LOCAL (Atlas) diagnostic: the commands the pass timer labels a unit of work by, each noting its
+/// caller's place for the command's entry point to take (`pass_times.rs`), then `ash`'s. A caller
+/// holding the `ash::Device` itself records through `ash`'s, unnoted.
+impl Vk {
+    /// `vkCmdDispatch`, its caller's place noted.
+    ///
+    /// # Safety
+    ///
+    /// As `ash::Device::cmd_dispatch`'s.
+    #[track_caller]
+    pub(crate) unsafe fn cmd_dispatch(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        x: u32,
+        y: u32,
+        z: u32,
+    ) {
+        crate::pass_times::site(Location::caller());
+        // SAFETY: the caller's.
+        unsafe { (self.device).cmd_dispatch(command_buffer, x, y, z) }
+    }
+
+    /// `vkCmdDispatchIndirect`, its caller's place noted.
+    ///
+    /// # Safety
+    ///
+    /// As `ash::Device::cmd_dispatch_indirect`'s.
+    #[track_caller]
+    pub(crate) unsafe fn cmd_dispatch_indirect(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        buffer: vk::Buffer,
+        offset: vk::DeviceSize,
+    ) {
+        crate::pass_times::site(Location::caller());
+        // SAFETY: the caller's.
+        unsafe { (self.device).cmd_dispatch_indirect(command_buffer, buffer, offset) }
+    }
+
+    /// `vkCmdFillBuffer`, its caller's place noted.
+    ///
+    /// # Safety
+    ///
+    /// As `ash::Device::cmd_fill_buffer`'s.
+    #[track_caller]
+    pub(crate) unsafe fn cmd_fill_buffer(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        buffer: vk::Buffer,
+        offset: vk::DeviceSize,
+        size: vk::DeviceSize,
+        data: u32,
+    ) {
+        crate::pass_times::site(Location::caller());
+        // SAFETY: the caller's.
+        unsafe { (self.device).cmd_fill_buffer(command_buffer, buffer, offset, size, data) }
+    }
+
+    /// `vkCmdUpdateBuffer`, its caller's place noted.
+    ///
+    /// # Safety
+    ///
+    /// As `ash::Device::cmd_update_buffer`'s.
+    #[track_caller]
+    pub(crate) unsafe fn cmd_update_buffer(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        buffer: vk::Buffer,
+        offset: vk::DeviceSize,
+        data: &[u8],
+    ) {
+        crate::pass_times::site(Location::caller());
+        // SAFETY: the caller's.
+        unsafe { (self.device).cmd_update_buffer(command_buffer, buffer, offset, data) }
+    }
+
+    /// `vkCmdClearColorImage`, its caller's place noted.
+    ///
+    /// # Safety
+    ///
+    /// As `ash::Device::cmd_clear_color_image`'s.
+    #[track_caller]
+    pub(crate) unsafe fn cmd_clear_color_image(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        image: vk::Image,
+        layout: vk::ImageLayout,
+        color: &vk::ClearColorValue,
+        ranges: &[vk::ImageSubresourceRange],
+    ) {
+        crate::pass_times::site(Location::caller());
+        // SAFETY: the caller's.
+        unsafe { (self.device).cmd_clear_color_image(command_buffer, image, layout, color, ranges) }
+    }
+
+    /// `vkCmdClearDepthStencilImage`, its caller's place noted.
+    ///
+    /// # Safety
+    ///
+    /// As `ash::Device::cmd_clear_depth_stencil_image`'s.
+    #[track_caller]
+    pub(crate) unsafe fn cmd_clear_depth_stencil_image(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        image: vk::Image,
+        layout: vk::ImageLayout,
+        value: &vk::ClearDepthStencilValue,
+        ranges: &[vk::ImageSubresourceRange],
+    ) {
+        crate::pass_times::site(Location::caller());
+        // SAFETY: the caller's.
+        unsafe {
+            (self.device).cmd_clear_depth_stencil_image(
+                command_buffer,
+                image,
+                layout,
+                value,
+                ranges,
+            )
+        }
+    }
+
+    /// `vkCmdBlitImage`, its caller's place noted.
+    ///
+    /// # Safety
+    ///
+    /// As `ash::Device::cmd_blit_image`'s.
+    #[track_caller]
+    pub(crate) unsafe fn cmd_blit_image(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        src: vk::Image,
+        src_layout: vk::ImageLayout,
+        dst: vk::Image,
+        dst_layout: vk::ImageLayout,
+        regions: &[vk::ImageBlit],
+        filter: vk::Filter,
+    ) {
+        crate::pass_times::site(Location::caller());
+        // SAFETY: the caller's.
+        unsafe {
+            (self.device).cmd_blit_image(
+                command_buffer,
+                src,
+                src_layout,
+                dst,
+                dst_layout,
+                regions,
+                filter,
+            )
+        }
+    }
+
+    /// `vkCmdBeginRenderPass`, its caller's place noted.
+    ///
+    /// # Safety
+    ///
+    /// As `ash::Device::cmd_begin_render_pass`'s.
+    #[track_caller]
+    pub(crate) unsafe fn cmd_begin_render_pass(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        begin: &vk::RenderPassBeginInfo<'_>,
+        contents: vk::SubpassContents,
+    ) {
+        crate::pass_times::site(Location::caller());
+        // SAFETY: the caller's.
+        unsafe { (self.device).cmd_begin_render_pass(command_buffer, begin, contents) }
     }
 }
 

@@ -451,6 +451,8 @@ pub(super) struct DeviceShared {
     pub(super) residency: super::host_residency::Sweeper,
     /// How its command buffers are timed on the GPU (`gpu_time.rs`).
     pub(super) timing: Timing,
+    /// LOCAL (Atlas) diagnostic: the pass timer, where `M2V_PASS_TIMES` is set (`pass_times.rs`).
+    pub(super) pass_times: Option<Arc<crate::pass_times::DeviceTimes>>,
     /// Its Vulkan views may present an image in another component layout: it has no portability
     /// subset, or the subset's `imageViewFormatReinterpretation` is enabled, by the runtime on a
     /// device it made or, on an adopted one, by the consumer, who says so
@@ -741,6 +743,10 @@ impl Drop for DeviceShared {
             // Nor a timestamp slot: each command buffer gave its slot back as it finished, or
             // with its state.
             self.timing.release(self.vk());
+            // LOCAL (Atlas) diagnostic: the pass timer's pools (`pass_times.rs`).
+            if let Some(times) = &self.pass_times {
+                times.release(self.vk());
+            }
         }
         // Nor a kept barrier command buffer: the queues are idle.
         self.scheduler.release_kept(self.vk());
@@ -1825,6 +1831,8 @@ impl Device {
             #[cfg(unix)]
             residency: Default::default(),
             timing,
+            // LOCAL (Atlas) diagnostic: the pass timer (`pass_times.rs`).
+            pass_times: crate::pass_times::DeviceTimes::new(timestamp_bits > 0, owned),
             view_reinterpretation,
             generated_commands,
             host_image_copy,

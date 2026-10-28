@@ -216,11 +216,16 @@ impl PassSteps {
                 .framebuffer(framebuffer)
                 .render_area(self.render_area)
                 .clear_values(self.clear_values.as_slice());
+            // LOCAL (Atlas) diagnostic: the pass's instance, to the pass timer (`pass_times.rs`).
+            let scope = crate::pass_times::scope(crate::pass_times::Tag::Pass(
+                crate::pass_times::PassAt::Instance,
+            ));
             raw.cmd_begin_render_pass(
                 command_buffer,
                 &begin,
                 vk::SubpassContents::SECONDARY_COMMAND_BUFFERS,
             );
+            drop(scope);
         }
     }
 
@@ -373,7 +378,13 @@ impl PassSteps {
                     .framebuffer(framebuffer.raw)
                     .render_area(self.render_area)
                     .clear_values(self.clear_values.as_slice());
+                // LOCAL (Atlas) diagnostic: the resolving instance, to the pass timer
+                // (`pass_times.rs`).
+                let scope = crate::pass_times::scope(crate::pass_times::Tag::Pass(
+                    crate::pass_times::PassAt::Resolve,
+                ));
                 raw.cmd_begin_render_pass(command_buffer, &begin, vk::SubpassContents::INLINE);
+                drop(scope);
                 raw.cmd_end_render_pass(command_buffer);
             }
         }

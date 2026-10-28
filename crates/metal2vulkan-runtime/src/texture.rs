@@ -1591,6 +1591,8 @@ impl Device {
     /// runtime extension, for a caller's helper texture).
     pub fn new_texture(&self, descriptor: &TextureDescriptor) -> Result<Texture, Error> {
         const CALL: &str = "new_texture";
+        // LOCAL (Atlas) diagnostic: the image census's purpose (`image_log.rs`).
+        let _purpose = crate::image_log::api("texture");
         self.keep_room();
         let descriptor = &self.texture_options(CALL, descriptor)?;
         // An `Outside` texture takes no ID, so no ID's limit applies.
@@ -2836,6 +2838,8 @@ impl Device {
     /// The image of `plan` for a texture of `layout` made with `descriptor` (and its hazard
     /// tracking mode `hazard`), checked against the device's limits for it, placed, and in the
     /// `GENERAL` layout.
+    // LOCAL (Atlas) diagnostic: its caller's place, for the image census (`image_log.rs`).
+    #[track_caller]
     fn new_image(
         &self,
         plan: ImagePlan,
@@ -2855,6 +2859,8 @@ impl Device {
     /// shape was written and released; those it compresses read a fixed pattern, which the
     /// runtime does not give yet). The runtime's own images keep [`new_image`](Self::new_image)'s
     /// start: an image its first command writes in full need not be zeroed first.
+    // LOCAL (Atlas) diagnostic: its caller's place, for the image census (`image_log.rs`).
+    #[track_caller]
     fn new_texture_image(
         &self,
         plan: ImagePlan,
@@ -3030,6 +3036,8 @@ impl Device {
     /// [`new_image`](Self::new_image)'s image, of `identity`, its owner made by `owner` of its
     /// placement and `VkImage` (a heap's unaliased texture and a shadow whose copies leave an
     /// aspect out, `texture/heap.rs`; a view's shadow, `texture/view_shadow.rs`).
+    // LOCAL (Atlas) diagnostic: its caller's place, for the image census (`image_log.rs`).
+    #[track_caller]
     fn new_image_owned(
         &self,
         plan: ImagePlan,
@@ -3053,6 +3061,8 @@ impl Device {
     /// any command reads it: a texture's over a buffer (`storage_over_buffer`), and a heap
     /// texture's over the heap's bytes (`texture/heap.rs`, `new_heap_shadow` and
     /// `heap_planes_image`).
+    // LOCAL (Atlas) diagnostic: its caller's place, for the image census (`image_log.rs`).
+    #[track_caller]
     fn new_image_as_it_lies(
         &self,
         plan: ImagePlan,
@@ -3068,6 +3078,8 @@ impl Device {
     /// `start` says so, else zeroed: on the host where it takes host copies, else by a clear
     /// where one writes its format ([`clears_to_zero`](Self::clears_to_zero)), else by copies of
     /// the device's zeros. (or moved alone, [`Start::Moved`].)
+    // LOCAL (Atlas) diagnostic: its caller's place, for the image census (`image_log.rs`).
+    #[track_caller]
     fn new_image_starting(
         &self,
         plan: ImagePlan,
@@ -3080,6 +3092,17 @@ impl Device {
         let held = start == Start::Held;
         let moved = start == Start::Moved;
         let storage = descriptor.resource_options.storage_mode()?;
+        // LOCAL (Atlas) diagnostic: where the image was asked for, for the image census
+        // (`image_log.rs`).
+        let _origin = crate::image_log::origin(
+            std::panic::Location::caller(),
+            match storage {
+                StorageMode::Shared => "Shared",
+                StorageMode::Managed => "Managed",
+                StorageMode::Private => "Private",
+                StorageMode::Memoryless => "Memoryless",
+            },
+        );
         let class = plan.memory_class(storage, &self.properties().driver_defects);
         // A `Shared` or `Managed` texture's image with host-transfer usage where the device
         // copies on the host and makes and places it so (`texture/host_copy.rs`), else as
@@ -3630,6 +3653,8 @@ impl Heap {
     /// Refused for a placement heap, whose textures take an offset (`Invalid`, as for its
     /// buffers).
     pub fn new_texture(&self, descriptor: &TextureDescriptor) -> Result<Texture, Error> {
+        // LOCAL (Atlas) diagnostic: the image census's purpose (`image_log.rs`).
+        let _purpose = crate::image_log::api("heap-texture");
         let descriptor = &self.device().texture_options("new_texture", descriptor)?;
         match self.heap_type() {
             HeapType::Sparse => self.device().new_sparse_texture(self, descriptor),
@@ -3664,6 +3689,8 @@ impl Heap {
         descriptor: &TextureDescriptor,
         offset: u64,
     ) -> Result<Texture, Error> {
+        // LOCAL (Atlas) diagnostic: the image census's purpose (`image_log.rs`).
+        let _purpose = crate::image_log::api("heap-texture");
         let device = self.device();
         let descriptor = &device.texture_options("new_texture_at_offset", descriptor)?;
         device.new_heap_texture(self, descriptor, Some(offset))

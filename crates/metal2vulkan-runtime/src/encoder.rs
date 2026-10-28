@@ -428,6 +428,14 @@ impl EncoderCore {
         if let Some(problem) = state.refusal() {
             return Err(invalid(call, problem));
         }
+        // LOCAL (Atlas) diagnostic: the pass timer's encoder (`pass_times.rs`).
+        crate::pass_times::encoder_opened(
+            command_buffer.device(),
+            command_buffer.command_queue(),
+            command_buffer.pass_times_key(),
+            &mut state.pass_times,
+            kind,
+        );
         // The pool's primary begun ahead where it holds one (`spares.rs`).
         let (raw, begun) = command_buffer.encoder_primary(&mut state)?;
         let shared = command_buffer.device().shared();
@@ -1058,6 +1066,8 @@ impl EncoderCore {
             // SAFETY: as in `barrier`.
             unsafe { barrier.record(device, raw) };
         }
+        // LOCAL (Atlas) diagnostic: the program's command, to the pass timer (`pass_times.rs`).
+        let _scope = crate::pass_times::scope(crate::pass_times::Tag::Guest);
         record(device, raw);
     }
 

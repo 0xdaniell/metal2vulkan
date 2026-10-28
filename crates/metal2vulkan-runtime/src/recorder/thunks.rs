@@ -170,12 +170,16 @@ macro_rules! commands {
                 command_buffer: vk::CommandBuffer,
                 $($a: $t,)*
             ) $(-> $r)? {
+                // LOCAL (Atlas) diagnostic: the pass timer's hook (`pass_times.rs`).
+                crate::pass_times::hook!(before $f, stamps::<S>(), command_buffer $(, $a)*);
                 // A deferred command buffer's command goes into its log (`recorder`).
                 // SAFETY: the caller records `command_buffer` alone (Vulkan's external
                 // synchronization); its arguments are as the command takes them.
                 let logged =
                     unsafe { super::handles::record(command_buffer, |log| log.$f($($a,)*)) };
                 if let Some(logged) = logged {
+                    // LOCAL (Atlas) diagnostic: the pass timer's hook (`pass_times.rs`).
+                    crate::pass_times::hook!(after $f, stamps::<S>(), command_buffer $(, $a)*);
                     return logged;
                 }
                 let real = REAL.$f[S].load(Ordering::Acquire);
@@ -184,16 +188,28 @@ macro_rules! commands {
                 }
                 // SAFETY: the slot's device's driver gave this command (`store`), of this
                 // signature; the caller's arguments are as the command takes them.
-                unsafe {
+                let answer = unsafe {
                     let real = std::mem::transmute::<
                         *mut c_void,
                         unsafe extern "system" fn(vk::CommandBuffer, $($t,)*) $(-> $r)?,
                     >(real);
                     real(command_buffer, $($a,)*)
-                }
+                };
+                // LOCAL (Atlas) diagnostic: the pass timer's hook (`pass_times.rs`).
+                crate::pass_times::hook!(after $f, stamps::<S>(), command_buffer $(, $a)*);
+                answer
             }
         )*
     };
+}
+
+/// LOCAL (Atlas) diagnostic: slot `S`'s own timestamp commands, which the pass timer records its
+/// units' timestamps through (`pass_times.rs`).
+fn stamps<const S: usize>() -> crate::pass_times::Stamps {
+    crate::pass_times::Stamps {
+        write: cmd_write_timestamp::<S>,
+        reset: cmd_reset_query_pool::<S>,
+    }
 }
 
 commands! {

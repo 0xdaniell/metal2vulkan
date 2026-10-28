@@ -296,6 +296,8 @@ impl Buffer {
         offset: u64,
         bytes_per_row: u64,
     ) -> Result<Texture, Error> {
+        // LOCAL (Atlas) diagnostic: the image census's purpose (`image_log.rs`).
+        let _purpose = crate::image_log::api("buffer-texture");
         self.texture_over(
             "new_texture",
             descriptor,
@@ -434,6 +436,8 @@ impl Buffer {
         descriptor: &TextureDescriptor,
         plane: IoSurfacePlane,
     ) -> Result<Texture, Error> {
+        // LOCAL (Atlas) diagnostic: the image census's purpose (`image_log.rs`).
+        let _purpose = crate::image_log::api("iosurface-plane");
         if plane.client_direction.is_some() {
             return Err(Error::AppleOnly(AppleOnly::SurfaceClientDirection));
         }

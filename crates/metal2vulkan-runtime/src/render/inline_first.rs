@@ -331,6 +331,11 @@ impl RenderLowering {
                 if matches!(self.inline, Inline::Open { .. }) && records && !capture {
                     self.inline = Inline::Never;
                     (self.core.device().shared().counts).pass_not_inline(NotInline::Draws);
+                    // LOCAL (Atlas) diagnostic: to the pass timer (`pass_times.rs`).
+                    crate::pass_times::note_not_inline(
+                        self.core.command_buffer(),
+                        NotInline::Draws,
+                    );
                 }
                 None
             }
@@ -369,19 +374,30 @@ impl RenderLowering {
             } => instance,
             Next::New { split: true, .. } => {
                 counts.pass_not_inline(NotInline::Draws);
+                // LOCAL (Atlas) diagnostic: to the pass timer (`pass_times.rs`).
+                crate::pass_times::note_not_inline(self.core.command_buffer(), NotInline::Draws);
                 return Ok(None);
             }
         };
         if stood.is_some() {
             counts.pass_not_inline(NotInline::StandIn);
+            // LOCAL (Atlas) diagnostic: to the pass timer (`pass_times.rs`).
+            crate::pass_times::note_not_inline(self.core.command_buffer(), NotInline::StandIn);
             return Ok(None);
         }
         if !instance.shape.storage.is_empty() {
             counts.pass_not_inline(NotInline::Storage);
+            // LOCAL (Atlas) diagnostic: to the pass timer (`pass_times.rs`).
+            crate::pass_times::note_not_inline(self.core.command_buffer(), NotInline::Storage);
             return Ok(None);
         }
         if writes {
             counts.pass_not_inline(NotInline::MemorylessWrites);
+            // LOCAL (Atlas) diagnostic: to the pass timer (`pass_times.rs`).
+            crate::pass_times::note_not_inline(
+                self.core.command_buffer(),
+                NotInline::MemorylessWrites,
+            );
             return Ok(None);
         }
         let plain = made
@@ -405,6 +421,8 @@ impl RenderLowering {
             && !instance.shader_tests;
         if !plain {
             counts.pass_not_inline(NotInline::Draws);
+            // LOCAL (Atlas) diagnostic: to the pass timer (`pass_times.rs`).
+            crate::pass_times::note_not_inline(self.core.command_buffer(), NotInline::Draws);
             return Ok(None);
         }
         let device = self.core.device().clone();
@@ -498,7 +516,12 @@ impl RenderLowering {
         // and framebuffer are live until the command buffer completes (the encoder holds them
         // to its end, which retains them), the render area is the framebuffer's extent, and
         // every image rests in `GENERAL`.
+        // LOCAL (Atlas) diagnostic: the pass's first instance, to the pass timer (`pass_times.rs`).
+        let scope = crate::pass_times::scope(crate::pass_times::Tag::Pass(
+            crate::pass_times::PassAt::Inline,
+        ));
         unsafe { raw.cmd_begin_render_pass(held, &info, vk::SubpassContents::INLINE) };
+        drop(scope);
         device.shared().counts.render_pass_begun(PassBegun::Inline);
         self.current.draws = held;
         self.current.inline = true;

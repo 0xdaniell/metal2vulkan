@@ -1811,6 +1811,11 @@ impl CommandBuffer {
             None => EncoderCore::open(self, CALL, EncoderKind::Render, false)?,
             Some(_) => EncoderCore::replaying(self, false)?,
         };
+        // LOCAL (Atlas) diagnostic: why the pass's first instance does not record inline, to the
+        // pass timer (`pass_times.rs`).
+        if let (Err(why), None) = (&opens, &again) {
+            crate::pass_times::note_not_inline(core.command_buffer(), *why);
+        }
         if let Some(pass) = &rate_map {
             let (map, state) = pass.taken();
             core.take_rate_map(map, state);
@@ -6368,6 +6373,8 @@ impl RenderLowering {
                     (false, false) => cause,
                 };
                 self.core.device().shared().counts.instance_split(cause);
+                // LOCAL (Atlas) diagnostic: the split's cause, to the pass timer (`pass_times.rs`).
+                crate::pass_times::note_split(self.core.command_buffer(), cause);
                 let previous = std::mem::replace(&mut self.current, *instance);
                 self.earlier.push(previous);
                 self.barrier_splits += usize::from(self.barrier);
