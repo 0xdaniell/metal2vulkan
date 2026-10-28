@@ -39,6 +39,7 @@
 //!   usage says. A texture reached through an argument buffer without `use_resource` registers
 //!   nothing, which Metal's contract does not allow.
 
+use crate::live::LiveFacts as _; // LOCAL (Atlas): live fact switches
 use super::super::key_hash::KeyMap;
 use super::super::resource::ResourceKey;
 use super::super::tracker::{Access, Use, UseRange};
@@ -59,7 +60,7 @@ pub(crate) const HELD: ImageLayout = ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIM
 /// Whether a device's own texture of `plan` is held between passes on `device` (the module docs).
 pub(crate) fn eligible(device: &Device, plan: &ImagePlan) -> bool {
     let measured = (device.properties().driver_facts)
-        .contains(&DriverFact::MultisampledDepthFasterOutOfGeneral);
+        .live_has(DriverFact::MultisampledDepthFasterOutOfGeneral);
     let depth = plan
         .format
         .block()

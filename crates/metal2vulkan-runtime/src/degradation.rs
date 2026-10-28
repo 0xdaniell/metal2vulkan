@@ -53,6 +53,7 @@
 //!   texels the device decodes otherwise than Metal where the device makes it (`texture.rs`,
 //!   `texture/shared.rs`, `texture/heap.rs`).
 
+use crate::live::LiveFacts as _; // LOCAL (Atlas): live fact switches
 use super::attachment_stand_in::{Cause, StandIn};
 use super::color_resolve;
 use super::device::{DebugMessage, Device, MessageKind, MessageSeverity};
@@ -4117,7 +4118,7 @@ impl HandedToMetal {
     ) -> Option<Self> {
         let facts = &device.properties().driver_facts;
         whole
-            .filter(|_| facts.contains(&DriverFact::DontCareStoreIsMetals))
+            .filter(|_| facts.live_has(DriverFact::DontCareStoreIsMetals))
             .map(|whole| HandedToMetal {
                 handed: render_target::handed_dont_care(device, layout, whole.shape),
                 drew: whole.drew,
@@ -4253,7 +4254,7 @@ impl Device {
         let split_form = self
             .properties()
             .driver_facts
-            .contains(&DriverFact::InterlockedPassSplitNoSlower);
+            .live_has(DriverFact::InterlockedPassSplitNoSlower);
         let storage_alone = |pair: &[S]| {
             let (a, b) = (of(&pair[0]), of(&pair[1]));
             a.storage != b.storage

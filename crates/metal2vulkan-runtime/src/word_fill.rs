@@ -18,6 +18,7 @@
 //! - **Counted.** Each fill counts as one of the two forms (`WorkCounts::fills_recorded` and
 //!   `fills_by_transfers`), so a run shows which its device took.
 
+use crate::live::LiveFacts as _; // LOCAL (Atlas): live fact switches
 use crate::Device;
 use ash::vk;
 use metal2vulkan::device::DriverFact;
@@ -81,7 +82,7 @@ pub(crate) unsafe fn record(
     let by_transfers = owner
         .properties()
         .driver_facts
-        .contains(&DriverFact::FillCompiledPerCommandPool);
+        .live_has(DriverFact::FillCompiledPerCommandPool);
     if words.is_empty() {
         return;
     }

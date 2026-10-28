@@ -131,6 +131,7 @@
 //!   until it completes. A render pass is never changed once made, so one serves every encoder
 //!   and thread at once. The framebuffer is made per instance; its command buffer holds it.
 
+use crate::live::LiveFacts as _; // LOCAL (Atlas): live fact switches
 use super::attachment_stand_in::Cause;
 use super::attachmentless;
 use super::binding_view::VkView;
@@ -403,8 +404,8 @@ impl DontCare {
     /// How `device` stores such an attachment.
     pub(super) fn of(device: &Device) -> Self {
         let facts = &device.properties().driver_facts;
-        match facts.contains(&DriverFact::DontCareStoreIsOneOfMetals)
-            || facts.contains(&DriverFact::DontCareStoreIsMetals)
+        match facts.live_has(DriverFact::DontCareStoreIsOneOfMetals)
+            || facts.live_has(DriverFact::DontCareStoreIsMetals)
         {
             true => Self::Discarded,
             false => Self::Stored,
@@ -926,7 +927,7 @@ pub(super) fn depth_layout(device: &Device, layout: &PassLayout) -> Result<vk::I
         return Ok(general);
     };
     let measured = (device.properties().driver_facts)
-        .contains(&DriverFact::MultisampledDepthFasterOutOfGeneral);
+        .live_has(DriverFact::MultisampledDepthFasterOutOfGeneral);
     if !measured || ds.target.samples < 2 {
         return Ok(general);
     }

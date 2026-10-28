@@ -262,6 +262,7 @@
 //!   draws at once runs once per group of them: the encoder records the first group's pass, and
 //!   as it ends each later group's, from its log, over a twin of the depth and stencil.
 
+use crate::live::LiveFacts as _; // LOCAL (Atlas): live fact switches
 use super::address_map::{self, SamplerMaps};
 use super::amplification::{Amplification, VertexAmplificationViewMapping};
 use super::argument_table::{check_index, ArgumentTable};
@@ -5624,7 +5625,7 @@ impl RenderLowering {
             && device
                 .properties()
                 .driver_facts
-                .contains(&DriverFact::RobustIndexFetchReadsZero)
+                .live_has(DriverFact::RobustIndexFetchReadsZero)
     }
 
     /// Bring `live`, the bind state the encoder's last draw bound, to the encoder's tables as a
@@ -7857,7 +7858,7 @@ impl RenderLowering {
         // the draw on: the encoder's layout once the draw is recorded.
         let storage = self.storage_attachments(graphics)?;
         let colors_ordered =
-            (device.properties().driver_facts).contains(&DriverFact::InterlockOrdersDraws);
+            (device.properties().driver_facts).live_has(DriverFact::InterlockOrdersDraws);
         let (interlocked, interlocked_writes) =
             InterlockedStorage::of(graphics, &storage, colors_ordered);
         let failing = match &failing_state {

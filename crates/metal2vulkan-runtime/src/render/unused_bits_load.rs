@@ -68,6 +68,7 @@
 //!   reaches the rest through a heap or a sparse heap, which make one of it as the device does
 //!   (`metal::format::padded_words`).
 
+use crate::live::LiveFacts as _; // LOCAL (Atlas): live fact switches
 use super::capture::CapturedReach;
 use crate::buffer_texture::Texels;
 use crate::clear_reach::{DrawnTiles, PassReach};
@@ -270,7 +271,7 @@ pub(super) fn metals_store(device: &Device) -> bool {
     device
         .properties()
         .driver_facts
-        .contains(&DriverFact::TileStoreIsMetals)
+        .live_has(DriverFact::TileStoreIsMetals)
 }
 
 /// Whether `color` is of a format the load pass rewrites ([`rewrites`]), loaded and not

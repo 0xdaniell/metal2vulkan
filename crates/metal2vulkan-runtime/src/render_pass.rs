@@ -92,6 +92,7 @@
 //! framebuffer limits is refused `Unsupported` (`Feature::RenderTargetSize`), naming the limit
 //! (`framebuffer_fits`).
 
+use crate::live::LiveFacts as _; // LOCAL (Atlas): live fact switches
 use super::attachment_stand_in::{self, Cause, StandIn};
 use super::binding_view::views_as;
 use super::buffer::Buffer;
@@ -1786,7 +1787,7 @@ pub(super) fn layout(
     let metals = device
         .properties()
         .driver_facts
-        .contains(&DriverFact::ColorClearIsMetals);
+        .live_has(DriverFact::ColorClearIsMetals);
     for color in colors.iter_mut().flatten() {
         let Some(clear) = color.withheld_clear else {
             continue;
@@ -2051,7 +2052,7 @@ fn positioned_stand_in(
     let planes = device
         .properties()
         .driver_facts
-        .contains(&DriverFact::PositionedDepthReadAtStandardPositions);
+        .live_has(DriverFact::PositionedDepthReadAtStandardPositions);
     let positioned = target.format.block().is_some_and(|b| b.depth.is_some())
         && (!flagged || planes)
         && !memoryless(&target.texture)

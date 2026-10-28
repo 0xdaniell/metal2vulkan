@@ -79,6 +79,7 @@
 //!   did not fit); the device's dma-buf memories (`dma_buf_memories_live`) and its
 //!   imports of host pages by their pointer (`host_imports_live`) fall as imports are released.
 
+use crate::live::LiveFacts as _; // LOCAL (Atlas): live fact switches
 use super::buffer::{FixedPages, HostImport, Imported, Pages, Shape};
 use super::device::lock;
 use super::dma_buf::{DmaBufRequest, DmaBufSource};
@@ -220,7 +221,7 @@ impl Again {
         (length, window, class): (u64, ImportWindow, MemoryClass),
     ) -> Option<Again> {
         let follows = (device.properties().driver_facts)
-            .contains(&DriverFact::PointerImportsFollowTheirAddress);
+            .live_has(DriverFact::PointerImportsFollowTheirAddress);
         follows.then(|| Again {
             device: device.clone(),
             from: AgainFrom::Pointer(ImportedAt(pointer)),

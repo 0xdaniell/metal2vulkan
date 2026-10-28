@@ -88,6 +88,7 @@
 //! runtime announces `shader-resolve` (performance) for the extra pass (naming the copy where the
 //! resolve reads one), and `unmeasured-resolve` (precision) at more than 4 samples.
 
+use crate::live::LiveFacts as _; // LOCAL (Atlas): live fact switches
 use super::binding_view::{views_as, VkView};
 use super::blit::TRANSFER;
 use super::command_buffer::CommandBuffer;
@@ -128,7 +129,7 @@ pub(super) fn average_is_metals(device: &Device, samples: u32) -> bool {
         && device
             .properties()
             .driver_facts
-            .contains(&DriverFact::ColorResolveAverageIsMetals)
+            .live_has(DriverFact::ColorResolveAverageIsMetals)
 }
 
 /// The resolve of a multisampled color attachment of the extended-range format `pf`, held in its

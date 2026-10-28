@@ -59,6 +59,7 @@
 //! device; a copy's descriptor set and framebuffer are its own, held by its command buffer until
 //! it completes.
 
+use crate::live::LiveFacts as _; // LOCAL (Atlas): live fact switches
 use super::binding_view::VkView;
 use super::degradation::Degradation;
 use super::device::{device_error, lock};
@@ -116,8 +117,8 @@ pub(super) fn copies_exactly(device: &Device, format: Format) -> bool {
 
 /// [`copies_exactly`] on a driver with `facts`.
 fn copies_exactly_by(facts: &BTreeSet<DriverFact>, format: Format) -> bool {
-    (float_depth(format) && facts.contains(&DriverFact::FragmentDepthStoresUnchanged))
-        || (unorm16_depth(format) && facts.contains(&DriverFact::FragmentDepthKeepsDepth16Codes))
+    (float_depth(format) && facts.live_has(DriverFact::FragmentDepthStoresUnchanged))
+        || (unorm16_depth(format) && facts.live_has(DriverFact::FragmentDepthKeepsDepth16Codes))
 }
 
 /// What the draw does to a depth aspect it writes.

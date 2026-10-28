@@ -41,6 +41,7 @@
 //! - **Counted.** `WorkCounts::row_copies`, `row_copy_regions`, `row_copy_regions_most` and
 //!   `row_copies_dispatched`.
 
+use crate::live::LiveFacts as _; // LOCAL (Atlas): live fact switches
 use super::owned_kernel::{OwnedBinds, OwnedKernel, OwnedModule, OwnedSet, OwnedSets};
 use super::tracker::Access;
 use super::Device;
@@ -211,7 +212,7 @@ impl RowsDispatch {
         let faster = device
             .properties()
             .driver_facts
-            .contains(&DriverFact::RowCopiesDispatchFaster);
+            .live_has(DriverFact::RowCopiesDispatchFaster);
         if !faster
             || regions.len() < DISPATCH_ROWS
             || src == vk::Buffer::null()

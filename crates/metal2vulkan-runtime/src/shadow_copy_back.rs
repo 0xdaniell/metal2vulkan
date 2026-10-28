@@ -49,6 +49,7 @@
 //! storage buffer range or workgroup counts, a buffer whose `VkBuffer` went, or a set the device
 //! does not make: each copies back as before, the exact form every device takes.
 
+use crate::live::LiveFacts as _; // LOCAL (Atlas): live fact switches
 use super::image_plan::{compatible, ImageFacts, ImagePlan};
 use super::owned_kernel::{OwnedBinds, OwnedKernel, OwnedModule, OwnedSet};
 use super::Device;
@@ -77,7 +78,7 @@ pub(super) fn dispatches(device: &Device) -> bool {
     device
         .properties()
         .driver_facts
-        .contains(&DriverFact::ShadowCopyBackDispatchFaster)
+        .live_has(DriverFact::ShadowCopyBackDispatchFaster)
 }
 
 /// Whether `device` takes a merged texture's copy in and its keep as one dispatch, its shadows'
@@ -86,7 +87,7 @@ pub(super) fn dispatches_in(device: &Device) -> bool {
     device
         .properties()
         .driver_facts
-        .contains(&DriverFact::ShadowCopyInDispatchFaster)
+        .live_has(DriverFact::ShadowCopyInDispatchFaster)
 }
 
 /// The unsigned-integer format of a texel `bytes` wide that a [`WordView`] takes, and the view as

@@ -90,6 +90,7 @@
 //! image or backing that has it, which an image copy fills and empties at the same sample count
 //! (`attachment_stand_in.rs`).
 
+use crate::live::LiveFacts as _; // LOCAL (Atlas): live fact switches
 use super::color_resolve;
 use super::depth_stencil_scratch;
 use super::device::lock;
@@ -432,7 +433,7 @@ impl Device {
         texture_type: TextureType,
     ) -> Result<ImagePlan, Error> {
         let keeps_hiz =
-            (self.properties().driver_facts).contains(&DriverFact::SampledDepthKeepsHiZ);
+            (self.properties().driver_facts).live_has(DriverFact::SampledDepthKeepsHiZ);
         let plan = match hiz_candidate(&plan, self.compile_device().profile(), keeps_hiz) {
             Some(candidate) => self.if_made(plan, candidate, texture_type)?,
             None => plan,

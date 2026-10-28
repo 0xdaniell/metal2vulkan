@@ -53,6 +53,7 @@
 //!   in-process handle opens new textures over the same image.
 //! - **Not yet:** blits of textures over buffers are refused `NotImplemented`.
 
+use crate::live::LiveFacts as _; // LOCAL (Atlas): live fact switches
 use super::address::{ObjectsToken, RangeToken};
 use super::address_map::AddressModeMap;
 use super::attachment_stand_in::KeptBacking;
@@ -1825,7 +1826,7 @@ impl Device {
         // every queue's work: announced before the call that waits.
         let first_sparse = !shared.sparse_image_made.swap(true, Ordering::Relaxed);
         let facts = &self.properties().driver_facts;
-        if first_sparse && facts.contains(&DriverFact::FirstSparseResourceWaitsForQueues) {
+        if first_sparse && facts.live_has(DriverFact::FirstSparseResourceWaitsForQueues) {
             self.degrade(Degradation::FirstSparseResourceWait, || {
                 let object = format!(
                     "the device's first sparse texture, {pixel_format:?} {texture_type:?} of \
@@ -3489,7 +3490,7 @@ impl Device {
             && self
                 .properties()
                 .driver_facts
-                .contains(&DriverFact::DepthStencilImagesStayGpuOptimized)
+                .live_has(DriverFact::DepthStencilImagesStayGpuOptimized)
     }
 
     /// Announce `optimized-depth-stencil-texture` for a depth or stencil texture of `descriptor`

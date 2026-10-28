@@ -57,6 +57,7 @@
 //! [`residual_made`]: RenderVariant::residual_made
 //! [`residual_drawn`]: RenderVariant::residual_drawn
 
+use crate::live::LiveFacts as _; // LOCAL (Atlas): live fact switches
 use super::{DrawPipeline, GraphicsState, RenderVariant};
 use crate::degradation::BoundFormats;
 use crate::pipeline::graphics::GraphicsKey;
@@ -177,5 +178,5 @@ pub(crate) fn reads_views_at_bind(device: &crate::Device) -> bool {
 /// [`reads_views_at_bind`] of a device's driver facts alone, which a test can hand the facts of
 /// each committed profile: the fact, and nothing of the driver's identity.
 pub(crate) fn views_read_at_bind(facts: &BTreeSet<DriverFact>) -> bool {
-    facts.contains(&DriverFact::ConstantOffsetUniformReadsPreloaded)
+    facts.live_has(DriverFact::ConstantOffsetUniformReadsPreloaded)
 }

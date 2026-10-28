@@ -24,6 +24,8 @@
 #![warn(missing_docs)]
 
 mod address;
+/// LOCAL (Atlas): live experiment switches (`M2V_LIVE`).
+pub mod live;
 mod address_map;
 mod address_pool;
 mod amplification;

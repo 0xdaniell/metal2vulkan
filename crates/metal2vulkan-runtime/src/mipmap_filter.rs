@@ -28,6 +28,7 @@
 //! scratch past `max_buffer_length`, a dispatch past `maxComputeWorkGroupCount`) or the scratch's
 //! memory runs out, nothing is recorded and the call is refused.
 
+use crate::live::LiveFacts as _; // LOCAL (Atlas): live fact switches
 use super::binding_view::{views_as, VkView};
 use super::blit::BlitCommandEncoder;
 use super::error::Error;
@@ -306,6 +307,6 @@ fn fetch_view(plan: &ImagePlan, facts: &ImageFacts<'_>, device: &super::Device) 
         || device
             .properties()
             .driver_facts
-            .contains(&DriverFact::SampledFetchRecoversCodes);
+            .live_has(DriverFact::SampledFetchRecoversCodes);
     (sampled && exact).then_some(view)
 }

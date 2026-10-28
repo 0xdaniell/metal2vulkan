@@ -195,6 +195,7 @@
 //!   answers `heap`, `heap_offset`, `make_aliasable` and `is_aliasable` through the buffer, which
 //!   is no resource of the program's (Metal's texture answers `buffer` nil).
 
+use crate::live::LiveFacts as _; // LOCAL (Atlas): live fact switches
 use super::first_move::FirstMove;
 use super::heap_tiled::{
     footprint_size, metal_compresses_layout, metal_heap_layout, modelled_size, own_heap_layout,
@@ -2026,7 +2027,7 @@ impl Device {
             };
         }
         let facts = &self.properties().driver_facts;
-        if facts.contains(&DriverFact::DepthStencilImagesLieApart) && !colour(&optimal) {
+        if facts.live_has(DriverFact::DepthStencilImagesLieApart) && !colour(&optimal) {
             let (_, length) = heap_planes(
                 optimal.format,
                 optimal.pixel_format,
@@ -2048,7 +2049,7 @@ impl Device {
             });
         }
         let hides =
-            colour(&optimal) && facts.contains(&DriverFact::CompressedImagesHideAliasedWrites);
+            colour(&optimal) && facts.live_has(DriverFact::CompressedImagesHideAliasedWrites);
         if !hides {
             return Ok(HeapImage {
                 plan: optimal,
@@ -2058,7 +2059,11 @@ impl Device {
             });
         }
         let policy = self.compile_device().policy().heap_compression;
-        if compressed && policy == HeapCompressionPolicy::Compressed {
+        // LOCAL (Atlas): the live switch `heap_compressed` overrides the policy for the heaps'
+        // textures made after it changes (`live.rs`).
+        let take_compressed =
+            crate::live::on("heap_compressed", policy == HeapCompressionPolicy::Compressed);
+        if compressed && take_compressed {
             return Ok(HeapImage {
                 plan: optimal,
                 tiling: vk::ImageTiling::OPTIMAL,
@@ -2095,7 +2100,7 @@ impl Device {
         let facts = shared.textures.facts(self.compile_device().profile());
         let transfer = FormatFeatureFlags2::HOST_IMAGE_TRANSFER;
         let keeps = (self.properties().driver_facts)
-            .contains(&DriverFact::HostTransferImagesKeepTheirBytes);
+            .live_has(DriverFact::HostTransferImagesKeepTheirBytes);
         if !shared.host_image_copy || !keeps || !facts.optimal(optimal.format).contains(transfer) {
             return Ok(None);
         }
@@ -2418,7 +2423,7 @@ impl Device {
         // A driver that lays depth and stencil images apart from their memory makes no linear
         // one over it (MoltenVK: Metal makes no depth texture over a buffer).
         let driver = &self.properties().driver_facts;
-        let apart = !colour(&linear) && driver.contains(&DriverFact::DepthStencilImagesLieApart);
+        let apart = !colour(&linear) && driver.live_has(DriverFact::DepthStencilImagesLieApart);
         // Over pages imported as dma-buf memory (`dma_buf.rs`), an image of the driver's
         // `DRM_FORMAT_MOD_LINEAR` layout, bound to a dedicated import of a dma-buf of its own
         // pages as the texture is made (`heap_texture_at`), where it fits the answer; else the

@@ -48,6 +48,7 @@
 //! The device's image limits for the result (`vkGetPhysicalDeviceImageFormatProperties2`) are
 //! checked by [`check_image_limits`].
 
+use crate::live::LiveFacts as _; // LOCAL (Atlas): live fact switches
 use super::chroma_pairs::plan_pairs;
 use super::framebuffer_fetch;
 use super::memory::MemoryClass;
@@ -115,10 +116,10 @@ impl DepthImageFacts {
     /// The depth-image facts among a driver's `facts`.
     pub(super) fn of(facts: &BTreeSet<DriverFact>) -> DepthImageFacts {
         DepthImageFacts {
-            denormals: facts.contains(&DriverFact::DepthImageKeepsDenormals),
-            outside_unit_range: facts.contains(&DriverFact::DepthImageKeepsValuesOutsideUnitRange),
-            test_denormals: facts.contains(&DriverFact::DepthTestKeepsDenormals),
-            test_magnitudes: facts.contains(&DriverFact::DepthTestComparesMagnitudes),
+            denormals: facts.live_has(DriverFact::DepthImageKeepsDenormals),
+            outside_unit_range: facts.live_has(DriverFact::DepthImageKeepsValuesOutsideUnitRange),
+            test_denormals: facts.live_has(DriverFact::DepthTestKeepsDenormals),
+            test_magnitudes: facts.live_has(DriverFact::DepthTestComparesMagnitudes),
         }
     }
 }

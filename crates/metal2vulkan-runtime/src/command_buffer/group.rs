@@ -79,6 +79,7 @@
 //!   keeps with their room: the scheduler thread allocates nothing for it
 //!   (`runtime_lane::frame_costs`, `a_frame_s_commits_allocate_within_their_bound`).
 
+use crate::live::LiveFacts as _; // LOCAL (Atlas): live fact switches
 use super::submit::Submission;
 use super::{submission_error, CommandBufferShared};
 use crate::degradation::Degradation;
@@ -179,7 +180,7 @@ const WAITED_FOR: u8 = 2;
 /// it, and nothing of the driver's identity, so a test can hand it the facts of each committed
 /// profile (`tests::batches::only_drivers_measured_to_merge_their_submissions_group_their_batches`).
 pub(crate) fn merges_submissions(facts: &BTreeSet<DriverFact>) -> bool {
-    facts.contains(&DriverFact::SubmissionsWithoutSignalsMerge)
+    facts.live_has(DriverFact::SubmissionsWithoutSignalsMerge)
 }
 
 /// What sent a group held (`WorkCounts::group_ends_full` and kin).
