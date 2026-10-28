@@ -5,9 +5,11 @@
 //!
 //! - **The switch** is read once. Unset (or empty), nothing changes: no query pool, no command,
 //!   no line; each hook is one check of a `OnceLock`.
-//! - **The window.** Set, a command buffer is captured only where the file `<dir>/on` exists as the
-//!   runtime begins recording it (its first encoder's opening, or its first `VkCommandBuffer`
-//!   handed out): checked once per command buffer. `touch <dir>/on` opens a window, `rm` closes
+//! - **The window.** Set, a command buffer is captured only where the file `<dir>/on` exists, or
+//!   the live switch `pass_times` is on (`live.rs`: `pass_times=1` in the file `M2V_LIVE` names,
+//!   which it re-reads at most once a second), as the runtime begins recording it (its first
+//!   encoder's opening, or its first `VkCommandBuffer` handed out): checked once per command
+//!   buffer. `touch <dir>/on` (or `pass_times=1`) opens a window, `rm` (or `pass_times=0`) closes
 //!   it; the first command buffer begun after the close flushes the lines held.
 //! - **Where the timestamps go.** Every routed command passes the recorder's entry points
 //!   (`recorder/thunks.rs`), whatever the runtime records it from (an encoder, its own kernels, a
@@ -521,7 +523,8 @@ fn decide<'a>(
 fn start(device: &Device, queue: &CommandQueue, key: usize) -> Option<Arc<Capture>> {
     let times = device.shared().pass_times.as_ref()?;
     let dir = dir()?;
-    if !dir.join("on").exists() {
+    // The window: `<dir>/on`, or the live switch `pass_times=1` (`live.rs`, `M2V_LIVE`).
+    if !dir.join("on").exists() && !crate::live::on("pass_times", false) {
         times.flush();
         return None;
     }
