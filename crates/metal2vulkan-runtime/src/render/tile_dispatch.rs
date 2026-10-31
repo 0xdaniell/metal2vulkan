@@ -154,6 +154,8 @@ pub(super) struct TileDispatch {
     /// attachment holds them: their origin and extent, inside the scratch images' extent (the
     /// pixels every dispatch of the pass covers, from the origin).
     copied: [[u32; 2]; 2],
+    /// LOCAL (Atlas): what the switches of `render/tile_writes.rs` took as the dispatch was made.
+    economy: super::tile_writes::Economy,
     layout: vk::PipelineLayout,
     sets: Vec<vk::DescriptorSet>,
     /// The dynamic offsets set 0 is bound with (`binding::dynamic_writes`).
@@ -174,6 +176,17 @@ pub(super) struct TileDispatch {
 /// One staged attachment's copies, ready to record: its image, the copy into the scratch and
 /// back, and the scratch's image.
 pub(super) type Staging = (vk::Image, (vk::ImageCopy, vk::ImageCopy), vk::Image);
+
+/// LOCAL (Atlas): the barrier that ends the copies in or the dispatch where
+/// [`Economy::narrow`](super::tile_writes::Economy) holds: from what just ran alone, the barriers
+/// around it ordering the rest (`render/tile_writes.rs`).
+fn scratch_barrier(narrow: bool, narrowed: Barrier) -> Barrier {
+    if narrow {
+        narrowed
+    } else {
+        Barrier::everything()
+    }
+}
 
 impl TileDispatch {
     /// The copies of each staged attachment of `layout` (the pass's, as it ends: a stand-in that
@@ -217,6 +230,7 @@ impl TileDispatch {
     ) {
         // SAFETY: the caller's contract.
         unsafe {
+            let narrow = self.economy.narrow;
             Barrier::everything().record(raw, command_buffer);
             for (own, (into, _), scratch) in copies {
                 raw.cmd_copy_image(
@@ -228,7 +242,7 @@ impl TileDispatch {
                     std::slice::from_ref(into),
                 );
             }
-            Barrier::everything().record(raw, command_buffer);
+            scratch_barrier(narrow, Barrier::copied_to_dispatch()).record(raw, command_buffer);
             if let Some(push) = raw.push_descriptor().filter(|_| !self.pushed.is_empty()) {
                 binding::push_set(
                     push,
@@ -268,16 +282,19 @@ impl TileDispatch {
                 }
                 raw.cmd_dispatch(command_buffer, *x, *y, *z);
             }
-            Barrier::everything().record(raw, command_buffer);
-            for (own, (_, back), scratch) in copies {
-                raw.cmd_copy_image(
+            // LOCAL (Atlas): nothing to copy back from a dispatch that wrote no staged cell.
+            if self.economy.copies_back {
+                scratch_barrier(narrow, Barrier::dispatched_to_copy()).record(raw, command_buffer);
+                for (own, (_, back), scratch) in copies {
+                    raw.cmd_copy_image(
                     command_buffer,
-                    *scratch,
-                    vk::ImageLayout::GENERAL,
-                    *own,
-                    vk::ImageLayout::GENERAL,
-                    std::slice::from_ref(back),
-                );
+                        *scratch,
+                        vk::ImageLayout::GENERAL,
+                        *own,
+                        vk::ImageLayout::GENERAL,
+                        std::slice::from_ref(back),
+                    );
+                }
             }
             Barrier::everything().record(raw, command_buffer);
         }
@@ -1199,6 +1216,8 @@ impl RenderLowering {
             None => None,
         };
         // Recording starts here: nothing below can be refused.
+        let economy =
+            super::tile_writes::Economy::now(&variant.pipeline().stage.spirv, cells.is_some());
         self.scratch.extend(made);
         self.tile_imageblock |= aliased_past;
         if let Some(made) = made_imageblock {
@@ -1220,6 +1239,7 @@ impl RenderLowering {
             after: self.earlier.len() + 1,
             staged,
             copied,
+            economy,
             layout: objects.layout(),
             sets: set.into_iter().collect(),
             offsets,

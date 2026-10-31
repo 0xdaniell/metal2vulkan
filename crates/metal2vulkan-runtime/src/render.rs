@@ -413,6 +413,7 @@ mod shadows;
 mod snapshot;
 mod table_facts;
 mod tessellation_scan;
+mod tile_writes; // LOCAL (Atlas)
 mod tile_dispatch;
 mod tile_memory;
 mod untouched;

@@ -402,6 +402,36 @@ impl Barrier {
         }
     }
 
+    /// LOCAL (Atlas): from a tile dispatch's copies into its scratch to the dispatch, which reads
+    /// and writes the scratch (`render/tile_writes.rs`).
+    pub(super) fn copied_to_dispatch() -> Barrier {
+        Barrier {
+            src: Access::new(
+                vk::PipelineStageFlags2::ALL_TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            ),
+            dst: Access::new(
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+            ),
+        }
+    }
+
+    /// LOCAL (Atlas): from a tile dispatch to the copies back from its scratch
+    /// (`render/tile_writes.rs`).
+    pub(super) fn dispatched_to_copy() -> Barrier {
+        Barrier {
+            src: Access::new(
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE,
+            ),
+            dst: Access::new(
+                vk::PipelineStageFlags2::ALL_TRANSFER,
+                vk::AccessFlags2::TRANSFER_READ,
+            ),
+        }
+    }
+
     /// From a fill's writes (`vkCmdFillBuffer`) to the dispatches after it, which read or write
     /// what it wrote, as an indirect command too.
     pub(super) fn after_fill() -> Barrier {

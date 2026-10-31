@@ -518,6 +518,7 @@ mod host_copied_textures;
 mod host_memory;
 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd), target_os = "linux"))]
 mod host_rt_frames;
+mod gpu_cost;
 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
 mod in_place_textures;
 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
