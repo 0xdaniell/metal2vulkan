@@ -85,11 +85,13 @@ pub(crate) fn everything_written() {
     }
 }
 
+/// Whether any surface is lazy, one atomic read: while none is, a commit does nothing here.
+pub(crate) fn active() -> bool {
+    ANY.load(Ordering::Relaxed)
+}
+
 /// Note the command buffer of identity `id` committed.
 pub(crate) fn committed(id: u64) {
-    if !ANY.load(Ordering::Relaxed) {
-        return;
-    }
     let mut ids = committed_ids().lock().unwrap();
     if ids.len() == COMMITTED_KEPT {
         ids.pop_front();
@@ -216,7 +218,11 @@ impl Lazy {
             let mut resynced = self.resynced.lock().unwrap();
             if resynced.elapsed().as_millis() as u64 >= every {
                 *resynced = Instant::now();
-                RESYNCS.fetch_add(1, Ordering::Relaxed);
+                let resyncs = RESYNCS.fetch_add(1, Ordering::Relaxed) + 1;
+                if resyncs % 40 == 1 {
+                    let (taken, refused, resyncs) = counts();
+                    eprintln!("surface_lazy: taken {taken} refused {refused} resyncs {resyncs}");
+                }
                 return None;
             }
         }
