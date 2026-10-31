@@ -1678,6 +1678,10 @@ impl EncoderCore {
         };
         record(self.device().shared().vk(), raw);
         self.uses.record(stages, tracked, None);
+        // LOCAL (Atlas): this way past `track`, as a copy back of another texture over the bytes.
+        if writes_truth {
+            crate::shadow_lazy::note_copy_back(tracked);
+        }
         self.touch(uses);
     }
 
@@ -1710,6 +1714,10 @@ impl EncoderCore {
             let aliased = self.aliased(&uses);
             let tracked = aliased.as_deref().unwrap_or(&uses);
             let before = run.before(tracked, copy.writes_truth());
+            // LOCAL (Atlas): as in `shadow_command`.
+            if copy.writes_truth() {
+                crate::shadow_lazy::note_copy_back(tracked);
+            }
             // SAFETY: the held command buffer is recording outside a render pass instance (the
             // caller ended the one before), and only this encoder records it; its commands retain
             // the shadowed textures (and their views) and the rows' set until it completes, and

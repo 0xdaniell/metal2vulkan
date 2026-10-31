@@ -2181,7 +2181,9 @@ impl<M> ShadowSync<M> {
             return;
         }
         let writes = |carried: &Carried| {
-            (uses.iter()).any(|used| !used.write.is_empty() && carried.copies.meets(used))
+            // LOCAL (Atlas): its own copy back recorded late leaves the image as it was.
+            let own = (carried.copies.lazy.as_ref()).is_some_and(|lazy| lazy.own_thread());
+            !own && (uses.iter()).any(|used| !used.write.is_empty() && carried.copies.meets(used))
         };
         self.carry.entries.retain(|carried| !writes(carried));
     }
@@ -2784,11 +2786,14 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
             let entry = &self.entries[i];
             let alone = (self.entries.iter().enumerate())
                 .all(|(j, other)| j == i || !other.copies.shares_truth(&entry.copies));
+            let (key, range) = entry.copies.truth();
+            let truth = (key, entry.copies.alias(), range);
             let left = alone
                 && entry.merge.is_none()
                 && !entry.two_ways
-                && (entry.copies.lazy.as_ref())
-                    .is_some_and(|lazy| lazy.defer(&entry.copies, entry.area, self.carry.id));
+                && (entry.copies.lazy.as_ref()).is_some_and(|lazy| {
+                    lazy.defer(&entry.copies, truth, entry.area, self.carry.id)
+                });
             match left {
                 true => {
                     let entry = &mut self.entries[i];

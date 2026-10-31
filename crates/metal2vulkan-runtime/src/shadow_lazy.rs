@@ -26,6 +26,10 @@
 //!   pages as they read them shadowed or in place, at every command buffer's completion, and a
 //!   later command's read through another import is ordered after the copy by the tracker.
 //!
+//! **What it does not see either**, this switch alone: another texture's copy back in an unordered
+//! encoder, until the next resync. `surface_lazy_scoped` and `surface_lazy_present` see it
+//! ([`note_copy_back`]).
+//!
 //! **What it cannot see**: a write of the guest's CPU into the pages between command buffers, which
 //! reaches the host through no call. Metal shows it to a later command buffer. Here the image misses
 //! it until the next copy in: at least every `surface_lazy_resync_ms` (default 250, 0 never) a
@@ -65,9 +69,14 @@
 //! Each moves only what committed command buffers wrote: a write stays out of every copy back
 //! until its commit returns, as a copy back recorded before it runs before it.
 //!
+//! **Two textures' images over one surface** each learn of the other's writes from its copy back,
+//! so neither leaves any ahead once both are registered: the counts' `shared`.
+//!
 //! **Who can read stale bytes**, each for at most that bound and only of a surface left ahead: the
 //! guest's CPU through its own mapping of the pages, which reaches the host through no call, and a
-//! host reader of the pages that goes through no command buffer. Under the switch a CPU write into
+//! host reader of the pages that goes through no command buffer, and a shader that reaches the
+//! pages through addresses alone, with no use of them named, as an untracked resource may. Under
+//! the switch a CPU write into
 //! the pages that lies inside the rectangle is overwritten by the copy back, where
 //! `surface_lazy` alone keeps it unless a command buffer runs meanwhile.
 //!
@@ -121,6 +130,8 @@ static IN_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// How many surfaces hold writes ahead in their images: every hook returns at once while none does.
 static AHEAD: AtomicUsize = AtomicUsize::new(0);
 static DEFERRED: AtomicU64 = AtomicU64::new(0);
+/// The copies back not left ahead, a second texture's image lying over the same pages.
+static SHARED: AtomicU64 = AtomicU64::new(0);
 static FLUSHES: AtomicU64 = AtomicU64::new(0);
 static FLUSHED_WHOLE: AtomicU64 = AtomicU64::new(0);
 static FLUSHED_TEXELS: AtomicU64 = AtomicU64::new(0);
@@ -301,6 +312,17 @@ pub(super) fn note_writes(uses: &[Use<ResourceKey>]) {
     }
 }
 
+/// Note a copy back recorded past [`note_writes`]: a command of an unordered encoder. A standing of
+/// another texture's image over the bytes must drop with it, which `surface_lazy` alone leaves to
+/// the next resync: the new switches close that.
+pub(crate) fn note_copy_back(uses: &[Use<ResourceKey>]) {
+    if ANY.load(Ordering::Relaxed)
+        && (crate::live::on(SCOPED, false) || crate::live::on(PRESENT, false))
+    {
+        note_writes(uses);
+    }
+}
+
 /// Whether any surface holds writes ahead in its image, one atomic read.
 pub(crate) fn ahead() -> bool {
     AHEAD.load(Ordering::Relaxed) > 0
@@ -329,13 +351,12 @@ pub(crate) fn after_commit(id: u64) {
         return;
     }
     for lazy in surfaces() {
-        if let Some(left) = lazy.pending.lock().unwrap().as_mut() {
-            left.committed(id);
-        }
+        let moved = (lazy.pending.lock().unwrap().as_mut()).is_some_and(|left| left.committed(id));
         let wants =
             lazy.flush_after
                 .compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed);
-        if wants.is_ok() {
+        // A texture that came beside it while this command buffer was open reads the copy back.
+        if wants.is_ok() || (moved && lazy.beside_another()) {
             lazy.flush();
         }
     }
@@ -431,8 +452,8 @@ fn report() {
     eprintln!(
         "surface_lazy: taken {taken} refused {refused} resyncs {resyncs} | refused: touched {} \
          written {} epoch {} own {} uncommitted {} no-standing {} | in: first {} beyond-held {} \
-         changed {} bounded {} | ahead: deferred {} flushes {} whole {} texels {} discarded {} \
-         presents {} unmatched {}",
+         changed {} bounded {} | ahead: deferred {} shared {} flushes {} whole {} texels {} \
+         discarded {} presents {} unmatched {}",
         by[Refused::Touched as usize],
         by[Refused::Written as usize],
         by[Refused::Epoch as usize],
@@ -444,6 +465,7 @@ fn report() {
         copied[2],
         copied[3],
         read(&DEFERRED),
+        read(&SHARED),
         read(&FLUSHES),
         read(&FLUSHED_WHOLE),
         read(&FLUSHED_TEXELS),
@@ -511,15 +533,17 @@ struct Pending {
 }
 
 impl Pending {
-    /// Note that the command buffer of identity `id` committed.
-    fn committed(&mut self, id: u64) {
-        if let Some(at) = self.open.iter().position(|(open, _)| *open == id) {
-            let (_, area) = self.open.swap_remove(at);
-            self.settled = Some(match self.settled {
-                Some(settled) => bounding(settled, area),
-                None => area,
-            });
-        }
+    /// Note that the command buffer of identity `id` committed: whether it wrote here.
+    fn committed(&mut self, id: u64) -> bool {
+        let Some(at) = self.open.iter().position(|(open, _)| *open == id) else {
+            return false;
+        };
+        let (_, area) = self.open.swap_remove(at);
+        self.settled = Some(match self.settled {
+            Some(settled) => bounding(settled, area),
+            None => area,
+        });
+        true
     }
 }
 
@@ -641,7 +665,7 @@ impl Lazy {
     }
 
     /// Whether this thread records this surface's own copy back.
-    fn own_thread(&self) -> bool {
+    pub(super) fn own_thread(&self) -> bool {
         OWN.with(Cell::get) == std::ptr::from_ref(self)
     }
 
@@ -671,14 +695,22 @@ impl Lazy {
     /// Leave what an encoder of the command buffer of identity `id` wrote inside `area`, `None` for
     /// anywhere, ahead in the image: whether it does, else its copy back goes as ever.
     pub(super) fn defer(
-        &self,
+        self: &Arc<Self>,
         copies: &Arc<ShadowCopies>,
+        truth: (ResourceKey, Option<ResourceKey>, UseRange),
         area: Option<[u32; 4]>,
         id: u64,
     ) -> bool {
         if !crate::live::on(PRESENT, false)
             || !(self.displayed.load(Ordering::Relaxed) || crate::live::on(PRESENT_ALL, false))
         {
+            return false;
+        }
+        // What it leaves ahead only hooks that find it can bring back, standing or not.
+        self.register(truth);
+        // Another texture's image over these pages learns of a write through the copy back.
+        if self.beside_another() {
+            SHARED.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let Some(holds) = self.keeps.get() else {
@@ -720,6 +752,15 @@ impl Lazy {
         }
         DEFERRED.fetch_add(1, Ordering::Relaxed);
         true
+    }
+
+    /// Whether another registered texture's image lies over its pages.
+    fn beside_another(self: &Arc<Self>) -> bool {
+        let beside = |other: &Arc<Lazy>| {
+            !Arc::ptr_eq(other, self)
+                && (self.pages.as_ref()).is_some_and(|pages| other.over(pages))
+        };
+        surfaces().iter().any(beside)
     }
 
     /// `pending` was emptied.
@@ -801,6 +842,17 @@ impl Lazy {
         }
     }
 
+    /// Make it one of the surfaces every hook looks through, its truth `truth`.
+    fn register(self: &Arc<Self>, truth: (ResourceKey, Option<ResourceKey>, UseRange)) {
+        if self.truth.set(truth).is_ok() {
+            let mut all = registry().write().unwrap();
+            all.retain(|lazy| lazy.strong_count() > 0);
+            all.push(Arc::downgrade(self));
+            ACTIVE.store(all.len(), Ordering::Relaxed);
+            ANY.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Leave the image's standing: `id`'s encoder ended with the image holding the truth, inside
     /// `held` where given, stale inside `stale`. Its own copies back are behind it.
     pub(super) fn stand(
@@ -811,13 +863,7 @@ impl Lazy {
         held: Option<[u32; 4]>,
         stale: Option<[u32; 4]>,
     ) {
-        if self.truth.set((key, alias, range)).is_ok() {
-            let mut all = registry().write().unwrap();
-            all.retain(|lazy| lazy.strong_count() > 0);
-            all.push(Arc::downgrade(self));
-            ACTIVE.store(all.len(), Ordering::Relaxed);
-            ANY.store(true, Ordering::Relaxed);
-        }
+        self.register((key, alias, range));
         *self.stood.lock().unwrap() = Some(Stood {
             id,
             touched,
