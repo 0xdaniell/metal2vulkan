@@ -3042,6 +3042,11 @@ impl Buffer {
         }
     }
 
+    /// LOCAL (Atlas): where a buffer over host pages lies (`HostCell::host_range`).
+    pub(super) fn host_range(&self) -> Option<Range<usize>> {
+        self.pages_cell()?.host_range()
+    }
+
     /// The key of the host memory a no-copy buffer joined, made over the bytes another covers
     /// (`host_aliases.rs`): its uses carry one of that key too. `None` for any other buffer.
     pub(super) fn alias(&self) -> Option<Alias> {

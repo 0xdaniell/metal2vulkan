@@ -2060,7 +2060,7 @@ pub(super) struct ShadowUse {
 }
 
 /// The rectangle bounding `a` and `b`, each `[x0, y0, x1, y1)`; `None` (anywhere) where either is.
-fn bounding(a: Option<[u32; 4]>, b: Option<[u32; 4]>) -> Option<[u32; 4]> {
+pub(super) fn bounding(a: Option<[u32; 4]>, b: Option<[u32; 4]>) -> Option<[u32; 4]> {
     let ([a0, a1, a2, a3], [b0, b1, b2, b3]) = (a?, b?);
     Some([a0.min(b0), a1.min(b1), a2.max(b2), a3.max(b3)])
 }
@@ -2588,6 +2588,10 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
                         cause: Some(cause),
                         moves: None,
                     });
+                    // LOCAL (Atlas): counted by cause (`shadow_lazy.rs`).
+                    if let Some(lazy) = &shadow.copies.lazy {
+                        lazy.copied_in(cause);
+                    }
                 }
                 entry.standing = Standing::Current;
                 entry.held = needs;
@@ -2617,6 +2621,10 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
                         cause: Some(CopyCause::Bounded),
                         moves: None,
                     });
+                    // LOCAL (Atlas): as above.
+                    if let Some(lazy) = &shadow.copies.lazy {
+                        lazy.copied_in(CopyCause::Bounded);
+                    }
                 }
             }
             // The command writes every texel before it reads any.
@@ -2759,6 +2767,35 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
         for i in 0..self.entries.len() {
             if self.entries[i].dirty {
                 self.copy_back(i, &mut copies);
+            }
+        }
+        copies
+    }
+
+    /// LOCAL (Atlas): [`finish`](Self::finish) at an encoder's own end, where a surface may leave
+    /// what it wrote ahead in its image instead (`shadow_lazy.rs`): one alone in the encoder over
+    /// its bytes, with nothing kept to merge.
+    pub(super) fn finish_leaving_ahead(&mut self) -> Vec<ShadowCopy<M>> {
+        let mut copies = Vec::new();
+        for i in 0..self.entries.len() {
+            if !self.entries[i].dirty {
+                continue;
+            }
+            let entry = &self.entries[i];
+            let alone = (self.entries.iter().enumerate())
+                .all(|(j, other)| j == i || !other.copies.shares_truth(&entry.copies));
+            let left = alone
+                && entry.merge.is_none()
+                && !entry.two_ways
+                && (entry.copies.lazy.as_ref())
+                    .is_some_and(|lazy| lazy.defer(&entry.copies, entry.area, self.carry.id));
+            match left {
+                true => {
+                    let entry = &mut self.entries[i];
+                    entry.dirty = false;
+                    entry.area = None;
+                }
+                false => self.copy_back(i, &mut copies),
             }
         }
         copies

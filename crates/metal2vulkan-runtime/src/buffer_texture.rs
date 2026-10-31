@@ -1428,7 +1428,13 @@ impl Texels {
             stood: AtomicU64::new(0),
             // LOCAL (Atlas): `shadow_lazy.rs`.
             lazy: super::shadow_lazy::Lazy::of(
+                self.buffer.device(),
                 self.backing() == super::shadow::Backing::Surface,
+                || self.buffer.host_range(),
+                [
+                    (self.layout.row_bytes / self.texel_bytes) as u32,
+                    self.layout.rows as u32,
+                ],
                 self.layout.row_bytes / self.texel_bytes * u64::from(self.layout.rows),
             ),
         })

@@ -260,7 +260,7 @@ impl Device {
             return false;
         }
         // LOCAL (Atlas): an optimal image kept across command buffers instead (`shadow_lazy.rs`).
-        if crate::shadow_lazy::takes_surface(texels) {
+        if crate::shadow_lazy::takes_surface(extent[0], texels) {
             return false;
         }
         if self.compile_device().policy().host_page_textures != HostPageTexturePolicy::InPlace {

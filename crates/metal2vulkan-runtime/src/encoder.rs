@@ -458,13 +458,14 @@ impl EncoderCore {
         // which this one's first uses of them take instead of copying the truth in again
         // (`shadow::ShadowCarry`).
         let carry = state.shadows_to_carry();
+        let id = carry.id();
         drop(state);
         command_buffer
             .device()
             .shared()
             .identifiers
             .encoder_opened(kind);
-        Ok(EncoderCore {
+        let mut core = EncoderCore {
             open: OpenGuard {
                 command_buffer: command_buffer.clone(),
                 ended: false,
@@ -498,7 +499,19 @@ impl EncoderCore {
             replaying: false,
             last_set_zero: LastSetZero::default(),
             _not_sync: PhantomData,
-        })
+        };
+        // LOCAL (Atlas): this command buffer's earlier encoders may have left writes ahead in a
+        // surface's image, which this one may read through its bytes (`shadow_lazy.rs`).
+        if crate::shadow_lazy::ahead() {
+            for (lazy, copy, holds) in crate::shadow_lazy::deferred_by(id) {
+                let _own = lazy.own();
+                core.shadow_copies(std::slice::from_ref(&copy));
+                for hold in holds {
+                    core.retain_shared(hold);
+                }
+            }
+        }
+        Ok(core)
     }
 
     /// The core a segment of `command_buffer` records into at its commit, `ordered` as the
@@ -2006,7 +2019,8 @@ impl EncoderCore {
         if sharing > 0 {
             self.device().shared().counts.shadows_sharing_truth(sharing);
         }
-        let copies = self.shadows.finish();
+        // LOCAL (Atlas): a surface may leave its writes ahead in its image (`shadow_lazy.rs`).
+        let copies = self.shadows.finish_leaving_ahead();
         let copies = self.sample_moves(copies);
         self.count_shadow_copies(&copies);
         self.shadow_copies(&copies);

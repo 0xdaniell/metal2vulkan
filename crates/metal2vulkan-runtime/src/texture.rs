@@ -2429,8 +2429,15 @@ impl Device {
             (object, why)
         });
         self.shared().counts.shadowed_texture_made(aspects != every);
+        let image = image.shared();
+        // LOCAL (Atlas): a copy back left for later holds them (`shadow_lazy.rs`).
+        if let Some(lazy) = &copies.lazy {
+            let (held, bytes): (Arc<dyn std::any::Any + Send + Sync>, Arc<dyn std::any::Any + Send + Sync>) =
+                (image.clone(), texels.clone());
+            lazy.keeps(Arc::downgrade(&held), Arc::downgrade(&bytes));
+        }
         Ok(Storage::Shadow {
-            image: image.shared(),
+            image,
             texels,
             copies: Arc::new(copies),
         })
@@ -4223,6 +4230,23 @@ impl Texture {
         }
     }
 
+    /// LOCAL (Atlas): the host addresses of the bytes the texture lies over, where it lies over a
+    /// buffer's in host pages.
+    fn host_range(&self) -> Option<std::ops::Range<usize>> {
+        match &self.0.storage {
+            Storage::Texels(texels)
+            | Storage::Alias { texels, .. }
+            | Storage::Shadow { texels, .. } => texels.buffer.host_range(),
+            Storage::Image(_) => None,
+        }
+    }
+
+    /// LOCAL (Atlas): tell the runtime the display presents the texture's bytes
+    /// (`shadow_lazy.rs`). Not a Metal call.
+    pub fn surface_presented(&self) {
+        crate::shadow_lazy::presented(|| self.host_range());
+    }
+
     /// The buffer's bytes a texture buffer is, or `None` for a texture with an image.
     pub(super) fn texels(&self) -> Option<&Texels> {
         match &self.0.storage {
@@ -5372,7 +5396,7 @@ impl Texture {
         bytes_per_row: u64,
         bytes_per_image: u64,
     ) -> Result<(), Error> {
-        crate::shadow_lazy::everything_written(); // LOCAL (Atlas)
+        crate::shadow_lazy::cpu_wrote(|| self.host_range()); // LOCAL (Atlas)
         let upload = Upload::Slice(bytes);
         self.replace(region, level, slice, upload, bytes_per_row, bytes_per_image)
     }
@@ -5394,7 +5418,7 @@ impl Texture {
         bytes_per_row: u64,
         bytes_per_image: u64,
     ) -> Result<(), Error> {
-        crate::shadow_lazy::everything_written(); // LOCAL (Atlas)
+        crate::shadow_lazy::cpu_wrote(|| self.host_range()); // LOCAL (Atlas)
         let upload = Upload::Host {
             bytes,
             copy: OnceCell::new(),
@@ -5599,6 +5623,7 @@ impl Texture {
             return Ok(());
         };
         self.refuse_detached_texels()?;
+        crate::shadow_lazy::cpu_reads(|| self.host_range()); // LOCAL (Atlas)
         if copy
             .host
             .host_len()

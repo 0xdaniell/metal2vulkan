@@ -783,6 +783,8 @@ mod submit_costs;
 mod submit_per_import;
 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
 mod surface_aliases;
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd), target_os = "linux"))]
+mod surface_present; // LOCAL (Atlas)
 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
 mod surface_fills;
 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd), target_os = "linux"))]

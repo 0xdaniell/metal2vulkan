@@ -371,7 +371,10 @@ impl Device {
     /// live it returns at once, and otherwise it finds the buffers over the range by address,
     /// whether the range covers none of them or many, never reading them all.
     pub fn host_range_remapped(&self, bytes: NonNull<u8>, length: u64) {
-        crate::shadow_lazy::everything_written(); // LOCAL (Atlas)
+        // LOCAL (Atlas)
+        crate::shadow_lazy::remapped(
+            bytes.as_ptr() as usize..(bytes.as_ptr() as usize).saturating_add(length as usize),
+        );
         let start = bytes.as_ptr() as u64;
         let shared = self.shared();
         // The unit an import's pages round out to: an import by pointer over a page the call

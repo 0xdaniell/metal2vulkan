@@ -135,7 +135,7 @@ fn median_p90(mut values: Vec<f64>) -> (f64, f64) {
     (at(50), at(90))
 }
 
-fn surface_buffer(device: &Device, mapping: &Mapping, len: usize) -> Buffer {
+pub(super) fn surface_buffer(device: &Device, mapping: &Mapping, len: usize) -> Buffer {
     let managed = ResourceOptions::new(
         StorageMode::Managed,
         CpuCacheMode::DefaultCache,
@@ -168,7 +168,7 @@ fn form_of(texture: &Texture) -> &'static str {
     }
 }
 
-fn pass(
+pub(super) fn pass(
     command_buffer: &CommandBuffer,
     texture: &Texture,
     blend: &RenderPipelineState,

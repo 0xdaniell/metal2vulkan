@@ -30,7 +30,7 @@ use super::error::{invalid, Error, Problem};
 use super::fresh_unwritten::FreshRead;
 use super::replay::{BlitCall, CallLog, Replay, Resource};
 use super::resource::{ResourceKey, ResourceRef};
-use super::shadow::{self, Covered, ShadowCopies};
+use super::shadow::{self, Covered, ShadowCopies, ShadowCopy};
 use super::texture::Texture;
 use super::tracker::{Access, Use, UseRange};
 use super::used_resources::EncoderKind;
@@ -197,6 +197,20 @@ impl CommandBuffer {
 }
 
 impl BlitCommandEncoder {
+    /// LOCAL (Atlas): record `copy`, a surface's copy back (`shadow_lazy.rs`), holding `holds` until
+    /// it completes. Never encoded again: the encoder keeps no log.
+    pub(super) fn surface_copy_back(
+        &mut self,
+        copy: &ShadowCopy,
+        holds: Vec<crate::shadow_lazy::Hold>,
+    ) {
+        self.log = None;
+        self.core.shadow_copies(std::slice::from_ref(copy));
+        for hold in holds {
+            self.core.retain_shared(hold);
+        }
+    }
+
     /// An encoder that encodes an ended one of `command_buffer` again (`replay.rs`): it logs
     /// nothing.
     pub(super) fn replaying(command_buffer: &CommandBuffer) -> Result<BlitCommandEncoder, Error> {

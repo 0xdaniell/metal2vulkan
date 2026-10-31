@@ -2505,12 +2505,46 @@ impl CommandBuffer {
         failure: Option<CommitFailure>,
         run: CommitRun,
     ) -> Result<(), Error> {
-        // LOCAL (Atlas): a later command buffer may take its surfaces' images (`shadow_lazy.rs`).
-        if crate::shadow_lazy::active() {
-            if let Some(id) = self.state().shadow_carry.as_ref().map(ShadowCarry::id) {
-                crate::shadow_lazy::committed(id);
+        // LOCAL (Atlas): a later command buffer may take its surfaces' images, and what this one
+        // needs of the bytes they hold ahead goes back first (`shadow_lazy.rs`).
+        let lazy = match crate::shadow_lazy::active() {
+            true => self.state().shadow_carry.as_ref().map(ShadowCarry::id),
+            false => None,
+        };
+        if let Some(id) = lazy {
+            if crate::shadow_lazy::ahead() {
+                let met = {
+                    let state = self.state();
+                    let summaries: Vec<_> = (state.recorded.iter())
+                        .flat_map(|part| {
+                            let segments = (part.segments.iter())
+                                .filter_map(|segment| segment.recorded.as_ref());
+                            std::iter::once(&part.summary)
+                                .chain(segments.map(|recording| &recording.summary))
+                        })
+                        .collect();
+                    crate::shadow_lazy::met_by(&summaries)
+                };
+                for surface in met {
+                    surface.flush();
+                }
             }
+            crate::shadow_lazy::committed(id);
         }
+        let committed = self.commit_settled_now(call, failure, run);
+        if let Some(id) = lazy {
+            crate::shadow_lazy::after_commit(id);
+        }
+        committed
+    }
+
+    /// [`commit_settled`](Self::commit_settled), the surfaces' notes aside.
+    fn commit_settled_now(
+        &self,
+        call: &'static str,
+        failure: Option<CommitFailure>,
+        run: CommitRun,
+    ) -> Result<(), Error> {
         // The waiting fetched render targets take their storage form at this commit where it
         // allows (`storage_form.rs`): one atomic read where none waits. The scheduler's thread
         // ends the switch once it submitted the command buffer. None where nothing of it runs.

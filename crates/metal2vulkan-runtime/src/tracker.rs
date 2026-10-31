@@ -1884,6 +1884,11 @@ impl<K: Copy + Ord + Hash> EncoderUses<K> {
 }
 
 impl<K> Summary<K> {
+    /// LOCAL (Atlas): the tracked uses (`shadow_lazy.rs`).
+    pub(super) fn all_uses(&self) -> &[Use<K>] {
+        &self.uses
+    }
+
     /// The tracked uses.
     #[cfg(test)]
     pub(super) fn uses(&self) -> &[Use<K>] {
