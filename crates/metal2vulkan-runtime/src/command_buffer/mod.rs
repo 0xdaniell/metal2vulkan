@@ -2505,6 +2505,10 @@ impl CommandBuffer {
         failure: Option<CommitFailure>,
         run: CommitRun,
     ) -> Result<(), Error> {
+        // LOCAL (Atlas): a later command buffer may take its surfaces' images (`shadow_lazy.rs`).
+        if let Some(id) = self.state().shadow_carry.as_ref().map(ShadowCarry::id) {
+            crate::shadow_lazy::committed(id);
+        }
         // The waiting fetched render targets take their storage form at this commit where it
         // allows (`storage_form.rs`): one atomic read where none waits. The scheduler's thread
         // ends the switch once it submitted the command buffer. None where nothing of it runs.

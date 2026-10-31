@@ -3380,6 +3380,7 @@ impl Device {
                 merge_scratch: ScratchSpares::default(),
                 touched: AtomicU64::new(0),
                 stood: AtomicU64::new(0),
+                lazy: None,
             };
             Owner::HeapShadow(Box::new(HeapShadow {
                 placement,
@@ -3480,6 +3481,7 @@ impl Device {
                 merge_scratch: ScratchSpares::default(),
                 touched: AtomicU64::new(0),
                 stood: AtomicU64::new(0),
+                lazy: None,
             };
             Owner::HeapShadow(Box::new(HeapShadow {
                 placement,
@@ -3557,6 +3559,7 @@ impl Device {
                 merge_scratch: ScratchSpares::default(),
                 touched: AtomicU64::new(0),
                 stood: AtomicU64::new(0),
+                lazy: None,
             };
             Owner::HeapShadow(Box::new(HeapShadow {
                 placement,

@@ -376,6 +376,7 @@ impl Device {
             merge_scratch: ScratchSpares::default(),
             touched: AtomicU64::new(0),
             stood: AtomicU64::new(0),
+            lazy: None,
         };
         Ok(Storage::Shadow {
             image: image.shared(),
@@ -671,6 +672,7 @@ impl Texture {
             merge_scratch: ScratchSpares::default(),
             touched: AtomicU64::new(0),
             stood: AtomicU64::new(0),
+            lazy: None,
         };
         Ok((image, copies))
     }
@@ -839,6 +841,7 @@ impl Texture {
             merge_scratch: ScratchSpares::default(),
             touched: AtomicU64::new(0),
             stood: AtomicU64::new(0),
+            lazy: None,
         };
         let storage = Storage::Shadow {
             image: image.shared(),

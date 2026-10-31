@@ -215,6 +215,9 @@ pub(super) struct ShadowCopies {
     /// serve is counted as one an earlier command buffer's standing stands behind, or as one of a
     /// shadow that never held a standing ([`CarryTally`]).
     pub(super) stood: AtomicU64,
+    /// LOCAL (Atlas): the image's standing across command buffers, where `shadow_lazy.rs` takes
+    /// the texture.
+    pub(super) lazy: Option<Arc<super::shadow_lazy::Lazy>>,
 }
 
 /// The texels of a texture over an IOSurface's plane from which its shadow's copies in count
@@ -758,7 +761,12 @@ impl ShadowCopies {
     pub(super) fn merges_back(&self) -> bool {
         let bytes = matches!(&self.source, ShadowSource::Bytes { .. });
         let other_writer = self.backing != Backing::PrivateBuffer || !self.tracked;
-        bytes && other_writer && !self.drops_writes && self.unmerged().is_none()
+        // LOCAL (Atlas): a lazy surface copies back (`shadow_lazy.rs`).
+        bytes
+            && other_writer
+            && !self.drops_writes
+            && self.unmerged().is_none()
+            && self.lazy.is_none()
     }
 
     /// Whether two shadowed textures copy some of the same truth.
@@ -2167,6 +2175,8 @@ impl<M> ShadowSync<M> {
     /// where each stands; this covers the commands of an encoder that meets none of them, whose
     /// writes nothing else here would see.
     pub(super) fn wrote(&mut self, uses: &[Use<ResourceKey>]) {
+        // LOCAL (Atlas): any surface's, whatever this encoder uses (`shadow_lazy.rs`).
+        super::shadow_lazy::note_writes(uses);
         if self.carry.entries.is_empty() {
             return;
         }
@@ -2189,6 +2199,16 @@ impl<M> ShadowSync<M> {
         carry.entries.append(&mut self.carry.entries);
         for entry in &self.entries {
             let touched = entry.copies.touched.fetch_add(1, Ordering::Relaxed);
+            // LOCAL (Atlas): what a later command buffer takes (`shadow_lazy.rs`).
+            if let Some(lazy) = &entry.copies.lazy {
+                if entry.standing == Standing::Current && touched == entry.met && !entry.dirty {
+                    let (key, range) = entry.copies.truth();
+                    let truth = (key, entry.copies.alias(), range);
+                    lazy.stand(truth, carry.id, touched + 1, entry.held, entry.stale);
+                } else {
+                    lazy.fall();
+                }
+            }
             if entry.standing != Standing::Current {
                 continue;
             }
@@ -2288,6 +2308,11 @@ struct Carried {
 }
 
 impl ShadowCarry {
+    /// LOCAL (Atlas): the command buffer's identity (`shadow_lazy.rs`).
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Carry nothing, under the same identity: every shadowed texture copies in again at its
     /// next use, and a first copy in of one this command buffer stood behind still reads as that.
     pub(super) fn clear(&mut self) {
@@ -2326,9 +2351,16 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
                     .position(|carried| carried.copies.shadow_key == copies.shadow_key)
                     .map(|at| self.carry.entries.swap_remove(at))
                     .filter(|carried| carried.touched == met);
-                let (standing, held, stale) = match &carried {
-                    Some(carried) => (Standing::Current, carried.held, carried.stale),
-                    None => (Standing::Unread, None, None),
+                // LOCAL (Atlas): an earlier command buffer's image, where nothing wrote its bytes
+                // since (`shadow_lazy.rs`).
+                let lazily = match (&carried, &copies.lazy) {
+                    (None, Some(lazy)) => lazy.take(self.carry.id, met),
+                    _ => None,
+                };
+                let (standing, held, stale) = match (&carried, lazily) {
+                    (Some(carried), _) => (Standing::Current, carried.held, carried.stale),
+                    (None, Some((held, stale))) => (Standing::Current, held, stale),
+                    (None, None) => (Standing::Unread, None, None),
                 };
                 self.entries.push(Entry {
                     copies: Arc::clone(copies),

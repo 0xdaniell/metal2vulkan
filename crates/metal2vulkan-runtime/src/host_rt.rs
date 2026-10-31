@@ -259,6 +259,10 @@ impl Device {
         if max_texels().is_some_and(|max| texels > max) {
             return false;
         }
+        // LOCAL (Atlas): an optimal image kept across command buffers instead (`shadow_lazy.rs`).
+        if crate::shadow_lazy::takes_surface(texels) {
+            return false;
+        }
         if self.compile_device().policy().host_page_textures != HostPageTexturePolicy::InPlace {
             return false;
         }

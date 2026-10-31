@@ -5372,6 +5372,7 @@ impl Texture {
         bytes_per_row: u64,
         bytes_per_image: u64,
     ) -> Result<(), Error> {
+        crate::shadow_lazy::everything_written(); // LOCAL (Atlas)
         let upload = Upload::Slice(bytes);
         self.replace(region, level, slice, upload, bytes_per_row, bytes_per_image)
     }
@@ -5393,6 +5394,7 @@ impl Texture {
         bytes_per_row: u64,
         bytes_per_image: u64,
     ) -> Result<(), Error> {
+        crate::shadow_lazy::everything_written(); // LOCAL (Atlas)
         let upload = Upload::Host {
             bytes,
             copy: OnceCell::new(),

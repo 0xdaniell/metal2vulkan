@@ -1142,6 +1142,7 @@ impl Texels {
             merge_scratch: ScratchSpares::default(),
             touched: AtomicU64::new(0),
             stood: AtomicU64::new(0),
+            lazy: None,
         })
     }
 
@@ -1312,6 +1313,7 @@ impl Texels {
             merge_scratch: ScratchSpares::default(),
             touched: AtomicU64::new(0),
             stood: AtomicU64::new(0),
+            lazy: None,
         };
         texels.staged = Some(Arc::new(copies));
         let (offset, alignment) = (
@@ -1424,6 +1426,11 @@ impl Texels {
             merge_scratch: ScratchSpares::default(),
             touched: AtomicU64::new(0),
             stood: AtomicU64::new(0),
+            // LOCAL (Atlas): `shadow_lazy.rs`.
+            lazy: super::shadow_lazy::Lazy::of(
+                self.backing() == super::shadow::Backing::Surface,
+                self.layout.row_bytes / self.texel_bytes * u64::from(self.layout.rows),
+            ),
         })
     }
 

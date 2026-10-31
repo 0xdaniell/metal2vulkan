@@ -32,7 +32,7 @@ use metal2vulkan::metal::{PixelFormat, PrimitiveType, TextureUsage};
 use metal2vulkan_runtime::{
     live, Buffer, CommandBuffer, CpuCacheMode, Device, HazardTrackingMode, HostMemory,
     IoSurfacePlane, LoadAction, RenderPassDescriptor, RenderPipelineState, ResourceOptions,
-    StorageMode, StoreAction, Texture, TextureDescriptor, WorkCounts,
+    ScissorRect, StorageMode, StoreAction, Texture, TextureDescriptor, WorkCounts,
 };
 use std::time::Instant;
 
@@ -56,6 +56,13 @@ enum Shape {
     /// The iOS Simulator's screen at 3x (1206x2622, rows of 4864 bytes): 42 command buffers of
     /// one pass each blending a sixteenth of it, as the coordinator measured the sim's frames.
     SimSmallApart,
+    /// LOCAL (Atlas): the 3200x1800 HiDPI desktop, 8 command buffers of one pass each, each
+    /// blending the whole surface.
+    HidpiWhole,
+    /// As [`Shape::HidpiWhole`], each pass scissored to a window's damage: a 1000x600 rectangle.
+    HidpiDamage,
+    /// LOCAL (Atlas): the Simulator's screen at 3x, 8 passes a frame blending all of it.
+    SimWhole,
 }
 
 impl Shape {
@@ -66,16 +73,21 @@ impl Shape {
             Shape::PassesApart => (3440, 1440, 13824, 10, true, false),
             Shape::SmallApart => (3440, 1440, 13824, 10, true, true),
             Shape::SimSmallApart => (1206, 2622, 4864, 42, true, true),
+            Shape::HidpiWhole | Shape::HidpiDamage => (3200, 1800, 12864, 8, true, false),
+            Shape::SimWhole => (1206, 2622, 4864, 8, true, false),
         }
     }
 }
 
-const SHAPES: [Shape; 5] = [
+const SHAPES: [Shape; 8] = [
     Shape::Passes,
     Shape::PassesViews,
     Shape::PassesApart,
     Shape::SmallApart,
     Shape::SimSmallApart,
+    Shape::HidpiWhole,
+    Shape::HidpiDamage,
+    Shape::SimWhole,
 ];
 
 /// The switches' settings weighed.
@@ -87,6 +99,8 @@ enum Setting {
     InPlace,
     /// `shadow_compressed`: the shadow, its image eligible for the driver's compression.
     Compressed,
+    /// LOCAL (Atlas): `surface_lazy`: the image kept across command buffers (`shadow_lazy.rs`).
+    Lazy,
     /// For the parts: the passes into a `Private` texture of the surface's size (optimal tiling,
     /// the device's own memory), no shadow.
     Private,
@@ -96,19 +110,21 @@ enum Setting {
 }
 
 impl Setting {
-    fn switches(self) -> [(&'static str, &'static str); 2] {
+    fn switches(self) -> [(&'static str, &'static str); 3] {
         let on = |yes: bool| if yes { "1" } else { "0" };
         [
             ("host_rt_in_place", on(self == Setting::InPlace)),
             ("shadow_compressed", on(self == Setting::Compressed)),
+            ("surface_lazy", on(self == Setting::Lazy)),
         ]
     }
 }
 
-const SETTINGS: [Setting; 5] = [
+const SETTINGS: [Setting; 6] = [
     Setting::Shadow,
     Setting::InPlace,
     Setting::Compressed,
+    Setting::Lazy,
     Setting::Private,
     Setting::LinearOwn,
 ];
@@ -158,6 +174,7 @@ fn pass(
     blend: &RenderPipelineState,
     rects: &[Buffer],
     color: &Buffer,
+    damage: Option<ScissorRect>,
 ) {
     let mut descriptor = RenderPassDescriptor::new();
     let attachment = &mut descriptor.color_attachments[0];
@@ -167,6 +184,9 @@ fn pass(
     let mut encoder = command_buffer.render_command_encoder(&descriptor).unwrap();
     encoder.set_render_pipeline_state(blend).unwrap();
     encoder.set_fragment_buffer(Some(color), 0, 0).unwrap();
+    if let Some(damage) = damage {
+        encoder.set_scissor_rect(damage).unwrap();
+    }
     for rect in rects {
         encoder.set_vertex_buffer(Some(rect), 0, 0).unwrap();
         encoder
@@ -202,7 +222,7 @@ fn hash(bytes: &[u8]) -> u64 {
 #[test]
 #[ignore = "a release-mode measurement: run by name"]
 fn host_rt_frame_costs() {
-    let len = ((13824 * 1440) as usize).next_multiple_of(16384);
+    let len = ((12864 * 1800) as usize).next_multiple_of(16384);
     let mapping = Mapping::anonymous(len);
     // SAFETY: the mapping's bytes, which no device uses between the cases.
     let bytes = || unsafe { std::slice::from_raw_parts_mut(mapping.pointer().as_ptr(), len) };
@@ -215,7 +235,8 @@ fn host_rt_frame_costs() {
                 // image on ANV.
                 let parts = matches!(setting, Setting::Private | Setting::LinearOwn);
                 if (shape == Shape::PassesViews && parts)
-                    || (shape == Shape::SimSmallApart && setting == Setting::LinearOwn)
+                    || (matches!(shape, Shape::SimSmallApart | Shape::SimWhole)
+                        && setting == Setting::LinearOwn)
                 {
                     continue;
                 }
@@ -305,6 +326,12 @@ fn host_rt_frame_costs() {
                         (buffer, surface, form)
                     }
                 };
+                let damage = (shape == Shape::HidpiDamage).then_some(ScissorRect {
+                    x: 800,
+                    y: 500,
+                    width: 1000,
+                    height: 600,
+                });
                 let (mut waits, mut gpus) = (Vec::new(), Vec::new());
                 let mut before = device.work_counts();
                 for k in 0..WARM + FRAMES {
@@ -312,20 +339,21 @@ fn host_rt_frame_costs() {
                         before = device.work_counts();
                     }
                     let mut command_buffers = vec![queue.command_buffer().unwrap()];
-                    pass(&command_buffers[0], &surface, &blend, rects, &color);
+                    pass(&command_buffers[0], &surface, &blend, rects, &color, damage);
+                    let committed = Instant::now();
                     for _ in 1..passes {
                         if apart {
+                            // As the guest's: each committed before the next is encoded.
+                            let last = command_buffers.last().unwrap();
+                            last.commit().unwrap();
                             let command_buffer = queue.command_buffer().unwrap();
-                            pass(&command_buffer, &surface, &blend, rects, &color);
+                            pass(&command_buffer, &surface, &blend, rects, &color, damage);
                             command_buffers.push(command_buffer);
                         } else {
-                            pass(&command_buffers[0], &surface, &blend, rects, &color);
+                            pass(&command_buffers[0], &surface, &blend, rects, &color, damage);
                         }
                     }
-                    let committed = Instant::now();
-                    for command_buffer in &command_buffers {
-                        command_buffer.commit().unwrap();
-                    }
+                    command_buffers.last().unwrap().commit().unwrap();
                     let mut gpu = 0.0;
                     for command_buffer in &command_buffers {
                         command_buffer.wait_until_completed_for(WAIT).unwrap();
@@ -357,6 +385,7 @@ fn host_rt_frame_costs() {
                     device.name(),
                     per_frame(&before, &after),
                 );
+                eprintln!("LAZY-COUNTS {:?}", metal2vulkan_runtime::shadow_lazy::counts());
                 results.push((shape, setting, digest, between_kept));
             }
         }
