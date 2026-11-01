@@ -4332,6 +4332,14 @@ impl CommandBufferShared {
         let submitted_holds;
         // No rebind encodes it again from here: a group that was never submitted runs nothing.
         self.device.shared().rebinds.no_replays(self);
+        // LOCAL (Atlas): its writes in surfaces' images trap before anything can tell the guest it
+        // completed (`shadow_coherent.rs`).
+        if crate::shadow_lazy::ahead() {
+            let id = lock(&self.state).shadow_carry.as_ref().map(ShadowCarry::id);
+            if let Some(id) = id {
+                crate::shadow_lazy::completing(id);
+            }
+        }
         {
             let mut state = lock(&self.state);
             // Every trail of the work it waited for (a pipeline's making, a twin's decode) was

@@ -1,0 +1,812 @@
+//! LOCAL (Atlas): a surface whose pages trap (`shadow_coherent.rs`). [`Fake`] stands for QEMU's
+//! marks over the pages, and each lane plays the guest through it: a read or a write of a marked
+//! page faults first, as the guest's CPU would. Beside them, a lane pins down what loses writes
+//! under `surface_lazy_present` alone, and the same steps under the traps.
+
+use super::first_use_writes::CHECK_WAIT;
+use super::host_memory::{gpu_read, run, Mapping};
+use super::host_rt_frames::{pass, surface_buffer};
+use super::no_copy_textures::{rects, staged};
+use super::{validated_device_with, Messages, ScratchCache};
+use crate::gpu::TEST_DEVICE;
+use metal2vulkan::device::HostPageTexturePolicy;
+use super::pitched_surfaces::{bgra8_sampling, drawn_small, sampled_bgra8};
+use metal2vulkan::metal::{PixelFormat, PrimitiveType, TextureUsage};
+use metal2vulkan_runtime::shadow_coherent::{self, Pages};
+use metal2vulkan_runtime::{
+    live, Buffer, CommandBuffer, CommandQueue, Device, IoSurfacePlane, LoadAction,
+    RenderPassDescriptor, RenderPipelineState, ResourceOptions, ScissorRect, StoreAction,
+    Texture, TextureDescriptor,
+};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const WIDTH: u64 = 1024;
+const HEIGHT: u64 = 256;
+const ROW: u64 = 4096;
+const BEFORE: u8 = 0x55;
+const PAGE: u64 = 4096;
+const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+const RED_TEXEL: [u8; 4] = [0, 0, 255, 255];
+const GREEN_TEXEL: [u8; 4] = [0, 255, 0, 255];
+const SOON: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mark {
+    Held,
+    Armed,
+    Open,
+    Frozen,
+}
+
+/// QEMU's page states, without the guest.
+#[derive(Default)]
+struct Fake {
+    pages: Mutex<BTreeMap<u64, Mark>>,
+    /// Pages to answer as reached while their markers moved.
+    came: Mutex<Vec<u64>>,
+    /// Pages the next `arm` answers as reached, and leaves held.
+    refused: Mutex<Vec<u64>>,
+    /// Every page each `arm` and `hold` moved, for the counts of what moved.
+    armed: Mutex<u64>,
+}
+
+impl Pages for Fake {
+    fn track(&self, start: u64, len: u64) -> bool {
+        let mut pages = self.pages.lock().unwrap();
+        for page in (start..start + len).step_by(PAGE as usize) {
+            pages.entry(page).or_insert(Mark::Held);
+        }
+        true
+    }
+
+    fn untrack(&self, start: u64) {
+        let _ = start;
+        self.pages.lock().unwrap().clear();
+    }
+
+    fn arm(&self, list: &[u64]) -> Vec<u64> {
+        let mut pages = self.pages.lock().unwrap();
+        let mut refused = self.refused.lock().unwrap();
+        for page in list {
+            if pages.get(page) == Some(&Mark::Held) && !refused.contains(page) {
+                pages.insert(*page, Mark::Armed);
+                *self.armed.lock().unwrap() += 1;
+            }
+        }
+        std::mem::take(&mut *refused)
+    }
+
+    fn hold(&self, list: &[u64], open_too: bool) -> Vec<u64> {
+        let mut pages = self.pages.lock().unwrap();
+        for page in list {
+            let at = pages.get(page).copied();
+            if at == Some(Mark::Armed) || (open_too && at == Some(Mark::Open)) {
+                pages.insert(*page, Mark::Held);
+            }
+        }
+        std::mem::take(&mut *self.came.lock().unwrap())
+    }
+
+    fn open(&self, page: u64) {
+        let mut pages = self.pages.lock().unwrap();
+        if pages.get(&page) == Some(&Mark::Held) {
+            pages.insert(page, Mark::Open);
+        }
+    }
+
+    fn freeze(&self, list: &[u64]) {
+        let mut pages = self.pages.lock().unwrap();
+        for page in list {
+            if pages.get(page) == Some(&Mark::Open) {
+                pages.insert(*page, Mark::Frozen);
+            }
+        }
+    }
+
+    fn thaw(&self, list: &[u64]) {
+        let mut pages = self.pages.lock().unwrap();
+        for page in list {
+            if pages.get(page) == Some(&Mark::Frozen) {
+                pages.insert(*page, Mark::Open);
+            }
+        }
+    }
+}
+
+impl Fake {
+    fn mark(&self, page: u64) -> Option<Mark> {
+        self.pages.lock().unwrap().get(&page).copied()
+    }
+
+    fn armed_pages(&self) -> usize {
+        (self.pages.lock().unwrap().values()).filter(|mark| **mark == Mark::Armed).count()
+    }
+}
+
+struct Case<'d> {
+    device: &'d Device,
+    queue: CommandQueue,
+    mapping: Mapping,
+    len: usize,
+    row: u64,
+    buffer: Buffer,
+    texture: Option<Texture>,
+    opaque: RenderPipelineState,
+    rect: Buffer,
+    fake: Arc<Fake>,
+}
+
+impl Case<'_> {
+    fn base(&self) -> u64 {
+        self.mapping.pointer().as_ptr() as u64
+    }
+
+    fn range(&self) -> std::ops::Range<u64> {
+        self.base()..self.base() + self.len as u64
+    }
+
+    fn texture(&self) -> &Texture {
+        self.texture.as_ref().unwrap()
+    }
+
+    fn draw(&self, color: [f32; 4], damage: Option<ScissorRect>) {
+        let command_buffer = self.queue.command_buffer().unwrap();
+        self.pass(&command_buffer, color, damage);
+        run(&command_buffer);
+    }
+
+    fn pass(&self, command_buffer: &CommandBuffer, color: [f32; 4], damage: Option<ScissorRect>) {
+        let color = staged(self.device, &floats4(color));
+        let rects = std::slice::from_ref(&self.rect);
+        pass(command_buffer, self.texture(), &self.opaque, rects, &color, damage);
+    }
+
+    /// The pages' bytes at `x`, `y`, with no guest in the way: what an untrapped read would see.
+    fn behind(&self, x: u64, y: u64) -> [u8; 4] {
+        let at = (y * self.row + x * 4) as usize;
+        self.mapping.read(at..at + 4).try_into().unwrap()
+    }
+
+    /// The guest reads the texel: a marked page stops it first.
+    fn read(&self, x: u64, y: u64) -> [u8; 4] {
+        let addr = self.base() + y * self.row + x * 4;
+        self.touch(addr, false);
+        self.behind(x, y)
+    }
+
+    /// The guest writes the texel, as the page's marks let it.
+    fn write(&self, x: u64, y: u64, texel: [u8; 4]) {
+        let addr = self.base() + y * ROW + x * 4;
+        self.touch(addr, false);
+        self.touch(addr, true);
+        let at = (y * ROW + x * 4) as usize;
+        self.mapping.write(at, &texel);
+    }
+
+    fn touch(&self, addr: u64, write: bool) {
+        let page = addr & !(PAGE - 1);
+        match (self.fake.mark(page), write) {
+            (Some(Mark::Armed | Mark::Frozen), false) => shadow_coherent::fault(addr, false),
+            (Some(Mark::Armed | Mark::Frozen | Mark::Held), true) => {
+                shadow_coherent::fault(addr, true);
+            }
+            _ => {}
+        }
+    }
+
+    /// What the texture's image holds at `x`, `y`, its alpha gone: a pass that blends nothing over
+    /// every texel loads the image and stores it, and the guest's read then fetches that.
+    fn through_image(&self, x: u64, y: u64) -> [u8; 4] {
+        let color = staged(self.device, &floats4([0.0; 4]));
+        let rects = std::slice::from_ref(&self.rect);
+        let blending = rects_blending(self.device);
+        let command_buffer = self.queue.command_buffer().unwrap();
+        pass(&command_buffer, self.texture(), &blending, rects, &color, None);
+        run(&command_buffer);
+        self.read(x, y)
+    }
+
+    /// A count of the surface's report line.
+    fn count(&self, name: &str) -> u64 {
+        let report = shadow_coherent::report("lane");
+        let key = format!("\"{name}\":");
+        let line = report.lines().last().unwrap_or_default();
+        let at = line.find(&key).map_or(line.len(), |at| at + key.len());
+        let digits: String = line[at..].chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().unwrap_or(0)
+    }
+}
+
+fn rects_blending(device: &Device) -> RenderPipelineState {
+    rects(device, PixelFormat::BGRA8Unorm, true)
+}
+
+fn floats4(values: [f32; 4]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_ne_bytes()).collect()
+}
+
+fn switches(coherent: bool) {
+    live::set("surface_lazy", Some("1"));
+    live::set("surface_lazy_min_texels", Some("1"));
+    live::set("surface_lazy_resync_ms", Some("0"));
+    live::set("surface_lazy_scoped", Some("1"));
+    live::set("surface_coherent", coherent.then_some("1"));
+    live::set("surface_coherent_hold_s", Some("1"));
+    live::set("surface_lazy_present", (!coherent).then_some("1"));
+    live::set("surface_lazy_present_all", (!coherent).then_some("1"));
+    live::set("surface_lazy_present_max_ms", Some("10"));
+}
+
+fn scissor(x: u64, y: u64, width: u64, height: u64) -> Option<ScissorRect> {
+    Some(ScissorRect { x, y, width, height })
+}
+
+/// Leaves no surface or switch behind, whatever a lane did.
+struct Clean;
+
+impl Drop for Clean {
+    fn drop(&mut self) {
+        shadow_coherent::reset();
+        shadow_coherent::set_pages(None);
+        for switch in [
+            "surface_lazy",
+            "surface_lazy_min_texels",
+            "surface_lazy_resync_ms",
+            "surface_lazy_scoped",
+            "surface_coherent",
+            "surface_coherent_hold_s",
+            "surface_lazy_present",
+            "surface_lazy_present_all",
+            "surface_lazy_present_max_ms",
+        ] {
+            live::set(switch, None);
+        }
+    }
+}
+
+/// `test` on a surface whose bytes are [`BEFORE`], marks in place where `coherent`.
+fn on_surface(coherent: bool, test: impl FnOnce(Case<'_>)) {
+    on_surface_of([WIDTH, HEIGHT, ROW], coherent, true, test);
+}
+
+fn on_surface_of(
+    [width, height, row]: [u64; 3],
+    coherent: bool,
+    lazy: bool,
+    test: impl FnOnce(Case<'_>),
+) {
+    let fake = Arc::new(Fake::default());
+    shadow_coherent::set_pages(coherent.then(|| fake.clone() as Arc<dyn Pages>));
+    switches(coherent);
+    live::set("surface_lazy", lazy.then_some("1"));
+    let _clean = Clean;
+    let cache = ScratchCache::new().unwrap();
+    let messages = Messages::default();
+    {
+        let device = validated_device_with(TEST_DEVICE, &messages, cache.path(), |o| {
+            o.policy.host_page_textures = HostPageTexturePolicy::InPlace;
+        })
+        .unwrap();
+        assert!(device.settle_in_place_checks(CHECK_WAIT));
+        let len = ((row * height) as usize).next_multiple_of(16384);
+        let mapping = Mapping::anonymous(len);
+        mapping.fill(BEFORE);
+        let buffer = surface_buffer(&device, &mapping, len);
+        let mut d = TextureDescriptor::texture_2d(PixelFormat::BGRA8Unorm, width, height, false);
+        d.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+        d.resource_options = buffer.resource_options();
+        let texture = buffer
+            .new_texture_with_iosurface_plane(&d, IoSurfacePlane::new(0, row, false))
+            .unwrap();
+        let rect = [-1.0f32, -1.0, 1.0, 1.0].iter().flat_map(|v| v.to_ne_bytes());
+        test(Case {
+            device: &device,
+            queue: device.new_command_queue().unwrap(),
+            len,
+            row,
+            buffer,
+            texture: Some(texture),
+            opaque: rects(&device, PixelFormat::BGRA8Unorm, false),
+            rect: staged(&device, &rect.collect::<Vec<_>>()),
+            mapping,
+            fake,
+        });
+    }
+    let reported = messages.take();
+    assert!(reported.is_empty(), "the layer reported: {reported:#?}");
+}
+
+#[test]
+fn surface_coherent_a_stale_page_traps_and_reads_the_writes() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        assert_eq!(case.behind(5, 5), [BEFORE; 4], "nothing copied");
+        assert!(case.fake.armed_pages() > 0, "armed at completion");
+        assert_eq!(case.read(5, 5), RED_TEXEL);
+        assert_eq!(case.behind(WIDTH - 1, HEIGHT - 1), RED_TEXEL, "one trap brings all of it");
+        assert_eq!(case.fake.armed_pages(), 0);
+        assert_eq!(case.count("traps"), 1);
+        assert_eq!(case.count("regions"), 1);
+        assert_eq!(case.count("flushes"), 0, "no GPU work");
+    });
+}
+
+#[test]
+fn surface_coherent_no_reader_copies_nothing() {
+    on_surface(true, |case| {
+        for frame in 0..20 {
+            case.draw(if frame % 2 == 0 { RED } else { GREEN }, None);
+        }
+        assert_eq!(case.behind(5, 5), [BEFORE; 4]);
+        assert_eq!(case.count("traps"), 0);
+        assert_eq!(case.count("flushes"), 0);
+        assert_eq!(case.count("copy_ins"), 1, "the first use's alone");
+        assert_eq!(case.read(5, 5), GREEN_TEXEL);
+    });
+}
+
+#[test]
+fn surface_coherent_a_partial_region_moves_that_alone() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        case.read(0, 0);
+        let bytes = case.count("bytes_detiled");
+        case.draw(GREEN, scissor(100, 100, 16, 8));
+        assert_eq!(case.fake.armed_pages(), 8, "the rectangle's rows' pages");
+        assert_eq!(case.behind(100, 100), RED_TEXEL);
+        assert_eq!(case.read(104, 104), GREEN_TEXEL);
+        assert_eq!(case.count("bytes_detiled") - bytes, 16 * 8 * 4);
+        assert_eq!(case.behind(99, 100), RED_TEXEL);
+        assert_eq!(case.behind(116, 100), RED_TEXEL);
+    });
+}
+
+/// Each sync reads the image through the host's caches, so the next reads what the GPU wrote since
+/// or a line kept from the last: a read after every write, in the worst order, reads the write.
+#[test]
+fn surface_coherent_no_sync_reads_a_line_of_an_earlier_one() {
+    on_surface(true, |case| {
+        live::set("surface_coherent_demote_pct", Some("100000"));
+        live::set("surface_coherent_demote_hz", Some("1000000"));
+        case.draw(RED, None);
+        assert_eq!(case.read(0, 0), RED_TEXEL);
+        for frame in 0..600u64 {
+            let (color, texel) = match frame % 2 {
+                0 => (GREEN, GREEN_TEXEL),
+                _ => (RED, RED_TEXEL),
+            };
+            // A rectangle moved each frame: small, whole-row and tile-crossing ones.
+            let (x, y) = (frame * 37 % (WIDTH - 64), frame * 13 % (HEIGHT - 40));
+            let (width, height) = (1 + frame * 7 % 64, 1 + frame * 3 % 40);
+            case.draw(color, scissor(x, y, width, height));
+            assert_eq!(case.read(x, y), texel, "frame {frame}'s first texel");
+            let (last_x, last_y) = (x + width - 1, y + height - 1);
+            assert_eq!(case.read(last_x, last_y), texel, "frame {frame}'s last texel");
+        }
+        live::set("surface_coherent_demote_pct", None);
+        live::set("surface_coherent_demote_hz", None);
+    });
+}
+
+#[test]
+fn surface_coherent_a_screenshot_reads_every_texel_at_its_truth() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        for at in 0..8 {
+            case.draw(GREEN, scissor(at * 100, at * 30, 40, 10));
+        }
+        for y in 0..HEIGHT {
+            for x in (0..WIDTH).step_by(7) {
+                let inside = (0..8).any(|at| {
+                    (at * 100..at * 100 + 40).contains(&x) && (at * 30..at * 30 + 10).contains(&y)
+                });
+                let want = if inside { GREEN_TEXEL } else { RED_TEXEL };
+                assert_eq!(case.read(x, y), want, "at {x}, {y}");
+            }
+        }
+        assert!(case.count("traps") <= 2, "{} traps", case.count("traps"));
+        assert_eq!(case.fake.armed_pages(), 0);
+    });
+}
+
+#[test]
+fn surface_coherent_cpu_write_then_gpu_read() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        case.write(7, 7, [1, 2, 3, 4]);
+        assert_eq!(case.fake.mark(case.base() + 7 * PAGE), Some(Mark::Open));
+        assert_eq!(case.through_image(7, 7), [1, 2, 3, 0], "the image took the write");
+        assert_eq!(case.through_image(8, 7), [0, 0, 255, 0], "and the page's other texels hold");
+        // A later write opens it again.
+        case.write(7, 7, [5, 6, 7, 8]);
+        assert_eq!(case.through_image(7, 7), [5, 6, 7, 0]);
+        // Its rectangle alone: the first use's and the pages' own rows.
+        assert_eq!(case.count("copy_ins"), 3);
+    });
+}
+
+#[test]
+fn surface_coherent_gpu_write_then_cpu_read_then_gpu_again() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        assert_eq!(case.read(1, 1), RED_TEXEL);
+        case.draw(GREEN, scissor(0, 0, 8, 8));
+        assert_eq!(case.read(1, 1), GREEN_TEXEL);
+        case.draw(RED, scissor(0, 0, 4, 4));
+        assert_eq!(case.read(1, 1), RED_TEXEL);
+        assert_eq!(case.read(5, 5), GREEN_TEXEL);
+    });
+}
+
+/// A write before the command buffer that holds a GPU write completes: the merge keeps it.
+#[test]
+fn surface_coherent_a_cpu_write_outlasts_a_write_in_flight() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        case.read(0, 0);
+        let command_buffer = case.queue.command_buffer().unwrap();
+        case.pass(&command_buffer, GREEN, scissor(0, 7, 64, 1));
+        case.write(9, 7, [1, 2, 3, 4]);
+        assert_eq!(case.fake.mark(case.base() + 7 * PAGE), Some(Mark::Open));
+        run(&command_buffer);
+        assert_eq!(case.fake.mark(case.base() + 7 * PAGE), Some(Mark::Frozen), "merged at a touch");
+        assert_eq!(case.read(9, 7), [1, 2, 3, 4], "the CPU's texel");
+        assert_eq!(case.read(8, 7), GREEN_TEXEL, "the GPU's around it");
+        assert_eq!(case.count("merges"), 1);
+    });
+}
+
+/// A write followed by a GPU reader of the bytes through another import: no flush over it.
+#[test]
+fn surface_coherent_a_cpu_write_outlives_a_copy_back() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        case.read(0, 0);
+        case.draw(GREEN, scissor(0, 0, 64, 16));
+        case.write(9, 7, [1, 2, 3, 4]);
+        let read = gpu_read(&case.queue, &case.other_import(), 7 * ROW + 32..7 * ROW + 40);
+        assert_eq!(read[..4], GREEN_TEXEL);
+        assert_eq!(read[4..], [1, 2, 3, 4]);
+        assert_eq!(case.count("overwrite_risk"), 0);
+    });
+}
+
+#[test]
+fn surface_coherent_a_page_reached_as_its_markers_moved_goes_back_to_the_image() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        let page = case.base() + 3 * PAGE;
+        case.fake.came.lock().unwrap().push(page);
+        case.read(0, 0);
+        // The guest's write landed unseen in the window.
+        case.mapping.write((3 * ROW) as usize, &[9, 9, 9, 9]);
+        assert_eq!(case.through_image(0, 3), [9, 9, 9, 0]);
+        assert_eq!(case.count("came"), 1);
+    });
+}
+
+#[test]
+fn surface_coherent_a_page_refused_its_arm_syncs_at_once_and_goes_back_to_the_image() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        case.read(0, 0);
+        case.fake.refused.lock().unwrap().push(case.base() + 3 * PAGE);
+        // The guest's write landed unseen in the window, beside the rectangle.
+        case.mapping.write((3 * ROW + 400) as usize, &[9, 9, 9, 9]);
+        case.draw(GREEN, scissor(0, 0, 16, 16));
+        assert_eq!(case.behind(0, 3), GREEN_TEXEL, "no trap comes for that page");
+        assert_eq!(case.fake.armed_pages(), 0, "the rectangle went with it");
+        assert_eq!(case.count("came"), 1);
+        assert_eq!(case.through_image(100, 3), [9, 9, 9, 0]);
+    });
+}
+
+#[test]
+fn surface_coherent_a_reader_through_another_import_reads_the_writes() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        assert_eq!(gpu_read(&case.queue, &case.other_import(), 0..4), RED_TEXEL);
+        assert_eq!(case.count("flushes"), 0, "done work goes on the CPU");
+        assert_eq!(case.fake.armed_pages(), 0);
+    });
+}
+
+#[test]
+fn surface_coherent_a_later_encoder_of_the_writer_reads_the_writes() {
+    on_surface(true, |case| {
+        let other = case.other_import();
+        let copy = case.device.new_buffer(4, ResourceOptions::shared()).unwrap();
+        let command_buffer = case.queue.command_buffer().unwrap();
+        case.pass(&command_buffer, RED, None);
+        let mut blit = command_buffer.blit_command_encoder().unwrap();
+        blit.copy_from_buffer_to_buffer(&other, 0, &copy, 0, 4).unwrap();
+        blit.end_encoding().unwrap();
+        run(&command_buffer);
+        // SAFETY: a `Shared` buffer no command uses now.
+        let read = unsafe { std::slice::from_raw_parts(copy.contents().unwrap().as_ptr(), 4) };
+        assert_eq!(read, RED_TEXEL);
+    });
+}
+
+#[test]
+fn surface_coherent_passes_of_one_command_buffer_stay_ahead() {
+    on_surface(true, |case| {
+        let command_buffer = case.queue.command_buffer().unwrap();
+        case.pass(&command_buffer, RED, None);
+        case.pass(&command_buffer, GREEN, scissor(0, 0, WIDTH / 2, HEIGHT));
+        run(&command_buffer);
+        assert_eq!(case.behind(5, 5), [BEFORE; 4], "no copy at the second encoder");
+        assert_eq!(case.read(5, 5), GREEN_TEXEL);
+        assert_eq!(case.read(WIDTH - 5, 5), RED_TEXEL);
+    });
+}
+
+#[test]
+fn surface_coherent_the_display_samples_the_image() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        let other = {
+            let mut d = TextureDescriptor::texture_2d(PixelFormat::BGRA8Unorm, WIDTH, HEIGHT, false);
+            d.usage = TextureUsage::SHADER_READ;
+            d.resource_options = case.buffer.resource_options();
+            let plane = IoSurfacePlane::new(0, ROW, false);
+            case.other_import().new_texture_with_iosurface_plane(&d, plane).unwrap()
+        };
+        let shown = other.surface_presented().expect("the surface's own texture");
+        assert_eq!(case.behind(5, 5), [BEFORE; 4]);
+        let read = sampled_bgra8(&case.queue, &shown, WIDTH, HEIGHT);
+        assert_eq!(read[..4], RED_TEXEL);
+        assert_eq!(case.behind(5, 5), [BEFORE; 4], "and it copied nothing");
+        // The next writer still takes the image.
+        let copies = case.count("copy_ins");
+        case.draw(GREEN, scissor(0, 0, 1, 1));
+        assert_eq!(case.count("copy_ins"), copies, "the display cost it no standing");
+        let read = sampled_bgra8(&case.queue, &shown, WIDTH, HEIGHT);
+        assert_eq!(read[..4], GREEN_TEXEL);
+        assert_eq!(case.behind(5, 5), [BEFORE; 4], "still");
+        assert_eq!(case.read(0, 0), GREEN_TEXEL);
+    });
+}
+
+#[test]
+fn surface_coherent_a_frequent_reader_goes_back_to_copies() {
+    on_surface(true, |case| {
+        live::set("surface_coherent_demote_window", Some("8"));
+        live::set("surface_coherent_hold_s", Some("60"));
+        for _ in 0..12 {
+            case.draw(RED, None);
+            case.read(0, 0);
+            case.draw(GREEN, None);
+            case.read(0, 0);
+        }
+        assert!(case.count("demotions") >= 1);
+        // Copied back per frame now: no trap, no armed page.
+        case.draw(RED, None);
+        assert_eq!(case.fake.armed_pages(), 0);
+        assert_eq!(case.behind(5, 5), RED_TEXEL);
+        live::set("surface_coherent_demote_window", None);
+    });
+}
+
+#[test]
+fn surface_coherent_unmap_during_deferred_syncs_and_lets_go() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        assert_eq!(case.behind(5, 5), [BEFORE; 4]);
+        assert!(shadow_coherent::unmapping(case.range()), "no work runs");
+        assert_eq!(case.behind(5, 5), RED_TEXEL, "landed while the pages are the guest's");
+        assert_eq!(case.fake.armed_pages(), 0);
+        shadow_coherent::unmapped(case.range());
+        assert_eq!(shadow_coherent::report("after").matches("\"tracked\":true").count(), 0);
+    });
+}
+
+#[test]
+fn surface_coherent_unmap_with_work_running_is_busy() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        let hold = case.device.new_shared_event().unwrap();
+        let command_buffer = case.queue.command_buffer().unwrap();
+        command_buffer.encode_wait_for_event((&hold).into(), 1).unwrap();
+        case.pass(&command_buffer, GREEN, None);
+        command_buffer.commit().unwrap();
+        let start = Instant::now();
+        assert!(!shadow_coherent::unmapping(case.range()), "work runs");
+        assert_eq!(case.behind(5, 5), RED_TEXEL, "what is done landed");
+        assert!(start.elapsed() < Duration::from_millis(500), "nothing waited");
+        hold.set_signaled_value(1);
+        command_buffer.wait_until_completed_for(SOON).unwrap();
+        assert!(shadow_coherent::unmapping(case.range()));
+        assert_eq!(case.behind(5, 5), GREEN_TEXEL);
+    });
+}
+
+#[test]
+fn surface_coherent_a_remap_over_deferred_writes_lands_them_first() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        let start = std::ptr::NonNull::new(case.mapping.pointer().as_ptr().cast()).unwrap();
+        case.device.host_range_remapped(start, case.len as u64);
+        assert_eq!(case.behind(5, 5), RED_TEXEL);
+        assert_eq!(case.fake.armed_pages(), 0, "and it stops trapping");
+        // On as a plain lazy surface: nothing left ahead.
+        case.draw(GREEN, None);
+        assert_eq!(case.behind(5, 5), GREEN_TEXEL);
+    });
+}
+
+#[test]
+fn surface_coherent_a_reset_writes_nothing() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        shadow_coherent::reset();
+        assert_eq!(case.behind(5, 5), [BEFORE; 4]);
+        assert_eq!(shadow_coherent::report("after").matches("\"tracked\":true").count(), 0);
+    });
+}
+
+#[test]
+fn surface_coherent_switched_off_lands_everything() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        live::set("surface_coherent", None);
+        let start = Instant::now();
+        // The report waits for a sync under way, as an unmap does.
+        while shadow_coherent::report("off").contains("\"tracked\":true") {
+            assert!(start.elapsed() < SOON, "the clock lands it");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(case.behind(5, 5), RED_TEXEL);
+        assert_eq!(case.behind(WIDTH - 1, HEIGHT - 1), RED_TEXEL);
+    });
+}
+
+/// A texture of a mapped surface that goes while ahead: `surface_lazy_present` drops what it left
+/// (`shadow_lazy::Lazy::flush`), and nothing writes those pages again.
+#[test]
+fn surface_lazy_present_loses_writes_of_a_released_texture() {
+    on_surface(false, |mut case| {
+        case.draw(RED, None);
+        case.texture = None;
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(case.behind(5, 5), [BEFORE; 4], "the writes went with the texture");
+    });
+}
+
+#[test]
+fn surface_coherent_keeps_writes_of_a_released_texture() {
+    on_surface(true, |mut case| {
+        case.draw(RED, None);
+        case.texture = None;
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(case.read(5, 5), RED_TEXEL);
+    });
+}
+
+#[test]
+fn surface_coherent_copies_back_no_texel_it_does_not_hold() {
+    on_surface(true, |case| {
+        case.draw_replacing(RED, scissor(0, 0, 8, 8));
+        case.draw_replacing(GREEN, scissor(WIDTH - 8, HEIGHT - 8, 8, 8));
+        gpu_read(&case.queue, &case.other_import(), 0..4);
+        assert_eq!(case.read(WIDTH / 2, HEIGHT / 2), [BEFORE; 4]);
+        assert_eq!(case.read(1, 1), RED_TEXEL);
+        assert_eq!(case.read(WIDTH - 1, HEIGHT - 1), GREEN_TEXEL);
+    });
+}
+
+/// With the switch off and marks installed, a surface runs as `surface_lazy` alone.
+/// What a frame costs at 3200x1800, with the display sampling the surface and, where `read`, the
+/// guest's CPU reading what changed: eager copies, `surface_lazy_present_all`, and this.
+#[test]
+fn surface_coherent_cost_of_a_frame() {
+    const W: u64 = 3200;
+    const H: u64 = 1800;
+    const R: u64 = 12800;
+    const WARM: usize = 30;
+    const FRAMES: usize = 120;
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Mode {
+        Eager,
+        LazyPresent,
+        Coherent,
+    }
+    fn median(mut values: Vec<f64>) -> f64 {
+        values.sort_by(f64::total_cmp);
+        values[values.len() / 2]
+    }
+    for (name, damage, read) in [
+        ("1x1", scissor(1000, 700, 1, 1), false),
+        ("400x300", scissor(1000, 700, 400, 300), false),
+        ("1600x900", scissor(400, 400, 1600, 900), false),
+        ("whole", None, false),
+        ("400x300 cpu read", scissor(1000, 700, 400, 300), true),
+    ] {
+        for mode in [Mode::Eager, Mode::LazyPresent, Mode::Coherent] {
+            on_surface_of([W, H, R], mode == Mode::Coherent, mode != Mode::Eager, |case| {
+                let mut d = TextureDescriptor::texture_2d(PixelFormat::BGRA8Unorm, W, H, false);
+                d.usage = TextureUsage::SHADER_READ;
+                d.resource_options = case.buffer.resource_options();
+                let plane = IoSurfacePlane::new(0, R, false);
+                let other = case.other_import().new_texture_with_iosurface_plane(&d, plane).unwrap();
+                let (samples, nearest) = bgra8_sampling(case.device);
+                let [mut drew, mut shown, mut gpu] = [Vec::new(), Vec::new(), Vec::new()];
+                for i in 0..WARM + FRAMES {
+                    let color = if i % 2 == 0 { RED } else { GREEN };
+                    let start = Instant::now();
+                    let command_buffer = case.queue.command_buffer().unwrap();
+                    case.pass(&command_buffer, color, damage);
+                    run(&command_buffer);
+                    let middle = Instant::now();
+                    let display = other.surface_presented().unwrap_or_else(|| other.clone());
+                    drawn_small(&case.queue, &samples, &nearest, &display);
+                    if read {
+                        let [x, y] = damage.map_or([0, 0], |d| [d.x, d.y]);
+                        assert_eq!(case.read(x, y), if color == RED { RED_TEXEL } else { GREEN_TEXEL });
+                    }
+                    if i >= WARM {
+                        drew.push((middle - start).as_secs_f64() * 1e3);
+                        shown.push(middle.elapsed().as_secs_f64() * 1e3);
+                        let ends = command_buffer.gpu_end_time().unwrap();
+                        gpu.push((ends - command_buffer.gpu_start_time().unwrap()) * 1e3);
+                    }
+                }
+                let [drew, shown, gpu] = [median(drew), median(shown), median(gpu)];
+                eprintln!("cost {name}: {mode:?} draw {drew:.2} ms (gpu {gpu:.2}), then {shown:.2} ms");
+                if mode == Mode::Coherent {
+                    let report = shadow_coherent::report("cost");
+                    eprintln!("cost {name}: {}", report.lines().last().unwrap_or_default());
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn surface_coherent_off_touches_no_page() {
+    on_surface(true, |case| {
+        live::set("surface_coherent", None);
+        let buffer = case.other_import();
+        let mut d = TextureDescriptor::texture_2d(PixelFormat::BGRA8Unorm, WIDTH, HEIGHT, false);
+        d.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+        d.resource_options = buffer.resource_options();
+        let plane = IoSurfacePlane::new(0, ROW, false);
+        let texture = buffer.new_texture_with_iosurface_plane(&d, plane).unwrap();
+        let color = staged(case.device, &floats4(RED));
+        let command_buffer = case.queue.command_buffer().unwrap();
+        pass(&command_buffer, &texture, &case.opaque, std::slice::from_ref(&case.rect), &color, None);
+        run(&command_buffer);
+        assert_eq!(case.behind(5, 5), RED_TEXEL);
+        assert!(case.fake.pages.lock().unwrap().is_empty());
+    });
+}
+
+impl Case<'_> {
+    fn other_import(&self) -> Buffer {
+        surface_buffer(self.device, &self.mapping, self.len)
+    }
+
+    /// One command buffer of a pass that loads nothing, as a pass that replaces what it draws does.
+    fn draw_replacing(&self, color: [f32; 4], damage: Option<ScissorRect>) {
+        let color = staged(self.device, &floats4(color));
+        let mut descriptor = RenderPassDescriptor::new();
+        let attachment = &mut descriptor.color_attachments[0];
+        attachment.texture = self.texture.clone();
+        attachment.load_action = LoadAction::DontCare;
+        attachment.store_action = StoreAction::Store;
+        let command_buffer = self.queue.command_buffer().unwrap();
+        let mut encoder = command_buffer.render_command_encoder(&descriptor).unwrap();
+        encoder.set_render_pipeline_state(&self.opaque).unwrap();
+        encoder.set_fragment_buffer(Some(&color), 0, 0).unwrap();
+        if let Some(damage) = damage {
+            encoder.set_scissor_rect(damage).unwrap();
+        }
+        encoder.set_vertex_buffer(Some(&self.rect), 0, 0).unwrap();
+        encoder.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0).unwrap();
+        encoder.end_encoding().unwrap();
+        run(&command_buffer);
+    }
+}

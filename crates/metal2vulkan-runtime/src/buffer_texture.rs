@@ -1440,6 +1440,28 @@ impl Texels {
         })
     }
 
+    /// LOCAL (Atlas): whether a shadow of these texels is lazy (`shadow_lazy.rs`).
+    pub(super) fn lies_lazily(&self) -> bool {
+        self.backing() == super::shadow::Backing::Surface
+            && super::shadow_lazy::takes_surface(
+                (self.layout.row_bytes / self.texel_bytes) as u32,
+                self.layout.row_bytes / self.texel_bytes * u64::from(self.layout.rows),
+            )
+    }
+
+    /// LOCAL (Atlas): where the texels of a one-texel-a-block image of `extent` lie in host pages,
+    /// for a trapping surface (`shadow_coherent.rs`).
+    pub(super) fn surface_layout(&self, extent: [u32; 2]) -> Option<super::shadow_coherent::Layout> {
+        let bytes = self.buffer.host_range()?;
+        Some(super::shadow_coherent::Layout {
+            base: bytes.start as u64 + self.layout.offset,
+            row: self.layout.row_pitch,
+            texel: self.texel_bytes,
+            width: extent[0],
+            height: extent[1],
+        })
+    }
+
     /// The staging buffer of a shadowed texture or a texture buffer over the texels laid out as
     /// `layout`, which start at `at` of the buffer's `VkBuffer`: the texels' bytes from the first
     /// to the last, at its start, of the texture's hazard tracking, in a buffer of whole 4-byte

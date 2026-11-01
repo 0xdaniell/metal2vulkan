@@ -363,6 +363,39 @@ pub(super) fn reading(device: &Device, pf: PixelFormat, fragment: &str) -> Rende
         .unwrap()
 }
 
+/// LOCAL (Atlas): a `BGRA8Unorm` texture's first texels of `width` by `height`, sampled by a render
+/// encoder, as the display reads a frame: tight rows.
+pub(super) fn sampled_bgra8(
+    queue: &CommandQueue,
+    texture: &Texture,
+    width: u64,
+    height: u64,
+) -> Vec<u8> {
+    let device = queue.device();
+    let layout = Layout::bgra8("sampled", width, height, width * 4);
+    let samples = reading(device, PixelFormat::BGRA8Unorm, "tob_sample");
+    let nearest = sampler(device, SamplerMinMagFilter::Nearest);
+    drawn(queue, &layout, &samples, texture, Some(&nearest))
+}
+
+/// What [`sampled_bgra8`] makes, for [`drawn_small`].
+pub(super) fn bgra8_sampling(device: &Device) -> (RenderPipelineState, SamplerState) {
+    let samples = reading(device, PixelFormat::BGRA8Unorm, "tob_sample");
+    (samples, sampler(device, SamplerMinMagFilter::Nearest))
+}
+
+/// A draw that samples `texture` into a small target, run: a display's frame, with nothing read.
+pub(super) fn drawn_small(
+    queue: &CommandQueue,
+    samples: &RenderPipelineState,
+    nearest: &SamplerState,
+    texture: &Texture,
+) {
+    let layout = Layout::bgra8("small", 64, 64, 256);
+    let (command_buffer, _target) = draw_reading(queue, &layout, samples, texture, Some(nearest));
+    run(&command_buffer);
+}
+
 /// What a draw of `pipeline` over a whole target of `layout`'s format and size reads from
 /// `texture` (through `sampler`, where given): the target's texels, tight rows.
 fn drawn(

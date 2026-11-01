@@ -203,6 +203,7 @@ mod shader_cache;
 mod shadow;
 mod shadow_copy_back;
 mod shadow_copy_in;
+pub mod shadow_coherent; // LOCAL (Atlas)
 pub mod shadow_lazy; // LOCAL (Atlas)
 mod shadow_merge;
 mod shadow_stencil;

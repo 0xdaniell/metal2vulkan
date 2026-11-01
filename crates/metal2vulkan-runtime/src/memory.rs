@@ -202,6 +202,32 @@ pub(super) fn host_incoherent(types: &[vk::MemoryType]) -> u32 {
         .fold(0, |bits, (index, _)| bits | 1 << index)
 }
 
+/// LOCAL (Atlas): [`host_cached_placement`] for an image the host only reads (a trapping surface's,
+/// `shadow_coherent.rs`), where a type the host maps without coherence serves too: nothing writes
+/// the image through the host, whose stale lines the [`host_cached`] filter is for, and the host
+/// copy invalidates its own reads.
+pub(super) fn read_cached_placement(
+    types: &[vk::MemoryType],
+    allowed: u32,
+    class: MemoryClass,
+    unified: bool,
+) -> Option<(MemoryClass, u32)> {
+    use vk::MemoryPropertyFlags as P;
+    let cached = P::HOST_VISIBLE | P::HOST_CACHED;
+    let bits = (types.iter().enumerate())
+        .filter(|(_, ty)| ty.property_flags.contains(cached))
+        .fold(0, |bits, (index, _)| bits | 1 << index)
+        & allowed;
+    let has = |class: MemoryClass| !candidates(types, bits, class, unified).is_empty();
+    if has(class) {
+        Some((class, bits))
+    } else if unified && has(MemoryClass::Shared) {
+        Some((MemoryClass::Shared, bits))
+    } else {
+        None
+    }
+}
+
 /// The memory class an image of `class` with host-transfer usage takes in memory the host caches,
 /// and its memory types among `allowed`, as bits: the host-cached types ([`host_cached`]) of
 /// `class` where it has one among them; else, on a device with unified memory (`unified`), those
@@ -1151,6 +1177,15 @@ impl Memory {
         class: MemoryClass,
     ) -> Option<(MemoryClass, u32)> {
         host_cached_placement(&self.types, allowed, class, self.unified)
+    }
+
+    /// LOCAL (Atlas): [`read_cached_placement`] of this device's types.
+    pub(super) fn read_cached_placement(
+        &self,
+        allowed: u32,
+        class: MemoryClass,
+    ) -> Option<(MemoryClass, u32)> {
+        read_cached_placement(&self.types, allowed, class, self.unified)
     }
 
     /// The memory types the host maps without coherence, as bits ([`host_incoherent`]).

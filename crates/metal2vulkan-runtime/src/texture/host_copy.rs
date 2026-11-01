@@ -59,7 +59,7 @@
 //!   lock a detach takes to present a stand-in (`detach.rs`), so it never reaches a `VkImage` that
 //!   went.
 
-use super::Image;
+use super::{Image, Owner};
 use crate::device::lock;
 use crate::error::{vulkan, Error};
 use crate::exit_guard;
@@ -291,6 +291,128 @@ impl Image {
         }
         shared.counts.host_texel_copy();
         Ok(true)
+    }
+
+    /// LOCAL (Atlas): the rectangle `[x0, y0, x1, y1)` of level 0 of a color image into rows of
+    /// `row` texels at `to`, on the host, for a trapping surface's sync (`shadow_coherent.rs`).
+    /// Whether it did: not while the image presents a stand-in.
+    ///
+    /// # Safety
+    ///
+    /// The image [takes host copies](Self::takes_host_copies), and `to` is writable over every
+    /// row of the rectangle.
+    pub(crate) unsafe fn host_read_to(
+        &self,
+        area: [u32; 4],
+        to: *mut u8,
+        row: u32,
+    ) -> Result<bool, Error> {
+        let shared = self.device.shared();
+        let Some(functions) = shared.host_copies.as_ref() else {
+            return Ok(false);
+        };
+        let device = shared.vk().handle();
+        let detached = lock(&self.detached);
+        if detached.is_some() {
+            return Ok(false);
+        }
+        // SAFETY: the image is live; its lock is held.
+        unsafe { self.invalidate_rows(functions, area[1], area[3]) }?;
+        let region = vk::ImageToMemoryCopyEXT {
+            p_host_pointer: to.cast(),
+            memory_row_length: row,
+            memory_image_height: 0,
+            image_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            image_offset: vk::Offset3D {
+                x: area[0] as i32,
+                y: area[1] as i32,
+                z: 0,
+            },
+            image_extent: vk::Extent3D {
+                width: area[2] - area[0],
+                height: area[3] - area[1],
+                depth: 1,
+            },
+            ..Default::default()
+        };
+        let info = vk::CopyImageToMemoryInfoEXT::default()
+            .src_image(self.raw.get())
+            .src_image_layout(vk::ImageLayout::GENERAL)
+            .regions(std::slice::from_ref(&region));
+        // SAFETY: the caller's contract; the image is live and in `GENERAL` since it was made, and
+        // the lock keeps its own `VkImage` presented.
+        unsafe { (functions.copy_image_to_memory_ext)(device, &info) }
+            .result()
+            .map_err(vulkan)?;
+        drop(detached);
+        shared.counts.host_texel_copy();
+        Ok(true)
+    }
+
+    /// LOCAL (Atlas): drop what the host's caches hold of the bytes of rows `y0..y1` of level 0. An
+    /// image's memory the host caches without coherence (Arrow Lake-S's type) keeps clean lines of
+    /// an earlier read, and a read of texels the GPU wrote since returns them: 1 run in 25 read
+    /// stale texels on ANV without this, whose `vkCopyImageToMemoryEXT` does not drop them. Tiled
+    /// rows lie in bands of tiles: [`TILE_ROWS`] bounds a tile's height at 32-bit texels, so the
+    /// bands of a rectangle's rows hold its every byte, where the driver gives the row pitch a
+    /// host-transfer image's layout may give. Where it gives none, the whole image.
+    ///
+    /// # Safety
+    ///
+    /// The image is live, its memory the runtime's own, with host-transfer usage.
+    unsafe fn invalidate_rows(
+        &self,
+        functions: &DeviceFn,
+        y0: u32,
+        y1: u32,
+    ) -> Result<(), Error> {
+        const TILE_ROWS: u64 = 256;
+        let shared = self.device.shared();
+        let Owner::Runtime { placement, .. } = &self.owner else {
+            return Ok(());
+        };
+        if placement.mapped.is_none() {
+            return Ok(());
+        }
+        let subresource = vk::ImageSubresource2EXT::default().image_subresource(vk::ImageSubresource {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            array_layer: 0,
+        });
+        let mut layout = vk::SubresourceLayout2EXT::default();
+        // SAFETY: the caller's contract; the structures are the extension's.
+        unsafe {
+            (functions.get_image_subresource_layout2_ext)(
+                shared.vk().handle(),
+                self.raw.get(),
+                &subresource,
+                &mut layout,
+            )
+        };
+        let (pitch, whole) = (layout.subresource_layout.row_pitch, layout.subresource_layout.size);
+        let whole = whole.max(placement.size());
+        let (first, last) = match pitch {
+            0 => (0, whole),
+            _ => (
+                u64::from(y0) / TILE_ROWS * TILE_ROWS * pitch,
+                (u64::from(y1).div_ceil(TILE_ROWS) * TILE_ROWS * pitch).min(whole),
+            ),
+        };
+        // Vulkan bounds `nonCoherentAtomSize` by this, a power of two as it is.
+        let atom = 256;
+        let start = (placement.offset + first) / atom * atom;
+        let end = placement.offset + last;
+        let range = vk::MappedMemoryRange::default()
+            .memory(placement.memory)
+            .offset(start)
+            .size((end - start).next_multiple_of(atom));
+        // SAFETY: the memory is mapped whole for its life, and the range lies in the image's.
+        unsafe { shared.vk().invalidate_mapped_memory_ranges(&[range]) }.map_err(vulkan)
     }
 
     /// Copy the image's texels `copy` reaches into `bytes` on the host, laid out as `copy` writes

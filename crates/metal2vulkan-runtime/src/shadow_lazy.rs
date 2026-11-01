@@ -81,18 +81,23 @@
 //! `surface_lazy` alone keeps it unless a command buffer runs meanwhile.
 //!
 //! **A texture released while ahead** is not copied back where nothing else holds its image: its
-//! pages may be another surface's by then.
+//! pages may be another surface's by then. Where they are not, a mapped surface's completed writes
+//! go missing here: this switch's stale bytes. `shadow_coherent.rs` keeps them until the unmap.
+//!
+//! **Under the switch `surface_coherent`** the surface's pages trap instead (`shadow_coherent.rs`):
+//! no clock, no copy back at a present or a later encoder, and exact news of a CPU write.
 
 use super::command_buffer::CommandBuffer;
 use super::device::Device;
 use super::queue::CommandQueue;
 use super::resource::ResourceKey;
 use super::shadow::{bounding, CopyCause, ShadowCopies, ShadowCopy, Step};
+use super::shadow_coherent::{Coherent, Layout, Reader};
 use super::tracker::{Summary, Use, UseRange};
 use crate::exit_guard;
 use std::any::Any;
 use std::cell::Cell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
@@ -201,6 +206,15 @@ fn surfaces() -> Vec<Arc<Lazy>> {
         .collect()
 }
 
+/// Where a standing's stale texels and the guest's writes join.
+fn bounding_stale(a: Option<[u32; 4]>, b: Option<[u32; 4]>) -> Option<[u32; 4]> {
+    match (a, b) {
+        (Some(_), Some(_)) => bounding(a, b),
+        (a, None) => a,
+        (None, b) => b,
+    }
+}
+
 /// Whether two ranges of host addresses share a byte.
 fn meet(a: &Range<usize>, b: &Range<usize>) -> bool {
     a.start < b.end && b.start < a.end
@@ -217,6 +231,10 @@ pub(crate) fn remapped(bytes: Range<usize>) {
     }
     for lazy in surfaces() {
         if lazy.over(&bytes) {
+            // The surface's mapping stays while a texture holds it: what is done still lands.
+            if let Some(coherent) = lazy.coherent() {
+                coherent.abandon();
+            }
             lazy.written.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -274,11 +292,39 @@ pub(crate) fn presented(bytes: impl Fn() -> Option<Range<usize>>) {
             matched = true;
             lazy.displayed.store(true, Ordering::Relaxed);
             lazy.presents.fetch_add(1, Ordering::Relaxed);
-            lazy.flush_once_committed();
+            // What traps needs no copy back for the display, which samples its image or its pages.
+            if lazy.coherent().is_none() {
+                lazy.flush_once_committed();
+            }
         }
     }
     let count = if matched { &PRESENTS } else { &PRESENTS_UNMATCHED };
     count.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The surface whose image the display may sample instead of the pages of `bytes`, under
+/// `surface_coherent`: a present copies nothing then. `Some` only where its image holds a standing
+/// a command buffer can take (the module docs), and it stays ordered through its own key.
+pub(crate) fn display_image(bytes: &Range<usize>) -> Option<Hold> {
+    if !ANY.load(Ordering::Relaxed) {
+        return None;
+    }
+    let lazy = surfaces().into_iter().find(|lazy| lazy.over(bytes))?;
+    let coherent = lazy.coherent()?;
+    let takes = coherent.presented() && lazy.standing_committed() && !lazy.beside_another();
+    takes.then(|| lazy.owner.get().and_then(Weak::upgrade)).flatten()
+}
+
+/// A command buffer completed, before its handlers: its writes in images trap from here.
+pub(crate) fn completing(id: u64) {
+    if !crate::shadow_coherent::surfaces_tracked() {
+        return;
+    }
+    for lazy in surfaces() {
+        if let Some(coherent) = lazy.coherent() {
+            coherent.completing(id);
+        }
+    }
 }
 
 /// Whether any surface is lazy, one atomic read: while none is, a commit does nothing here.
@@ -333,7 +379,16 @@ pub(crate) fn ahead() -> bool {
 /// docs). A copy in is such a use, so its command buffer's own writes wait for its commit.
 pub(crate) fn met_by(summaries: &[&Summary<ResourceKey>]) -> Vec<Arc<Lazy>> {
     let mut met = Vec::new();
+    // Most surfaces stay ahead for good where the pages trap: their keys rule most of them out.
+    let keys: HashSet<ResourceKey> = (summaries.iter())
+        .flat_map(|s| s.all_uses().iter().map(|used| used.key))
+        .collect();
     for lazy in surfaces() {
+        if !lazy.truth.get().is_some_and(|(key, alias, _)| {
+            keys.contains(key) || alias.is_some_and(|alias| keys.contains(&alias))
+        }) {
+            continue;
+        }
         let settled = (lazy.pending.lock().unwrap().as_ref())
             .is_some_and(|left| left.settled.is_some());
         let used = || (summaries.iter()).any(|s| s.all_uses().iter().any(|u| lazy.meets(u)));
@@ -352,6 +407,10 @@ pub(crate) fn after_commit(id: u64) {
     }
     for lazy in surfaces() {
         let moved = (lazy.pending.lock().unwrap().as_mut()).is_some_and(|left| left.committed(id));
+        if let Some(coherent) = lazy.coherent() {
+            coherent.committed(id);
+            continue;
+        }
         let wants =
             lazy.flush_after
                 .compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed);
@@ -367,6 +426,10 @@ pub(crate) fn after_commit(id: u64) {
 pub(crate) fn deferred_by(id: u64) -> Vec<(Arc<Lazy>, ShadowCopy, Vec<Hold>)> {
     let mut left = Vec::new();
     for lazy in surfaces() {
+        // A command that meets its bytes copies them back itself ([`met_by_command`]).
+        if lazy.coherent().is_some() {
+            continue;
+        }
         let mut pending = lazy.pending.lock().unwrap();
         let Some(ahead) = pending.as_mut() else {
             continue;
@@ -389,10 +452,46 @@ pub(crate) fn deferred_by(id: u64) -> Vec<(Arc<Lazy>, ShadowCopy, Vec<Hold>)> {
     left
 }
 
+/// The copies back a command of the command buffer `id` needs before it, its uses `uses`: of what
+/// that command buffer's earlier encoders left ahead in a trapping surface whose bytes it meets.
+/// The record stays, whose texels the copy repeats, so what the record holds lasts the copy.
+pub(super) fn met_by_command<M>(
+    id: u64,
+    uses: &[Use<ResourceKey>],
+    shares: impl Fn(&ShadowCopies) -> bool,
+) -> Vec<ShadowCopy<M>> {
+    let mut copies = Vec::new();
+    for lazy in surfaces() {
+        if lazy.coherent().is_none() {
+            continue;
+        }
+        let pending = lazy.pending.lock().unwrap();
+        let Some(ahead) = pending.as_ref() else {
+            continue;
+        };
+        let Some((_, area)) = ahead.open.iter().find(|(open, _)| *open == id) else {
+            continue;
+        };
+        let shared = ahead.copies.downcast_ref::<ShadowCopies>().is_some_and(&shares);
+        if shared || uses.iter().any(|used| lazy.meets(used)) {
+            copies.push(copy_back_of(ahead.copies.clone(), *area));
+        }
+    }
+    copies
+}
+
 /// The copies back the clock asks for (the module docs): whether any surface holds writes ahead.
 fn flush_due(max: Duration) -> bool {
     let mut any = false;
     for lazy in surfaces() {
+        // Nothing stale here but what the traps answer, while they do.
+        if let Some(coherent) = lazy.coherent() {
+            if crate::live::on("surface_coherent", false) {
+                any |= lazy.ahead.load(Ordering::Relaxed);
+                continue;
+            }
+            coherent.abandon();
+        }
         let due = (lazy.pending.lock().unwrap().as_ref()).map(|left| {
             let waited = left.since.elapsed();
             waited >= max && (left.settled.is_some() || waited >= max * 4)
@@ -548,7 +647,7 @@ impl Pending {
 }
 
 /// A copy back of `area` of `copies`, as an encoder's end makes it.
-fn copy_back_of(copies: Hold, area: Option<[u32; 4]>) -> ShadowCopy {
+fn copy_back_of<M>(copies: Hold, area: Option<[u32; 4]>) -> ShadowCopy<M> {
     ShadowCopy {
         copies: copies.downcast().expect("a surface's copies"),
         step: Step::Back,
@@ -613,6 +712,10 @@ pub(crate) struct Lazy {
     refused: AtomicU64,
     copied_in: AtomicU64,
     presents: AtomicU64,
+    /// Its trap coherence (`shadow_coherent.rs`), where the texture's image takes it.
+    coherent: OnceLock<Arc<Coherent>>,
+    /// Weakly, the texture the display samples instead of the pages ([`display_image`]).
+    owner: OnceLock<Weak<dyn Any + Send + Sync>>,
 }
 
 impl Lazy {
@@ -644,8 +747,55 @@ impl Lazy {
                 refused: AtomicU64::new(0),
                 copied_in: AtomicU64::new(0),
                 presents: AtomicU64::new(0),
+                coherent: OnceLock::new(),
+                owner: OnceLock::new(),
             })
         })
+    }
+
+    /// Its pages trap, through `read` of its image, laid out as `layout`.
+    pub(crate) fn traps(self: &Arc<Self>, layout: Layout, read: Reader) {
+        let _ = self.coherent.set(Coherent::new(layout, read, Arc::downgrade(self)));
+    }
+
+    /// The texture over it, the display's way to its image.
+    pub(crate) fn owned_by(&self, texture: Weak<dyn Any + Send + Sync>) {
+        let _ = self.owner.set(texture);
+    }
+
+    /// Its trap coherence, while it holds: `None` where it never traps or no longer does.
+    pub(crate) fn coherent(&self) -> Option<&Arc<Coherent>> {
+        self.coherent.get().filter(|coherent| coherent.is_live())
+    }
+
+    /// Whether its image must stay whole: a trapping surface's copies back are any rectangle.
+    pub(super) fn whole_image(&self) -> bool {
+        self.coherent.get().is_some_and(|coherent| coherent.is_live())
+    }
+
+    /// Whether it writes back keeping and merging, a CPU write having come lately.
+    pub(super) fn wants_merge(&self) -> bool {
+        self.coherent().is_some_and(|coherent| coherent.wants_merge())
+    }
+
+    /// Whether a standing stands, from a command buffer already committed.
+    fn standing_committed(&self) -> bool {
+        let stood = *self.stood.lock().unwrap();
+        stood.is_some_and(|stood| committed_ids().lock().unwrap().contains(&stood.id))
+    }
+
+    /// `settled` is what ran and is not in the pages, and whether any record stays at all.
+    pub(crate) fn settled_coherently(&self, settled: Option<[u32; 4]>, records: bool) {
+        let mut pending = self.pending.lock().unwrap();
+        let Some(left) = pending.as_mut() else {
+            return;
+        };
+        left.settled = settled.map(Some);
+        if !records {
+            *pending = None;
+            drop(pending);
+            self.left_behind();
+        }
     }
 
     /// Note what its copies back hold, weakly: its image, and the bytes its texture lies over.
@@ -681,7 +831,10 @@ impl Lazy {
     }
 
     /// Note a copy in of its bytes for `cause`.
-    pub(super) fn copied_in(&self, cause: CopyCause) {
+    pub(super) fn copied_in(&self, cause: CopyCause, texels: u64) {
+        if let Some(coherent) = self.coherent() {
+            coherent.copied_in(texels);
+        }
         let at = match cause {
             CopyCause::First => 0,
             CopyCause::BeyondHeld => 1,
@@ -701,8 +854,10 @@ impl Lazy {
         area: Option<[u32; 4]>,
         id: u64,
     ) -> bool {
-        if !crate::live::on(PRESENT, false)
-            || !(self.displayed.load(Ordering::Relaxed) || crate::live::on(PRESENT_ALL, false))
+        let coherent = self.coherent();
+        if coherent.is_none()
+            && (!crate::live::on(PRESENT, false)
+                || !(self.displayed.load(Ordering::Relaxed) || crate::live::on(PRESENT_ALL, false)))
         {
             return false;
         }
@@ -726,6 +881,10 @@ impl Lazy {
                 return false;
             };
             let _ = self.queue.set(Arc::new(queue));
+        }
+        // Its record is what a trap copies: no page, no deferring.
+        if coherent.is_some_and(|coherent| !coherent.defers(id, area)) {
+            return false;
         }
         let mut pending = self.pending.lock().unwrap();
         match &mut *pending {
@@ -788,21 +947,33 @@ impl Lazy {
     /// over the pages of a texture nothing else holds (the module docs); a copy that cannot be
     /// recorded stays for the next asker.
     pub(crate) fn flush(self: &Arc<Self>) -> Option<CommandBuffer> {
+        // What is done goes on the CPU: a copy back is for what runs, which it is ordered after.
+        let coherent = self.coherent().cloned();
+        let through = match &coherent {
+            Some(coherent) => Some(coherent.before_flush()?),
+            None => None,
+        };
         let (area, copies, holds) = {
             let pending = self.pending.lock().unwrap();
             let left = pending.as_ref()?;
             (left.settled, left.copies.clone(), left.holds.clone())
         };
-        // The image's: `Pending`'s and this one, where neither texture nor command holds it.
-        if holds.first().is_some_and(|image| Arc::strong_count(image) <= 2) {
+        // The image's: `Pending`'s and this one, where neither texture nor command holds it. A
+        // trapping surface's pages stay the guest's until its unmap, whatever texture went.
+        if coherent.is_none() && holds.first().is_some_and(|image| Arc::strong_count(image) <= 2) {
             *self.pending.lock().unwrap() = None;
             self.left_behind();
             DISCARDED.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let area = area?;
+        let Some(area) = area else {
+            if let Some(coherent) = &coherent {
+                coherent.flush_failed();
+            }
+            return None;
+        };
         let _own = self.own();
-        let copy = copy_back_of(copies, area);
+        let copy: ShadowCopy = copy_back_of(copies, area);
         let texels = copy.texels_back();
         let flush = (|| {
             let queue = self.queue.get()?.downcast_ref::<CommandQueue>()?;
@@ -810,13 +981,27 @@ impl Lazy {
             let mut encoder = command_buffer.blit_command_encoder().ok()?;
             encoder.surface_copy_back(&copy, holds);
             encoder.end_encoding().ok()?;
+            if let (Some(coherent), Some(through)) = (&coherent, through) {
+                let done = coherent.clone();
+                let handler = Box::new(move |_: &CommandBuffer| done.flushed(through));
+                command_buffer.add_completed_handler(handler).ok()?;
+            }
             command_buffer.commit().ok()?;
             Some(command_buffer)
         })();
         let Some(flush) = flush else {
             eprintln!("surface_lazy: a copy back was not recorded");
+            if let Some(coherent) = &coherent {
+                coherent.flush_failed();
+            }
             return None;
         };
+        if let Some(coherent) = &coherent {
+            coherent.flush_recorded(texels * 4);
+            FLUSHES.fetch_add(1, Ordering::Relaxed);
+            FLUSHED_TEXELS.fetch_add(texels, Ordering::Relaxed);
+            return Some(flush);
+        }
         self.settle(area);
         FLUSHES.fetch_add(1, Ordering::Relaxed);
         FLUSHED_TEXELS.fetch_add(texels, Ordering::Relaxed);
@@ -882,6 +1067,24 @@ impl Lazy {
     /// Where the image stands for an encoder that met `touched`, of a command buffer of identity
     /// `id`: `Some((held, stale))` where it needs no copy in (the module docs).
     pub(super) fn take(&self, id: u64, touched: u64) -> Option<(Option<[u32; 4]>, Option<[u32; 4]>)> {
+        // Tracked from here: nothing its copy in reads can change unseen.
+        let coherent = self.coherent().filter(|coherent| coherent.tracks());
+        let taken = self.take_standing(id, touched, coherent.is_some());
+        match coherent {
+            Some(coherent) => {
+                let stale = coherent.taking(taken.is_none());
+                taken.map(|(held, was)| (held, bounding_stale(was, stale)))
+            }
+            None => taken,
+        }
+    }
+
+    fn take_standing(
+        &self,
+        id: u64,
+        touched: u64,
+        tracked: bool,
+    ) -> Option<(Option<[u32; 4]>, Option<[u32; 4]>)> {
         report();
         let Some(stood) = *self.stood.lock().unwrap() else {
             REFUSED_BY[Refused::NoStanding as usize].fetch_add(1, Ordering::Relaxed);
@@ -910,7 +1113,8 @@ impl Lazy {
             .and_then(|v| v.parse().ok())
             .unwrap_or(DEFAULT_RESYNC_MS);
         // Writes left ahead would be lost to a copy in, and a copy back goes over the bytes anyway.
-        if every > 0 && !self.ahead.load(Ordering::Relaxed) {
+        // Where the pages trap, a write is news, and no clock need look.
+        if every > 0 && !tracked && !self.ahead.load(Ordering::Relaxed) {
             let mut resynced = self.resynced.lock().unwrap();
             if resynced.elapsed().as_millis() as u64 >= every {
                 *resynced = Instant::now();

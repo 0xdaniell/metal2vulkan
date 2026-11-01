@@ -766,7 +766,7 @@ impl ShadowCopies {
             && other_writer
             && !self.drops_writes
             && self.unmerged().is_none()
-            && self.lazy.is_none()
+            && self.lazy.as_ref().is_none_or(|lazy| lazy.wants_merge())
     }
 
     /// Whether two shadowed textures copy some of the same truth.
@@ -1962,6 +1962,9 @@ struct Entry<M> {
     /// first use's copy in is the one the carry takes off the run
     /// (`WorkCounts::shadow_texels_first_copy_in_carried`).
     carried: bool,
+    /// LOCAL (Atlas): it took a trapping surface's standing and neither copied in nor wrote so far
+    /// (`shadow_coherent.rs`).
+    only_read: bool,
     /// [`ShadowCopies::touched`] when the encoder met the shadow: its end carries the image to
     /// the command buffer's later encoders only where it still stands there, no other encoder
     /// having ended with the shadow in between ([`ShadowCarry`]).
@@ -2197,9 +2200,15 @@ impl<M> ShadowSync<M> {
         let mut carry = ShadowCarry {
             id: self.carry.id,
             entries: Vec::new(),
+            left: self.carry.left,
         };
         carry.entries.append(&mut self.carry.entries);
         for entry in &self.entries {
+            // LOCAL (Atlas): the display sampled a standing: the image is as it was, and a writer
+            // of a later command buffer still takes it (`shadow_coherent.rs`).
+            if entry.only_read {
+                continue;
+            }
             let touched = entry.copies.touched.fetch_add(1, Ordering::Relaxed);
             // LOCAL (Atlas): what a later command buffer takes (`shadow_lazy.rs`).
             if let Some(lazy) = &entry.copies.lazy {
@@ -2263,6 +2272,9 @@ pub(super) struct ShadowCarry {
     /// buffer by its pointer, which another may take once it is freed.
     id: u64,
     entries: Vec<Carried>,
+    /// LOCAL (Atlas): an encoder of it left writes ahead in a trapping surface's image, which a
+    /// later command that meets the bytes copies back (`shadow_lazy::met_by_command`).
+    left: bool,
 }
 
 impl Default for ShadowCarry {
@@ -2272,6 +2284,7 @@ impl Default for ShadowCarry {
         ShadowCarry {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             entries: Vec::new(),
+            left: false,
         }
     }
 }
@@ -2359,6 +2372,8 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
                     (None, Some(lazy)) => lazy.take(self.carry.id, met),
                     _ => None,
                 };
+                let only_read = lazily.is_some() && (copies.lazy.as_ref())
+                    .is_some_and(|lazy| lazy.whole_image());
                 let (standing, held, stale) = match (&carried, lazily) {
                     (Some(carried), _) => (Standing::Current, carried.held, carried.stale),
                     (None, Some((held, stale))) => (Standing::Current, held, stale),
@@ -2376,6 +2391,7 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
                     stale,
                     met,
                     carried: carried.is_some(),
+                    only_read,
                 });
                 self.entries.len() - 1
             }
@@ -2510,6 +2526,15 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
             entry.scratch = Some(scratch);
         }
         let mut copies = Vec::new();
+        // LOCAL (Atlas): what an earlier encoder left ahead in an image, where this command meets
+        // the bytes (`shadow_lazy.rs`).
+        if self.carry.left {
+            copies = super::shadow_lazy::met_by_command(self.carry.id, uses, |theirs| {
+                (shadows.iter()).any(|shadow| {
+                    shadow.copies.shadow_key != theirs.shadow_key && shadow.copies.shares_truth(theirs)
+                })
+            });
+        }
         // Merge what the command before wrote two ways; copy back what this one reads or writes
         // another way: through the buffer's bytes, or through another texture over them that is
         // copied in next.
@@ -2547,7 +2572,10 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
             // a rectangle; every texel where it writes through a shadow whose copies back move
             // every texel, or writes the bytes two ways, as the merge after it compares every
             // texel the keep took.
-            let needs = match two_ways || !shadow.copies.cuts() {
+            // LOCAL (Atlas): a trapping surface's image holds every texel: its records' rectangles
+            // bound what may lie apart (`shadow_coherent.rs`).
+            let whole = (shadow.copies.lazy.as_ref()).is_some_and(|lazy| lazy.whole_image());
+            let needs = match two_ways || whole || !shadow.copies.cuts() {
                 true => None,
                 false if shadow.writes && !shadow.copies.cuts_back() => None,
                 false if shadow.writes => bounding(shadow.loads, shadow.area),
@@ -2582,18 +2610,20 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
             let took = carried && cause.is_none() && !overwrites;
             if let Some(cause) = cause {
                 if !overwrites {
-                    copies.push(ShadowCopy {
+                    let copy = ShadowCopy {
                         copies: Arc::clone(&shadow.copies),
                         step: Step::Into,
                         kept: shadow.kept,
                         area: needs,
                         cause: Some(cause),
                         moves: None,
-                    });
+                    };
                     // LOCAL (Atlas): counted by cause (`shadow_lazy.rs`).
                     if let Some(lazy) = &shadow.copies.lazy {
-                        lazy.copied_in(cause);
+                        lazy.copied_in(cause, copy.texels_copied_in());
                     }
+                    copies.push(copy);
+                    entry.only_read = false;
                 }
                 entry.standing = Standing::Current;
                 entry.held = needs;
@@ -2615,18 +2645,20 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
                     }
                 };
                 if let (false, Some(area)) = (overwrites, area) {
-                    copies.push(ShadowCopy {
+                    let copy = ShadowCopy {
                         copies: Arc::clone(&shadow.copies),
                         step: Step::Into,
                         kept: shadow.kept,
                         area: Some(area),
                         cause: Some(CopyCause::Bounded),
                         moves: None,
-                    });
+                    };
                     // LOCAL (Atlas): as above.
                     if let Some(lazy) = &shadow.copies.lazy {
-                        lazy.copied_in(CopyCause::Bounded);
+                        lazy.copied_in(CopyCause::Bounded, copy.texels_copied_in());
                     }
+                    copies.push(copy);
+                    entry.only_read = false;
                 }
             }
             // The command writes every texel before it reads any.
@@ -2729,6 +2761,7 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
             let i = self.entry(&shadow.copies);
             // Writes Metal drops are not copied back, and the image no longer holds the bytes.
             let entry = &mut self.entries[i];
+            entry.only_read = false;
             match shadow.copies.drops_writes {
                 true => entry.lose(Lost::Dropped),
                 false => {
@@ -2796,6 +2829,7 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
                 });
             match left {
                 true => {
+                    self.carry.left = true;
                     let entry = &mut self.entries[i];
                     entry.dirty = false;
                     entry.area = None;

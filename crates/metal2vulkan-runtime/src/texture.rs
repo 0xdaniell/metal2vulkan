@@ -2368,7 +2368,14 @@ impl Device {
         // (`shadow.rs`), so it starts as its memory lies: zeros there would never be read, and
         // writing them took most of the making (the host's zeros copied into a 1307x512 image
         // took 0.9 ms of 1 ms on ANV).
+        // LOCAL (Atlas): a surface whose pages trap takes copies on the host.
+        let traps = aspects == every && crate::shadow_coherent::enabled() && texels.lies_lazily();
         let image = match aspects == every {
+            true if traps => {
+                let identity = Identity::new(hazard, false);
+                let owner = Device::runtime_owner;
+                self.new_image_starting(plan, layout, descriptor, identity, Start::Traps, owner)?
+            }
             true => {
                 let identity = Identity::new(hazard, false);
                 let owner = Device::runtime_owner;
@@ -2435,6 +2442,21 @@ impl Device {
             let (held, bytes): (Arc<dyn std::any::Any + Send + Sync>, Arc<dyn std::any::Any + Send + Sync>) =
                 (image.clone(), texels.clone());
             lazy.keeps(Arc::downgrade(&held), Arc::downgrade(&bytes));
+            if let (true, true, Some(surface)) =
+                (traps, image.takes_host_copies(), texels.surface_layout([image.plan.extent[0], image.plan.extent[1]]))
+            {
+                let reads = Arc::downgrade(&image);
+                lazy.traps(
+                    surface,
+                    Box::new(move |area, to, row| {
+                        // SAFETY: `shadow_coherent.rs` gives `to` over `area`'s rows, in the
+                        // surface's mapping or a scratch of the rectangle.
+                        (reads.upgrade()).is_some_and(|image| unsafe {
+                            image.host_read_to(area, to, row).unwrap_or(false)
+                        })
+                    }),
+                );
+            }
         }
         Ok(Storage::Shadow {
             image,
@@ -2906,6 +2928,19 @@ impl Device {
         class: MemoryClass,
         sharing: Sharing<'_>,
     ) -> Result<(vk::Image, Placement), Error> {
+        self.placed_image_read(plan, texture_type, class, sharing, false)
+    }
+
+    /// [`placed_image`](Self::placed_image), where `host_reads` says the host only reads the image
+    /// (LOCAL (Atlas): a trapping surface's, `memory::read_cached_placement`).
+    fn placed_image_read(
+        &self,
+        plan: &ImagePlan,
+        texture_type: TextureType,
+        class: MemoryClass,
+        sharing: Sharing<'_>,
+        host_reads: bool,
+    ) -> Result<(vk::Image, Placement), Error> {
         let shared = self.shared();
         let raw_device = shared.vk();
         let view_formats = plan.ash_view_formats();
@@ -2928,6 +2963,10 @@ impl Device {
         // host-transfer usage, its copies through submissions, as on a device without host copies.
         let hosted = plan.usage.contains(ImageUsageFlags::HOST_TRANSFER);
         let cached = match hosted {
+            true if host_reads => {
+                let memory = lock(&shared.memory);
+                memory.read_cached_placement(requirements.memory_type_bits, class)
+            }
             true => {
                 let memory = lock(&shared.memory);
                 requirements.memory_type_bits &= !memory.host_incoherent();
@@ -3015,6 +3054,7 @@ impl Device {
         texture_type: TextureType,
         class: MemoryClass,
         staged: bool,
+        host_reads: bool,
     ) -> Option<(ImagePlan, vk::Image, Placement)> {
         let shared = self.shared();
         shared.host_copies.as_ref()?;
@@ -3035,8 +3075,14 @@ impl Device {
         }
         let mut hosted = plan.clone();
         hosted.usage |= ImageUsageFlags::HOST_TRANSFER;
-        let (raw, placement) =
-            (self.placed_image(&hosted, texture_type, class, shared.sharing())).ok()?;
+        let (raw, placement) = (self.placed_image_read(
+            &hosted,
+            texture_type,
+            class,
+            shared.sharing(),
+            host_reads,
+        ))
+        .ok()?;
         Some((hosted, raw, placement))
     }
 
@@ -3096,8 +3142,11 @@ impl Device {
         start: Start,
         owner: impl FnOnce(Placement, vk::Image) -> Owner,
     ) -> Result<Image, Error> {
-        let held = start == Start::Held;
-        let moved = start == Start::Moved;
+        // LOCAL (Atlas): a trapping surface's image is moved on the host, the copy in its first
+        // texels; held as ever where it cannot be made so (`shadow_coherent.rs`).
+        let traps = start == Start::Traps;
+        let mut held = start == Start::Held;
+        let mut moved = start == Start::Moved || traps;
         let storage = descriptor.resource_options.storage_mode()?;
         // LOCAL (Atlas) diagnostic: where the image was asked for, for the image census
         // (`image_log.rs`).
@@ -3125,11 +3174,17 @@ impl Device {
         // `VUID-vkCmdCopyBufferToImage-dstImage-07973`), and Metal makes no CPU copy of a
         // multisample texture: such an image takes neither path, and a clear writes its zeros.
         let one_sample = layout.samples == 1;
-        let staged = !held && !private && one_sample && self.stages(&plan, layout.pixel_format);
-        let hosted = match held || private || !one_sample || is_pvrtc(descriptor.pixel_format) {
+        let staged =
+            !traps && !held && !private && one_sample && self.stages(&plan, layout.pixel_format);
+        let refused = (held || private) && !traps;
+        let hosted = match refused || !one_sample || is_pvrtc(descriptor.pixel_format) {
             true => None,
-            false => self.host_placed_image(&plan, layout.texture_type, class, staged),
+            false => self.host_placed_image(&plan, layout.texture_type, class, staged, traps),
         };
+        if traps && hosted.is_none() {
+            held = true;
+            moved = false;
+        }
         let (plan, raw, placement, host_copies) = match hosted {
             Some((plan, raw, placement)) => (plan, raw, placement, true),
             None => {
@@ -3814,6 +3869,9 @@ enum Start {
     /// image stages, `texture/decoded_twin.rs`): on the host or the staging queue where it takes
     /// their copies, as it is made; else by the next submission, as a held image's.
     Moved,
+    /// LOCAL (Atlas): a trapping surface's image (`shadow_coherent.rs`): moved on the host, its
+    /// memory the host reads fast; held where it cannot be.
+    Traps,
 }
 
 impl Start {
@@ -4130,6 +4188,13 @@ impl Texture {
         if let Some(objects) = texture.0.storage.objects() {
             objects.object_made();
         }
+        // LOCAL (Atlas): the display's way to a trapping surface's image (`shadow_coherent.rs`).
+        if let Storage::Shadow { copies, .. } = &texture.0.storage {
+            if let Some(lazy) = &copies.lazy {
+                let held: Arc<dyn std::any::Any + Send + Sync> = texture.0.clone();
+                lazy.owned_by(Arc::downgrade(&held));
+            }
+        }
         // A texture over host pages' bytes, or in a heap over them (a view of one too): a
         // detach of them makes its image present a stand-in (`stand_in.rs`).
         if let Some((bytes, image, exact)) = texture.image_over_bytes() {
@@ -4243,8 +4308,18 @@ impl Texture {
 
     /// LOCAL (Atlas): tell the runtime the display presents the texture's bytes
     /// (`shadow_lazy.rs`). Not a Metal call.
-    pub fn surface_presented(&self) {
+    ///
+    /// Under `surface_coherent`, the texture for the display to sample in this one's place, where
+    /// a surface's image holds these bytes ahead of its pages: no copy back then.
+    pub fn surface_presented(&self) -> Option<Texture> {
         crate::shadow_lazy::presented(|| self.host_range());
+        let bytes = self.host_range()?;
+        let owner = crate::shadow_lazy::display_image(&bytes)?;
+        let owner = Texture(owner.downcast::<TextureShared>().ok()?);
+        let same = owner.pixel_format() == self.pixel_format()
+            && owner.width() == self.width()
+            && owner.height() == self.height();
+        (same && owner.usage().contains(TextureUsage::SHADER_READ)).then_some(owner)
     }
 
     /// The buffer's bytes a texture buffer is, or `None` for a texture with an image.
