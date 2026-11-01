@@ -174,6 +174,7 @@ impl Texture {
                 lazy: None,
             };
             let storage = Storage::Shadow {
+                first: None,
                 image: image.shared(),
                 texels: Arc::new(texels.tiled_span(base..end, bytes)),
                 copies: Arc::new(copies),

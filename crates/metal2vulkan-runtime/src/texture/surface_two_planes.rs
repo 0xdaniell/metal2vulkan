@@ -255,6 +255,7 @@ impl Device {
             (object, why)
         });
         let storage = Storage::Shadow {
+            first: None,
             image: image.shared(),
             texels: Arc::new(texels.with_alpha(alpha_layout)),
             copies: Arc::new(copies),

@@ -255,6 +255,7 @@ impl Device {
             (object, reason)
         });
         Ok(Storage::Shadow {
+            first: None,
             image: image.shared(),
             texels: rows,
             copies: Arc::new(copies),
@@ -292,6 +293,7 @@ impl Device {
             (object, reason)
         });
         Ok(Storage::Shadow {
+            first: None,
             image: image.shared(),
             texels: turned,
             copies: Arc::new(copies),

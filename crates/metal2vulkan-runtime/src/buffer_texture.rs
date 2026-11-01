@@ -1449,6 +1449,20 @@ impl Texels {
             )
     }
 
+    /// LOCAL (Atlas): where these surface texels lie, as a table of a surface's textures
+    /// (`surface_twin.rs`) finds them.
+    pub(super) fn surface_key(&self) -> Option<(usize, u64)> {
+        Some((self.buffer.host_range()?.start, self.layout.offset))
+    }
+
+    /// LOCAL (Atlas): whether `other` lies as these do, over the same pages, tracked as they are.
+    pub(super) fn same_place(&self, other: &Texels) -> bool {
+        self.buffer.host_range() == other.buffer.host_range()
+            && self.layout == other.layout
+            && self.texel_bytes == other.texel_bytes
+            && self.tracked() == other.tracked()
+    }
+
     /// LOCAL (Atlas): where the texels of a one-texel-a-block image of `extent` lie in host pages,
     /// for a trapping surface (`shadow_coherent.rs`).
     pub(super) fn surface_layout(&self, extent: [u32; 2]) -> Option<super::shadow_coherent::Layout> {

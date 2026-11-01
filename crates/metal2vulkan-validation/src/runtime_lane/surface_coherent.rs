@@ -12,9 +12,12 @@ use super::{validated_device_with, Messages, ScratchCache};
 use crate::gpu::TEST_DEVICE;
 use metal2vulkan::device::HostPageTexturePolicy;
 use super::pitched_surfaces::{bgra8_sampling, drawn_small, sampled_bgra8};
-use metal2vulkan::metal::{PixelFormat, PrimitiveType, TextureUsage};
+use metal2vulkan::metal::{
+    PixelFormat, PrimitiveType, TextureSwizzle, TextureSwizzleChannels, TextureUsage,
+};
 use metal2vulkan::pipeline::{ColorAttachmentDescriptor, RenderPipelineDescriptor};
 use metal2vulkan_runtime::shadow_coherent::{self, Pages};
+use metal2vulkan_runtime::shadow_lazy;
 use metal2vulkan_runtime::{
     live, Buffer, CommandBuffer, CommandQueue, Device, IoSurfacePlane, LoadAction, PipelineOptions,
     RenderPassDescriptor, RenderPipelineState, ResourceOptions, ScissorRect, StoreAction,
@@ -678,6 +681,145 @@ fn surface_coherent_the_display_samples_the_image() {
     });
 }
 
+/// A compositor's texture over the surface it reads, made after the texture that renders it: one
+/// image for the bytes (`surface_twin.rs`), so its read meets no bytes.
+#[test]
+fn surface_twin_a_reader_takes_the_surfaces_image() {
+    on_surface(true, |case| {
+        let twins = shadow_lazy::ahead_counts().twins;
+        let reader = case.reader(PixelFormat::BGRA8Unorm);
+        assert_eq!(shadow_lazy::ahead_counts().twins, twins + 1);
+        case.draw(RED, None);
+        assert_eq!(sampled_bgra8(&case.queue, &reader, WIDTH, HEIGHT)[..4], RED_TEXEL);
+        assert_eq!(case.behind(5, 5), [BEFORE; 4], "nothing went back for the read");
+        assert_eq!(case.count("flushes"), 0);
+        case.draw(GREEN, None);
+        assert_eq!(sampled_bgra8(&case.queue, &reader, WIDTH, HEIGHT)[..4], GREEN_TEXEL);
+        assert_eq!(case.behind(5, 5), [BEFORE; 4], "still");
+        assert_eq!(case.read(5, 5), GREEN_TEXEL, "and the guest reads what lay ahead");
+    });
+}
+
+/// The reader on a queue of its own, as a compositor's task has, while the write it reads is in
+/// flight: the one image's key orders them.
+#[test]
+fn surface_twin_a_read_waits_for_a_write_on_another_queue() {
+    on_surface(true, |case| {
+        let reader = case.reader(PixelFormat::BGRA8Unorm);
+        let other = case.device.new_command_queue().unwrap();
+        for (color, texel) in [(RED, RED_TEXEL), (GREEN, GREEN_TEXEL), (RED, RED_TEXEL)] {
+            let command_buffer = case.queue.command_buffer().unwrap();
+            case.pass(&command_buffer, color, None);
+            command_buffer.commit().unwrap();
+            assert_eq!(sampled_bgra8(&other, &reader, WIDTH, HEIGHT)[..4], texel);
+        }
+    });
+}
+
+/// What the guest writes reaches a reader of the image through its traps.
+#[test]
+fn surface_twin_a_reader_reads_a_cpu_write() {
+    on_surface(true, |case| {
+        let reader = case.reader(PixelFormat::BGRA8Unorm);
+        case.draw(RED, None);
+        assert_eq!(sampled_bgra8(&case.queue, &reader, WIDTH, HEIGHT)[..4], RED_TEXEL);
+        case.write(0, 0, [1, 2, 3, 255]);
+        assert_eq!(sampled_bgra8(&case.queue, &reader, WIDTH, HEIGHT)[..4], [1, 2, 3, 255]);
+    });
+}
+
+/// A reader's format is its own view of the image: the sRGB twin decodes what the first stored.
+#[test]
+fn surface_twin_a_reader_views_the_image_in_its_own_format() {
+    on_surface(true, |case| {
+        let twins = shadow_lazy::ahead_counts().twins;
+        let reader = case.reader(PixelFormat::BGRA8UnormSRGB);
+        assert_eq!(shadow_lazy::ahead_counts().twins, twins + 1);
+        case.draw([0.5, 0.5, 0.5, 1.0], None);
+        let read = sampled_bgra8(&case.queue, &reader, WIDTH, HEIGHT);
+        // 0x80 decodes to 0.2158.
+        assert!(read[0].abs_diff(55) <= 1, "decoded to {}", read[0]);
+        assert_eq!(read[3], 255);
+    });
+}
+
+/// A reader's swizzle is its own too: the texture that renders keeps its channels.
+#[test]
+fn surface_twin_a_reader_keeps_its_swizzle() {
+    on_surface(true, |case| {
+        let mut d = case.reader_descriptor(PixelFormat::BGRA8Unorm);
+        d.swizzle = TextureSwizzleChannels {
+            red: TextureSwizzle::Blue,
+            green: TextureSwizzle::Green,
+            blue: TextureSwizzle::Red,
+            alpha: TextureSwizzle::Alpha,
+        };
+        let reader = case.over_other_import(&d);
+        case.draw(RED, None);
+        assert_eq!(sampled_bgra8(&case.queue, &reader, WIDTH, HEIGHT)[..4], [255, 0, 0, 255]);
+        assert_eq!(sampled_bgra8(&case.queue, case.texture(), WIDTH, HEIGHT)[..4], RED_TEXEL);
+    });
+}
+
+/// The display finds the image through the reader once the texture it was made for went.
+#[test]
+fn surface_twin_the_display_finds_the_image_through_a_reader() {
+    on_surface(true, |case| {
+        let mapping = Mapping::anonymous(case.len);
+        mapping.fill(BEFORE);
+        let first_bytes = surface_buffer(case.device, &mapping, case.len);
+        let mut d = case.reader_descriptor(PixelFormat::BGRA8Unorm);
+        d.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+        let plane = IoSurfacePlane::new(0, ROW, false);
+        let first = first_bytes.new_texture_with_iosurface_plane(&d, plane).unwrap();
+        d.usage = TextureUsage::SHADER_READ;
+        let other = surface_buffer(case.device, &mapping, case.len);
+        let reader = other.new_texture_with_iosurface_plane(&d, plane).unwrap();
+        case.draw_on(&first, RED);
+        drop(first);
+        let shown = reader.surface_presented().expect("the reader stands for the first");
+        assert_eq!(sampled_bgra8(&case.queue, &shown, WIDTH, HEIGHT)[..4], RED_TEXEL);
+        assert_eq!(mapping.read(0..4), [BEFORE; 4], "and it copied nothing");
+    });
+}
+
+/// A format the image takes no view of keeps a texture of its own, and reads the right texels.
+#[test]
+fn surface_twin_a_format_the_image_does_not_list_stays_apart() {
+    on_surface(true, |case| {
+        let twins = shadow_lazy::ahead_counts().twins;
+        let reader = case.reader(PixelFormat::RGBA8Unorm);
+        assert_eq!(shadow_lazy::ahead_counts().twins, twins);
+        case.draw(RED, None);
+        assert_eq!(sampled_bgra8(&case.queue, &reader, WIDTH, HEIGHT)[..4], [255, 0, 0, 255]);
+    });
+}
+
+/// A reader outlives the texture and the buffer the image was made for: the image, its standing
+/// and its way back to the pages stay.
+#[test]
+fn surface_twin_a_reader_outlives_the_first_texture() {
+    on_surface(true, |case| {
+        let mapping = Mapping::anonymous(case.len);
+        mapping.fill(BEFORE);
+        let first_bytes = surface_buffer(case.device, &mapping, case.len);
+        let mut d = case.reader_descriptor(PixelFormat::BGRA8Unorm);
+        d.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+        let plane = IoSurfacePlane::new(0, ROW, false);
+        let first = first_bytes.new_texture_with_iosurface_plane(&d, plane).unwrap();
+        d.usage = TextureUsage::SHADER_READ;
+        let other = surface_buffer(case.device, &mapping, case.len);
+        let reader = other.new_texture_with_iosurface_plane(&d, plane).unwrap();
+        case.draw_on(&first, RED);
+        drop(first);
+        drop(first_bytes);
+        assert_eq!(sampled_bgra8(&case.queue, &reader, WIDTH, HEIGHT)[..4], RED_TEXEL);
+        assert_eq!(mapping.read(0..4), [BEFORE; 4], "it stays ahead");
+        shadow_coherent::fault(mapping.pointer().as_ptr() as u64, false);
+        assert_eq!(mapping.read(0..4), RED_TEXEL, "and comes back through the reader's hold");
+    });
+}
+
 /// What a copy back's GPU time is taken to be: 1 ns a MiB leaves nothing a surface's traps can pay
 /// for, so every sync costs more than it saved; a second a MiB, the other way.
 const COPIES_COST_NOTHING: &str = "1";
@@ -1068,6 +1210,24 @@ impl Case<'_> {
         self.buffer
             .new_texture_with_iosurface_plane(&d, IoSurfacePlane::new(0, self.row, false))
             .unwrap()
+    }
+
+    /// A descriptor of a texture that only reads, at the surface's size.
+    fn reader_descriptor(&self, format: PixelFormat) -> TextureDescriptor {
+        let mut d = TextureDescriptor::texture_2d(format, WIDTH, HEIGHT, false);
+        d.usage = TextureUsage::SHADER_READ;
+        d.resource_options = self.buffer.resource_options();
+        d
+    }
+
+    /// A texture of `descriptor` over a buffer of its own of the surface's pages.
+    fn over_other_import(&self, descriptor: &TextureDescriptor) -> Texture {
+        let plane = IoSurfacePlane::new(0, self.row, false);
+        self.other_import().new_texture_with_iosurface_plane(descriptor, plane).unwrap()
+    }
+
+    fn reader(&self, format: PixelFormat) -> Texture {
+        self.over_other_import(&self.reader_descriptor(format))
     }
 
     fn draw_on(&self, texture: &Texture, color: [f32; 4]) {

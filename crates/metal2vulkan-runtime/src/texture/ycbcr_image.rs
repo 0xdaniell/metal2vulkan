@@ -379,6 +379,7 @@ impl Device {
             lazy: None,
         };
         Ok(Storage::Shadow {
+            first: None,
             image: image.shared(),
             texels,
             copies: Arc::new(copies),
@@ -844,6 +845,7 @@ impl Texture {
             lazy: None,
         };
         let storage = Storage::Shadow {
+            first: None,
             image: image.shared(),
             texels: Arc::clone(texels),
             copies: Arc::new(copies),

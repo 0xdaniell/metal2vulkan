@@ -142,6 +142,8 @@ static FLUSHES: AtomicU64 = AtomicU64::new(0);
 static FLUSHED_WHOLE: AtomicU64 = AtomicU64::new(0);
 static FLUSHED_TEXELS: AtomicU64 = AtomicU64::new(0);
 static DISCARDED: AtomicU64 = AtomicU64::new(0);
+/// Textures that bound a surface's image (`surface_twin.rs`).
+static TWINS: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 static PRESENTS_UNMATCHED: AtomicU64 = AtomicU64::new(0);
 /// Milliseconds since the first report's chance at the last report.
@@ -326,7 +328,8 @@ pub(crate) fn display_image(bytes: &Range<usize>) -> Option<Hold> {
     let lazy = surfaces().into_iter().find(|lazy| lazy.over(bytes))?;
     let coherent = lazy.coherent()?;
     let takes = coherent.presented() && lazy.standing_committed() && !lazy.beside_another();
-    takes.then(|| lazy.owner.get().and_then(Weak::upgrade)).flatten()
+    let owner = || lazy.owners.lock().unwrap().iter().find_map(Weak::upgrade);
+    takes.then(owner).flatten()
 }
 
 /// A command buffer completed, before its handlers: its writes in images trap from here.
@@ -566,7 +569,7 @@ fn report() {
         "surface_lazy: taken {taken} refused {refused} resyncs {resyncs} | refused: touched {} \
          written {} epoch {} own {} uncommitted {} no-standing {} | in: first {} beyond-held {} \
          changed {} bounded {} | ahead: deferred {} shared {} flushes {} whole {} texels {} \
-         discarded {} presents {} unmatched {}",
+         discarded {} presents {} unmatched {} twins {}",
         by[Refused::Touched as usize],
         by[Refused::Written as usize],
         by[Refused::Epoch as usize],
@@ -585,6 +588,7 @@ fn report() {
         read(&DISCARDED),
         read(&PRESENTS),
         read(&PRESENTS_UNMATCHED),
+        read(&TWINS),
     );
     for lazy in surfaces().iter().take(16) {
         eprintln!(
@@ -599,6 +603,11 @@ fn report() {
             read(&lazy.presents),
         );
     }
+}
+
+/// A texture bound a surface's image (`surface_twin.rs`).
+pub(crate) fn twin_bound() {
+    TWINS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// The counts so far, for a lane or a stderr line: standings taken, refused, and resyncs.
@@ -685,6 +694,8 @@ pub struct AheadCounts {
     pub texels: u64,
     /// The copies dropped, their texture gone.
     pub discarded: u64,
+    /// The textures that bound a surface's image (`surface_twin.rs`).
+    pub twins: u64,
 }
 
 /// The counts of writes left ahead so far.
@@ -696,6 +707,7 @@ pub fn ahead_counts() -> AheadCounts {
         whole: read(&FLUSHED_WHOLE),
         texels: read(&FLUSHED_TEXELS),
         discarded: read(&DISCARDED),
+        twins: read(&TWINS),
     }
 }
 
@@ -728,8 +740,9 @@ pub(crate) struct Lazy {
     presents: AtomicU64,
     /// Its trap coherence (`shadow_coherent.rs`), where the texture's image takes it.
     coherent: OnceLock<Arc<Coherent>>,
-    /// Weakly, the texture the display samples instead of the pages ([`display_image`]).
-    owner: OnceLock<Weak<dyn Any + Send + Sync>>,
+    /// Weakly, the textures the display may sample instead of the pages ([`display_image`]): its
+    /// own, and those that bind its image (`surface_twin.rs`).
+    owners: Mutex<Vec<Weak<dyn Any + Send + Sync>>>,
 }
 
 impl Lazy {
@@ -762,7 +775,7 @@ impl Lazy {
                 copied_in: AtomicU64::new(0),
                 presents: AtomicU64::new(0),
                 coherent: OnceLock::new(),
-                owner: OnceLock::new(),
+                owners: Mutex::new(Vec::new()),
             })
         })
     }
@@ -774,7 +787,9 @@ impl Lazy {
 
     /// The texture over it, the display's way to its image.
     pub(crate) fn owned_by(&self, texture: Weak<dyn Any + Send + Sync>) {
-        let _ = self.owner.set(texture);
+        let mut owners = self.owners.lock().unwrap();
+        owners.retain(|owner| owner.strong_count() > 0);
+        owners.push(texture);
     }
 
     /// Its trap coherence, while it holds: `None` where it never traps or no longer does.

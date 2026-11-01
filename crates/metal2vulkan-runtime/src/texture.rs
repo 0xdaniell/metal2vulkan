@@ -177,6 +177,7 @@ pub(super) mod storage_form;
 pub(super) mod surface_depth;
 pub(super) mod surface_two_planes;
 mod twin_decode;
+mod surface_twin;
 mod usage_shadow;
 mod view_shadow;
 pub(super) mod wrapped;
@@ -205,6 +206,9 @@ pub(super) struct TextureState {
     placement: ImagePlacement,
     /// The neutral images and samplers bindings take where nothing is bound (`neutral.rs`).
     pub(super) neutrals: Mutex<Neutrals>,
+    /// LOCAL (Atlas): each surface's first shadow, for its later textures to bind
+    /// (`surface_twin.rs`).
+    twins: surface_twin::Twins,
     /// Parked images, and the makings of the live recyclable ones (`recycle.rs`).
     pub(super) recycled: Mutex<Recycler<vk::Image, ImageMaking>>,
     /// The placeholder images of the colors a render pass instance leaves out of its subpass for
@@ -265,6 +269,7 @@ impl TextureState {
                 &crate::driver_defects::of(description),
             ),
             neutrals: Mutex::new(Neutrals::default()),
+            twins: surface_twin::Twins::default(),
             recycled: Mutex::new(Recycler::new(recycle::IMAGES)),
             storage_placeholders: Mutex::new(Placeholders::default()),
             usage_answers: Mutex::new(UsageAnswers::default()),
@@ -503,6 +508,9 @@ enum Storage {
         image: Arc<Image>,
         texels: Arc<Texels>,
         copies: Arc<ShadowCopies>,
+        /// LOCAL (Atlas): the texels `image` and `copies` were made for, where they are another
+        /// texture's that this one binds (`surface_twin.rs`).
+        first: Option<Arc<Texels>>,
     },
 }
 
@@ -2140,7 +2148,13 @@ impl Device {
         id_use: IdUse,
     ) -> Result<Texture, Error> {
         let record = ViewRecord::of_descriptor(layout, descriptor);
-        let storage = self.storage_over_buffer(call, Arc::new(texels), descriptor, layout)?;
+        let texels = Arc::new(texels);
+        // LOCAL (Atlas): one image for a surface's bytes (`surface_twin.rs`).
+        if let Some(storage) = self.surface_twin(&texels, descriptor, layout) {
+            return Ok(Texture::made(self, storage, record, None, id_use));
+        }
+        let storage = self.storage_over_buffer(call, texels, descriptor, layout)?;
+        self.note_surface_first(&storage);
         Ok(Texture::made(self, storage, record, None, id_use))
     }
 
@@ -2462,6 +2476,7 @@ impl Device {
             image,
             texels,
             copies: Arc::new(copies),
+            first: None,
         })
     }
 
