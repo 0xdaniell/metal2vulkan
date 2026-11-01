@@ -37,10 +37,12 @@
 //! **The next command's copy in** takes the open pages' rectangle alone, and holds them first, so
 //! a later write opens them again ([`Coherent::taking`]).
 //!
-//! **Adaptive**: a surface synced in more than `surface_coherent_demote_pct` percent of a window of
-//! its frames, or more than `surface_coherent_demote_hz` times a second (a Simulator's per-frame
-//! reader), goes back to a copy back per frame for `surface_coherent_hold_s` seconds, doubling to
-//! [`HOLD_MAX_S`] while it keeps coming back.
+//! **Adaptive**: each surface keeps a [`Ledger`] of what trapping spent (arms, syncs, holds, traps
+//! and the GPU copies it still needed) against what the copies back it left undone would have. A
+//! surface that spends more over [`MIN_SYNCS`] syncs goes back to a copy back per encoder for
+//! `surface_coherent_hold_s` seconds, doubling to [`HOLD_MAX_S`] while it keeps coming back.
+//! Nothing here asks who read it: a window a compositor samples each frame costs a sync with no
+//! trap at all ([`SyncBy::GpuReader`]), and pays the same as a CPU reader that traps.
 //!
 //! **Unmap** ([`unmapping`]) syncs, while the pages are still the guest's, and lets go of what
 //! pending writes hold; a surface with work running answers busy, as any surface with a command
@@ -101,6 +103,10 @@ const DEFAULT_WAIT_MS: u64 = 50;
 const ENDED_KEPT: usize = 256;
 /// A GPU copy of a surface, per MiB: 2.97 ms for 5.76 Mtexels of 4 bytes (`STUDY-virt.md`).
 const DEFAULT_COPY_NS_PER_MIB: u64 = 135_000;
+/// Syncs a [`Ledger`] needs to judge: a surface's first frame pays for tracking it.
+const MIN_SYNCS: u32 = 2;
+/// A ledger halves this often, so a surface's record follows what it does now.
+const LEDGER_SPAN: Duration = Duration::from_secs(1);
 
 /// What marks a surface's pages. Addresses are the surface's own mapping's, whole pages, ascending,
 /// one surface to a call; each call comes under the surface's lock, which [`fault`] takes.
@@ -251,6 +257,36 @@ struct Record {
     area: [u32; 4],
 }
 
+/// What made a sync run.
+#[derive(Clone, Copy)]
+pub(crate) enum SyncBy {
+    /// The guest's CPU reached an armed page.
+    Trap,
+    /// A command buffer uses the bytes through another import (`shadow_lazy::met_by`).
+    GpuReader,
+    /// A CPU read through a texture over the pages (`shadow_lazy::cpu_reads`).
+    CpuRead,
+    /// A copy in reads the pages ([`Coherent::taking`]).
+    CopyIn,
+    /// An arm a vCPU beat.
+    Refused,
+    /// Demoted: its writes go now and at each completion.
+    Demotion,
+    /// The surface leaves.
+    Unmap,
+}
+
+const SYNC_BY: [&str; 7] = ["trap", "gpu_read", "cpu_read", "copy_in", "refused", "demotion", "unmap"];
+
+/// What trapping spent lately against what the copies it replaced would have, in ns.
+#[derive(Default)]
+struct Ledger {
+    spent: u64,
+    saved: u64,
+    syncs: u32,
+    since: Option<Instant>,
+}
+
 /// One surface's counts.
 #[derive(Default)]
 struct Counts {
@@ -263,7 +299,15 @@ struct Counts {
     unique_pages: AtomicU64,
     regions: AtomicU64,
     bytes_detiled: AtomicU64,
+    /// Whole syncs: `copy_ns`, `hold_ns` and what lies between.
     sync_ns: AtomicU64,
+    sync_by: [AtomicU64; SYNC_BY.len()],
+    /// The bytes' copy alone.
+    copy_ns: AtomicU64,
+    track_ns: AtomicU64,
+    /// The [`Ledger`]'s two sides, never halved.
+    spent_ns: AtomicU64,
+    saved_ns: AtomicU64,
     trap_ns: AtomicU64,
     trap_ns_max: AtomicU64,
     timed: AtomicU64,
@@ -313,10 +357,12 @@ struct State {
     wrote_at: Option<Instant>,
     /// Copies back per frame until then.
     eager_until: Option<Instant>,
+    /// The last time out's end: a surface back soon after it stays out longer.
+    out_until: Option<Instant>,
     hold_s: u64,
-    window_start: Option<Instant>,
-    window_defers: u64,
-    window_syncs: u64,
+    ledger: Ledger,
+    /// The last sync's time, which a trap's own time holds.
+    synced_ns: u64,
     seen: HashSet<u64>,
 }
 
@@ -374,12 +420,16 @@ impl Coherent {
         }
         let range = self.range();
         let live = crate::live::on(SWITCH, false);
+        let start = Instant::now();
         let marked = pages().is_some_and(|p| live && p.track(range.start, range.end - range.start));
         if !marked {
             state.closed = true;
             return false;
         }
         state.tracked = true;
+        let spent = start.elapsed().as_nanos() as u64;
+        self.counts.track_ns.fetch_add(spent, Ordering::Relaxed);
+        self.charge(&mut state, spent);
         all().write().unwrap().push(self.clone());
         true
     }
@@ -401,14 +451,15 @@ impl Coherent {
             return false;
         }
         let now = Instant::now();
-        state.window_defers += 1;
-        self.roll_window(&mut state, now);
         match state.eager_until {
             Some(until) if now < until => {
                 self.counts.eager.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
-            Some(_) => state.eager_until = None,
+            Some(_) => {
+                state.eager_until = None;
+                state.ledger = Ledger::default();
+            }
             None => {}
         }
         if state.wrote_at.is_some_and(|at| at.elapsed() < self.hold()) {
@@ -426,44 +477,58 @@ impl Coherent {
         self.counts.defers.fetch_add(1, Ordering::Relaxed);
         let bytes = texels(area) * self.layout.texel;
         self.counts.deferred_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let saved = self.by_gpu(bytes);
+        state.ledger.saved += saved;
+        self.counts.saved_ns.fetch_add(saved, Ordering::Relaxed);
         true
     }
 
-    /// The window of frames closes: too many syncs in it send the surface back to copies per frame.
-    fn roll_window(&self, state: &mut State, now: Instant) {
-        let start = *state.window_start.get_or_insert(now);
-        let frames = knob("surface_coherent_demote_window", 32);
-        let elapsed = now.duration_since(start);
-        if state.window_defers < frames && elapsed < Duration::from_secs(1) {
-            return;
+    /// What a GPU copy of `bytes` costs.
+    fn by_gpu(&self, bytes: u64) -> u64 {
+        let per_mib = knob("surface_coherent_copy_ns_per_mib", DEFAULT_COPY_NS_PER_MIB);
+        ((u128::from(bytes) * u128::from(per_mib)) >> 20) as u64
+    }
+
+    fn charge(&self, state: &mut State, ns: u64) {
+        state.ledger.spent += ns;
+        self.counts.spent_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// A sync ended: a surface that costs more than the copies it replaces goes back to them.
+    fn judge(&self, state: &mut State) {
+        let now = Instant::now();
+        state.ledger.syncs += 1;
+        if now.duration_since(*state.ledger.since.get_or_insert(now)) >= LEDGER_SPAN {
+            state.ledger.spent /= 2;
+            state.ledger.saved /= 2;
+            state.ledger.since = Some(now);
+            state.seen.clear();
         }
-        let pct = knob("surface_coherent_demote_pct", 50);
-        let hz = knob("surface_coherent_demote_hz", 64);
-        let by_frames = state.window_defers >= frames
-            && state.window_syncs * 100 >= state.window_defers * pct;
-        let by_rate = state.window_syncs as f64 >= hz as f64 * elapsed.as_secs_f64().max(0.25);
-        if by_frames || by_rate {
+        let ledger = &state.ledger;
+        if ledger.syncs >= MIN_SYNCS
+            && ledger.spent > ledger.saved
+            && state.eager_until.is_none()
+            && knob("surface_coherent_demote", 1) != 0
+        {
             self.demote(state, now);
         }
-        state.window_start = Some(now);
-        state.window_defers = 0;
-        state.window_syncs = 0;
-        state.seen.clear();
     }
 
     fn demote(&self, state: &mut State, now: Instant) {
-        let last = state.eager_until;
         let first = knob("surface_coherent_hold_s", 2).max(1);
-        state.hold_s = match last {
+        state.hold_s = match state.out_until {
             Some(until) if now < until + Duration::from_secs(state.hold_s.max(first)) => {
                 (state.hold_s * 2).clamp(first, HOLD_MAX_S)
             }
             _ => first,
         };
-        state.eager_until = Some(now + Duration::from_secs(state.hold_s));
+        let until = now + Duration::from_secs(state.hold_s);
+        state.eager_until = Some(until);
+        state.out_until = Some(until);
+        state.ledger = Ledger::default();
         self.counts.demotions.fetch_add(1, Ordering::Relaxed);
         // What is pending goes now, and what is running at its completion.
-        self.sync_done(state);
+        self.sync_done(state, SyncBy::Demotion);
     }
 
     /// The commit of `id` returned: its record may go back by a copy ordered after it.
@@ -519,7 +584,7 @@ impl Coherent {
             return;
         };
         if state.eager_until.is_some_and(|until| Instant::now() < until) {
-            self.sync_done(state);
+            self.sync_done(state, SyncBy::Demotion);
             return;
         }
         if state.armed.iter().any(|armed| holds(*armed, record.area)) {
@@ -546,16 +611,17 @@ impl Coherent {
         let spent = start.elapsed().as_nanos() as u64;
         self.counts.arm_ns.fetch_add(spent, Ordering::Relaxed);
         self.counts.arms.fetch_add(1, Ordering::Relaxed);
+        self.charge(state, spent);
         // No trap comes for these: the sync is now, before anyone hears of this completion. A CPU
         // write in the rectangle raced the GPU's; one beside it stays, and the image takes it.
         if !refused.is_empty() {
-            self.sync_done(state);
+            self.sync_done(state, SyncBy::Refused);
             self.note_came(state, refused);
         }
     }
 
     /// Copy every done rectangle into the pages, and hold them.
-    fn sync_done(&self, state: &mut State) {
+    fn sync_done(&self, state: &mut State, by: SyncBy) {
         if state.done.is_empty() {
             self.thaw_all(state);
             return;
@@ -568,10 +634,12 @@ impl Coherent {
         let mut list = Vec::new();
         for record in &done {
             let area = record.area;
+            let copying = Instant::now();
             let moved = match state.snapshots.is_empty() {
                 true => self.detile(area),
                 false => self.merge(state, &pages_mark, area),
             };
+            self.counts.copy_ns.fetch_add(copying.elapsed().as_nanos() as u64, Ordering::Relaxed);
             if !moved {
                 self.counts.sync_errors.fetch_add(1, Ordering::Relaxed);
                 eprintln!("surface_coherent: a sync of {area:?} failed");
@@ -581,7 +649,7 @@ impl Coherent {
             self.counts.bytes_detiled.fetch_add(bytes, Ordering::Relaxed);
             list.extend(self.layout.pages_of(area));
         }
-        state.window_syncs += 1;
+        self.counts.sync_by[by as usize].fetch_add(1, Ordering::Relaxed);
         list.sort_unstable();
         list.dedup();
         self.thaw_all(state);
@@ -592,7 +660,10 @@ impl Coherent {
         state.armed.clear();
         let spent = start.elapsed().as_nanos() as u64;
         self.counts.sync_ns.fetch_add(spent, Ordering::Relaxed);
+        self.charge(state, spent);
+        state.synced_ns = spent;
         self.settle_pending(state);
+        self.judge(state);
     }
 
     /// A page the guest reached as its markers moved may hold a write: the image takes it again.
@@ -721,7 +792,7 @@ impl Coherent {
         if state.seen.insert(page) {
             self.counts.unique_pages.fetch_add(1, Ordering::Relaxed);
         }
-        self.sync_done(&mut state);
+        self.sync_done(&mut state, SyncBy::Trap);
         let mark = pages();
         // Another vCPU's probe may be about to rerun on these pages: only the last of them, which
         // lets it name its page, ends the probing.
@@ -750,7 +821,7 @@ impl Coherent {
             // copy back already on its way cannot merge.
             let (settled, clear) = self.wait_settled(state, None);
             state = settled;
-            self.sync_done(&mut state);
+            self.sync_done(&mut state, SyncBy::Trap);
             if !clear {
                 self.counts.overwrite_risk.fetch_add(1, Ordering::Relaxed);
             }
@@ -797,7 +868,7 @@ impl Coherent {
                     self.counts.overwrite_risk.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            self.sync_done(&mut state);
+            self.sync_done(&mut state, SyncBy::CopyIn);
             let list: Vec<u64> = state.snapshots.keys().copied().collect();
             if let Some(mark) = pages() {
                 let came = mark.hold(&list, true);
@@ -815,9 +886,9 @@ impl Coherent {
     /// A GPU copy back of what ran is about to record: everything done went on the CPU, and what
     /// is still running goes by the copy, up to the sequence given. `None` where nothing runs. The
     /// lock is not held while it records.
-    pub(crate) fn before_flush(&self) -> Option<u64> {
+    pub(crate) fn before_flush(&self, by: SyncBy) -> Option<u64> {
         let mut state = self.lock();
-        self.sync_done(&mut state);
+        self.sync_done(&mut state, by);
         if state.running.is_empty() {
             return None;
         }
@@ -825,7 +896,7 @@ impl Coherent {
             let area = state.guest.unwrap_or(self.layout.whole());
             let (settled, clear) = self.wait_settled(state, Some(area));
             state = settled;
-            self.sync_done(&mut state);
+            self.sync_done(&mut state, by);
             if state.running.is_empty() {
                 return None;
             }
@@ -842,6 +913,7 @@ impl Coherent {
     pub(crate) fn flush_recorded(&self, bytes: u64) {
         self.counts.flushes.fetch_add(1, Ordering::Relaxed);
         self.counts.flushed_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.charge(&mut self.lock(), self.by_gpu(bytes));
     }
 
     /// The copy back was not made after all.
@@ -897,7 +969,7 @@ impl Coherent {
     /// alone, what is running copied back by the clock.
     pub(crate) fn abandon(&self) {
         let mut state = self.lock();
-        self.sync_done(&mut state);
+        self.sync_done(&mut state, SyncBy::Unmap);
         self.close(&mut state, true);
     }
 
@@ -928,7 +1000,7 @@ impl Coherent {
     /// a surface with work running stays busy.
     fn unmapping(&self) -> bool {
         let mut state = self.lock();
-        self.sync_done(&mut state);
+        self.sync_done(&mut state, SyncBy::Unmap);
         if !state.running.is_empty() || state.flushing != 0 {
             return false;
         }
@@ -961,6 +1033,7 @@ impl Coherent {
         self.counts.copy_ins.fetch_add(1, Ordering::Relaxed);
         let bytes = texels * self.layout.texel;
         self.counts.copy_in_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.charge(&mut self.lock(), self.by_gpu(bytes));
     }
 
     /// A present: whether the display may sample the image instead of the pages.
@@ -977,13 +1050,15 @@ impl Coherent {
         self.counts.trap_ns.fetch_add(ns, Ordering::Relaxed);
         self.counts.timed.fetch_add(1, Ordering::Relaxed);
         self.counts.trap_ns_max.fetch_max(ns, Ordering::Relaxed);
+        let mut state = self.lock();
+        let synced = std::mem::take(&mut state.synced_ns);
+        self.charge(&mut state, ns.saturating_sub(synced));
     }
 
     fn line(&self, label: &str, state: &State) -> String {
         let read = |count: &AtomicU64| count.load(Ordering::Relaxed);
         let c = &self.counts;
-        let copy = knob("surface_coherent_copy_ns_per_mib", DEFAULT_COPY_NS_PER_MIB) as f64;
-        let by_gpu = |bytes: u64| bytes as f64 / (1 << 20) as f64 * copy;
+        let by_gpu = |bytes: u64| self.by_gpu(bytes) as f64;
         let presents = read(&c.presents).max(1) as f64;
         let trap = read(&c.trap_ns) as f64;
         let sync = read(&c.sync_ns) as f64;
@@ -997,6 +1072,7 @@ impl Coherent {
             "{{\"label\":\"{label}\",\"at\":\"{:#x}\",\"w\":{},\"h\":{},\"tracked\":{},\"closed\":{},\
              \"presents\":{},\"defers\":{},\"traps\":{},\"writes\":{},\"unique_pages\":{},\
              \"traps_per_s\":{:.2},\"regions\":{},\"bytes_detiled\":{},\"sync_ns\":{},\
+             \"copy_ns\":{},\"track_ns\":{},\"sync_by\":{{{}}},\"spent_ns\":{},\"saved_ns\":{},\
              \"trap_ns\":{},\"trap_ns_max\":{},\"resumes\":{},\"arm_ns\":{},\"arms\":{},\
              \"hold_ns\":{},\"demotions\":{},\"eager_frames\":{},\"merges\":{},\"came\":{},\
              \"probes\":{},\"flushes\":{},\"flushed_bytes\":{},\"copy_ins\":{},\"copy_in_bytes\":{},\
@@ -1017,6 +1093,14 @@ impl Coherent {
             read(&c.regions),
             read(&c.bytes_detiled),
             read(&c.sync_ns),
+            read(&c.copy_ns),
+            read(&c.track_ns),
+            (SYNC_BY.iter().zip(&c.sync_by))
+                .map(|(by, count)| format!("\"{by}\":{}", read(count)))
+                .collect::<Vec<_>>()
+                .join(","),
+            read(&c.spent_ns),
+            read(&c.saved_ns),
             read(&c.trap_ns),
             read(&c.trap_ns_max),
             read(&c.timed),
@@ -1036,7 +1120,7 @@ impl Coherent {
             read(&c.sync_errors),
             state.done.len(),
             state.snapshots.len(),
-            total < eager,
+            read(&c.spent_ns) < read(&c.saved_ns),
         )
     }
 }

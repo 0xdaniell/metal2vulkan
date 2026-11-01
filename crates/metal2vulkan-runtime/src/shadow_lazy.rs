@@ -92,7 +92,7 @@ use super::device::Device;
 use super::queue::CommandQueue;
 use super::resource::ResourceKey;
 use super::shadow::{bounding, CopyCause, ShadowCopies, ShadowCopy, Step};
-use super::shadow_coherent::{Coherent, Layout, Reader};
+use super::shadow_coherent::{Coherent, Layout, Reader, SyncBy};
 use super::tracker::{Summary, Use, UseRange};
 use crate::exit_guard;
 use std::any::Any;
@@ -272,7 +272,7 @@ pub(crate) fn cpu_reads(bytes: impl Fn() -> Option<Range<usize>>) {
     };
     for lazy in surfaces() {
         if lazy.over(&bytes) {
-            if let Some(flush) = lazy.flush() {
+            if let Some(flush) = lazy.flush(SyncBy::CpuRead) {
                 let _ = flush.wait_until_completed();
             }
         }
@@ -416,7 +416,7 @@ pub(crate) fn after_commit(id: u64) {
                 .compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed);
         // A texture that came beside it while this command buffer was open reads the copy back.
         if wants.is_ok() || (moved && lazy.beside_another()) {
-            lazy.flush();
+            lazy.flush(SyncBy::GpuReader);
         }
     }
 }
@@ -501,7 +501,7 @@ fn flush_due(max: Duration) -> bool {
             let Some(_section) = exit_guard::enter() else {
                 return false;
             };
-            exit_guard::lowering_program_calls(|| lazy.flush());
+            exit_guard::lowering_program_calls(|| lazy.flush(SyncBy::Unmap));
         }
     }
     any
@@ -939,18 +939,18 @@ impl Lazy {
             return;
         }
         drop(pending);
-        self.flush();
+        self.flush(SyncBy::GpuReader);
     }
 
     /// Copy what committed command buffers left ahead back, in a command buffer of its own,
     /// committed before this returns: that command buffer, where one was made. Nothing is copied
     /// over the pages of a texture nothing else holds (the module docs); a copy that cannot be
     /// recorded stays for the next asker.
-    pub(crate) fn flush(self: &Arc<Self>) -> Option<CommandBuffer> {
+    pub(crate) fn flush(self: &Arc<Self>, by: SyncBy) -> Option<CommandBuffer> {
         // What is done goes on the CPU: a copy back is for what runs, which it is ordered after.
         let coherent = self.coherent().cloned();
         let through = match &coherent {
-            Some(coherent) => Some(coherent.before_flush()?),
+            Some(coherent) => Some(coherent.before_flush(by)?),
             None => None,
         };
         let (area, copies, holds) = {

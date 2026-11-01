@@ -258,6 +258,8 @@ impl Drop for Clean {
             "surface_lazy_scoped",
             "surface_coherent",
             "surface_coherent_hold_s",
+            "surface_coherent_demote",
+            "surface_coherent_copy_ns_per_mib",
             "surface_lazy_present",
             "surface_lazy_present_all",
             "surface_lazy_present_max_ms",
@@ -369,8 +371,7 @@ fn surface_coherent_a_partial_region_moves_that_alone() {
 #[test]
 fn surface_coherent_no_sync_reads_a_line_of_an_earlier_one() {
     on_surface(true, |case| {
-        live::set("surface_coherent_demote_pct", Some("100000"));
-        live::set("surface_coherent_demote_hz", Some("1000000"));
+        live::set("surface_coherent_demote", Some("0"));
         case.draw(RED, None);
         assert_eq!(case.read(0, 0), RED_TEXEL);
         for frame in 0..600u64 {
@@ -386,8 +387,6 @@ fn surface_coherent_no_sync_reads_a_line_of_an_earlier_one() {
             let (last_x, last_y) = (x + width - 1, y + height - 1);
             assert_eq!(case.read(last_x, last_y), texel, "frame {frame}'s last texel");
         }
-        live::set("surface_coherent_demote_pct", None);
-        live::set("surface_coherent_demote_hz", None);
     });
 }
 
@@ -571,10 +570,15 @@ fn surface_coherent_the_display_samples_the_image() {
     });
 }
 
+/// What a copy back's GPU time is taken to be: 1 ns a MiB leaves nothing a surface's traps can pay
+/// for, so every sync costs more than it saved; a second a MiB, the other way.
+const COPIES_COST_NOTHING: &str = "1";
+const COPIES_COST_A_SECOND: &str = "1000000000";
+
 #[test]
 fn surface_coherent_a_frequent_reader_goes_back_to_copies() {
     on_surface(true, |case| {
-        live::set("surface_coherent_demote_window", Some("8"));
+        live::set("surface_coherent_copy_ns_per_mib", Some(COPIES_COST_NOTHING));
         live::set("surface_coherent_hold_s", Some("60"));
         for _ in 0..12 {
             case.draw(RED, None);
@@ -587,7 +591,123 @@ fn surface_coherent_a_frequent_reader_goes_back_to_copies() {
         case.draw(RED, None);
         assert_eq!(case.fake.armed_pages(), 0);
         assert_eq!(case.behind(5, 5), RED_TEXEL);
-        live::set("surface_coherent_demote_window", None);
+    });
+}
+
+/// The signature of a window on real macOS: a sync of the whole surface per frame, with no trap, no
+/// copy back and no copy in, from a compositor sampling the surface through its own import.
+#[test]
+fn surface_coherent_a_compositor_syncs_every_frame_with_no_trap() {
+    on_surface(true, |case| {
+        live::set("surface_coherent_demote", Some("0"));
+        let other = case.other_import();
+        for frame in 0..8u64 {
+            let (color, texel) = if frame % 2 == 0 { (RED, RED_TEXEL) } else { (GREEN, GREEN_TEXEL) };
+            case.draw(color, None);
+            assert_eq!(gpu_read(&case.queue, &other, 0..4), texel, "frame {frame}");
+        }
+        assert_eq!(case.count("defers"), case.count("regions"), "a whole sync a defer");
+        assert_eq!(case.count("gpu_read"), 8, "the reader's commit asked each of them");
+        for none in ["traps", "flushes", "presents"] {
+            assert_eq!(case.count(none), 0, "{none}");
+        }
+        assert!(case.count("copy_ins") <= 1, "the first use's alone");
+    });
+}
+
+/// A window under a compositor, below the frame rate a window of frames would see, with no trap:
+/// out after two syncs, and what it shows stays right.
+#[test]
+fn surface_coherent_a_compositor_alone_demotes_a_slow_window() {
+    on_surface(true, |case| {
+        live::set("surface_coherent_copy_ns_per_mib", Some(COPIES_COST_NOTHING));
+        live::set("surface_coherent_hold_s", Some("60"));
+        let other = case.other_import();
+        for frame in 0..6u64 {
+            let (color, texel) = if frame % 2 == 0 { (RED, RED_TEXEL) } else { (GREEN, GREEN_TEXEL) };
+            case.draw(color, None);
+            assert_eq!(gpu_read(&case.queue, &other, 0..4), texel, "frame {frame}");
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert_eq!(case.count("traps"), 0);
+        assert_eq!(case.count("demotions"), 1, "by the ledger alone");
+        assert!(case.count("regions") <= 3, "out quickly: {} syncs", case.count("regions"));
+        assert_eq!(case.fake.armed_pages(), 0, "eager from there");
+    });
+}
+
+/// The same reader where the copies it replaces cost more: trapping pays, so it stays.
+#[test]
+fn surface_coherent_a_surface_that_pays_stays() {
+    on_surface(true, |case| {
+        live::set("surface_coherent_copy_ns_per_mib", Some(COPIES_COST_A_SECOND));
+        let other = case.other_import();
+        for _ in 0..8 {
+            case.draw(RED, None);
+            gpu_read(&case.queue, &other, 0..4);
+        }
+        assert_eq!(case.count("demotions"), 0);
+    });
+}
+
+/// A display surface no one reads: defers with no sync, nothing to judge at any copy cost.
+#[test]
+fn surface_coherent_a_surface_nothing_reads_stays() {
+    on_surface(true, |case| {
+        live::set("surface_coherent_copy_ns_per_mib", Some(COPIES_COST_NOTHING));
+        for _ in 0..64 {
+            case.draw(RED, None);
+        }
+        assert_eq!(case.count("demotions"), 0);
+        assert_eq!(case.count("regions"), 0);
+        assert!(case.fake.armed_pages() > 0, "still ahead");
+    });
+}
+
+/// Back from a time out and still costing: the next one is longer.
+#[test]
+fn surface_coherent_a_surface_back_too_soon_stays_out_longer() {
+    on_surface(true, |case| {
+        live::set("surface_coherent_copy_ns_per_mib", Some(COPIES_COST_NOTHING));
+        live::set("surface_coherent_hold_s", Some("1"));
+        let other = case.other_import();
+        let frame = |color| {
+            case.draw(color, None);
+            gpu_read(&case.queue, &other, 0..4);
+        };
+        (0..4).for_each(|_| frame(RED));
+        assert_eq!(case.count("demotions"), 1);
+        std::thread::sleep(Duration::from_millis(1100));
+        (0..4).for_each(|_| frame(GREEN));
+        assert_eq!(case.count("demotions"), 2, "it came back, and it does not pay yet");
+        std::thread::sleep(Duration::from_millis(1100));
+        let eager = case.count("eager_frames");
+        frame(RED);
+        assert_eq!(case.count("eager_frames"), eager + 1, "two seconds, this time");
+        assert_eq!(case.count("demotions"), 2);
+    });
+}
+
+/// A demoted surface keeps every guarantee: a stale byte is no cheaper for being out.
+#[test]
+fn surface_coherent_a_demoted_surface_stays_correct() {
+    on_surface(true, |case| {
+        live::set("surface_coherent_copy_ns_per_mib", Some(COPIES_COST_NOTHING));
+        live::set("surface_coherent_hold_s", Some("60"));
+        let other = case.other_import();
+        for _ in 0..4 {
+            case.draw(RED, None);
+            gpu_read(&case.queue, &other, 0..4);
+        }
+        assert_eq!(case.count("demotions"), 1);
+        case.draw(GREEN, None);
+        assert_eq!(gpu_read(&case.queue, &other, 0..4), GREEN_TEXEL, "a GPU reader");
+        assert_eq!(case.read(9, 9), GREEN_TEXEL, "the guest's CPU");
+        case.write(0, 0, RED_TEXEL);
+        assert_eq!(case.read(0, 0), RED_TEXEL, "and its own write");
+        case.draw(GREEN, scissor(4, 4, 4, 4));
+        assert_eq!(case.read(0, 0), RED_TEXEL, "a later draw beside it keeps the write");
+        assert_eq!(case.read(5, 5), GREEN_TEXEL);
     });
 }
 
@@ -762,6 +882,44 @@ fn surface_coherent_cost_of_a_frame() {
                 }
             });
         }
+    }
+}
+
+/// A window: its whole surface drawn and a compositor sampling it through its own import, each
+/// frame. What a demoted surface costs beside a surface that never trapped: its image stays in
+/// memory placed for host reads. `--nocapture`.
+#[test]
+fn surface_coherent_cost_of_a_window() {
+    const W: u64 = 3160;
+    const H: u64 = 1680;
+    const R: u64 = 12640;
+    fn median(mut values: Vec<f64>) -> f64 {
+        values.sort_by(f64::total_cmp);
+        values[values.len() / 2]
+    }
+    for (name, coherent, demote) in [("off", false, "1"), ("stays", true, "0"), ("demoted", true, "1")] {
+        on_surface_of([W, H, R], coherent, coherent, |case| {
+            live::set("surface_coherent_demote", Some(demote));
+            live::set("surface_coherent_copy_ns_per_mib", Some(COPIES_COST_NOTHING));
+            live::set("surface_coherent_hold_s", Some("60"));
+            let other = case.other_import();
+            let [mut frames, mut gpu] = [Vec::new(), Vec::new()];
+            for i in 0..150 {
+                let start = Instant::now();
+                let command_buffer = case.queue.command_buffer().unwrap();
+                case.pass(&command_buffer, if i % 2 == 0 { RED } else { GREEN }, None);
+                run(&command_buffer);
+                gpu_read(&case.queue, &other, 0..4);
+                if i >= 30 {
+                    frames.push(start.elapsed().as_secs_f64() * 1e3);
+                    let ends = command_buffer.gpu_end_time().unwrap();
+                    gpu.push((ends - command_buffer.gpu_start_time().unwrap()) * 1e3);
+                }
+            }
+            let [frames, gpu] = [median(frames), median(gpu)];
+            let (demotions, syncs) = (case.count("demotions"), case.count("regions"));
+            eprintln!("\nwindow {name}: frame {frames:.2} ms, gpu {gpu:.2} ms, demotions {demotions}, syncs {syncs}");
+        });
     }
 }
 

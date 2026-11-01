@@ -2526,7 +2526,7 @@ impl CommandBuffer {
                     crate::shadow_lazy::met_by(&summaries)
                 };
                 for surface in met {
-                    surface.flush();
+                    surface.flush(crate::shadow_coherent::SyncBy::GpuReader);
                 }
             }
             crate::shadow_lazy::committed(id);
