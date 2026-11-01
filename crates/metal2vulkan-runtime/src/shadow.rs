@@ -2437,12 +2437,6 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
         entry.dirty = false;
         entry.area = None;
         let written = Arc::clone(&entry.copies);
-        if let Some(lazy) = &written.lazy {
-            super::shadow_lazy::diag::line(format_args!(
-                "B {:p} cb {} area {:?} merge {}",
-                Arc::as_ptr(lazy), self.carry.id, area, !matches!(step, Step::Back)
-            ));
-        }
         copies.push(ShadowCopy {
             copies: Arc::clone(&written),
             step,
@@ -2603,13 +2597,6 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
                 Standing::Unread => Some(CopyCause::First),
                 Standing::Lost(lost) => Some(CopyCause::Changed(lost)),
             };
-            if let Some(lazy) = &shadow.copies.lazy {
-                super::shadow_lazy::diag::line(format_args!(
-                    "U {:p} cb {} w {} over {} kept {} area {:?} loads {:?} needs {:?} cause {:?} stale {:?} carried {} others {} uses {}",
-                    Arc::as_ptr(lazy), self.carry.id, shadow.writes, shadow.overwrites, shadow.kept,
-                    shadow.area, shadow.loads, needs, cause, entry.stale, entry.carried, shadows.len(), uses.len()
-                ));
-            }
             // The encoder's first use of a texture its command buffer already held: without the
             // carry the entry would have been `Standing::Unread` and this a copy in of `needs`,
             // so where none is made that copy is what the carry took off the run
@@ -2834,12 +2821,6 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
                 .all(|(j, other)| j == i || !other.copies.shares_truth(&entry.copies));
             let (key, range) = entry.copies.truth();
             let truth = (key, entry.copies.alias(), range);
-            if let Some(lazy) = &entry.copies.lazy {
-                super::shadow_lazy::diag::line(format_args!(
-                    "F {:p} cb {} alone {} merge {} two {} area {:?}",
-                    Arc::as_ptr(lazy), self.carry.id, alone, entry.merge.is_some(), entry.two_ways, entry.area
-                ));
-            }
             let left = alone
                 && entry.merge.is_none()
                 && !entry.two_ways

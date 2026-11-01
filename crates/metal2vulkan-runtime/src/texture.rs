@@ -2458,17 +2458,6 @@ impl Device {
                 );
             }
         }
-        if let Some(lazy) = &copies.lazy {
-            let plan = image.plan();
-            crate::shadow_lazy::diag::always(format_args!(
-                "T {} device {:#x} key {:?} truth {:?} fmt {:?} {:?} {}x{} samples {:?} mips {} use {:?} vkuse {:?} flags {:?} views {:?} swz {:?} storage {:?} offset {} row {} fbonly {} traps {} surfpix",
-                lazy.diag_id(), std::ptr::from_ref(self.shared()) as usize, image.identity.key, copies.truth().0,
-                descriptor.pixel_format, plan.format, plan.extent[0], plan.extent[1], plan.samples, plan.levels,
-                descriptor.usage, plan.usage, plan.flags, plan.view_formats, descriptor.swizzle,
-                descriptor.resource_options.storage_mode(), texels.layout.offset, texels.layout.row_pitch,
-                descriptor.framebuffer_only, traps
-            ));
-        }
         Ok(Storage::Shadow {
             image,
             texels,

@@ -2027,7 +2027,6 @@ impl EncoderCore {
         if sharing > 0 {
             self.device().shared().counts.shadows_sharing_truth(sharing);
         }
-        super::shadow_lazy::diag::line(format_args!("E {:?}", kind));
         // LOCAL (Atlas): a surface may leave its writes ahead in its image (`shadow_lazy.rs`).
         let copies = self.shadows.finish_leaving_ahead();
         let copies = self.sample_moves(copies);
