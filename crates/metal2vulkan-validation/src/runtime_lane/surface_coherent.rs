@@ -3,6 +3,7 @@
 //! page faults first, as the guest's CPU would. Beside them, a lane pins down what loses writes
 //! under `surface_lazy_present` alone, and the same steps under the traps.
 
+use super::attachment_reads::function;
 use super::first_use_writes::CHECK_WAIT;
 use super::host_memory::{gpu_read, run, Mapping};
 use super::host_rt_frames::{pass, surface_buffer};
@@ -12,9 +13,10 @@ use crate::gpu::TEST_DEVICE;
 use metal2vulkan::device::HostPageTexturePolicy;
 use super::pitched_surfaces::{bgra8_sampling, drawn_small, sampled_bgra8};
 use metal2vulkan::metal::{PixelFormat, PrimitiveType, TextureUsage};
+use metal2vulkan::pipeline::{ColorAttachmentDescriptor, RenderPipelineDescriptor};
 use metal2vulkan_runtime::shadow_coherent::{self, Pages};
 use metal2vulkan_runtime::{
-    live, Buffer, CommandBuffer, CommandQueue, Device, IoSurfacePlane, LoadAction,
+    live, Buffer, CommandBuffer, CommandQueue, Device, IoSurfacePlane, LoadAction, PipelineOptions,
     RenderPassDescriptor, RenderPipelineState, ResourceOptions, ScissorRect, StoreAction,
     Texture, TextureDescriptor,
 };
@@ -224,6 +226,15 @@ impl Case<'_> {
         let digits: String = line[at..].chars().take_while(char::is_ascii_digit).collect();
         digits.parse().unwrap_or(0)
     }
+}
+
+/// The bytes reach `texel` at `x`, `y` once the clock copied them back.
+fn wait_for_pages(case: &Case<'_>, x: u64, y: u64, texel: [u8; 4]) {
+    let start = Instant::now();
+    while case.behind(x, y) != texel && start.elapsed() < SOON {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(case.behind(x, y), texel);
 }
 
 fn rects_blending(device: &Device) -> RenderPipelineState {
@@ -456,6 +467,53 @@ fn surface_coherent_a_second_texture_reads_each_cpu_write() {
         // That read held the pages again: this write traps too, and it hears.
         case.write(7, 7, [5, 6, 7, 8]);
         assert_eq!(case.through(&second, 7, 7), [5, 6, 7, 0]);
+    });
+}
+
+/// A draw that reads the surface it renders reads a copy of the image, not of the pages: what lies
+/// ahead in the image stays there, though the draw reads it, and comes back at the guest's read.
+#[test]
+fn surface_coherent_a_draw_that_reads_its_surface_leaves_it_ahead() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        assert_eq!(case.read(5, 5), RED_TEXEL);
+        for _ in 0..3 {
+            case.draw(GREEN, None);
+            case.reads_itself(LoadAction::Load, [0, 0, 8, 8]);
+            assert_eq!(case.behind(1, 1), RED_TEXEL, "nothing went through the pages");
+        }
+        assert_eq!(case.count("flushes"), 0, "no GPU work for the pages");
+        assert_eq!(case.read(1, 1), GREEN_TEXEL, "the draw read what lay ahead");
+        assert_eq!(case.read(100, 100), GREEN_TEXEL);
+    });
+}
+
+/// A pass that clears the surface and reads it reads it as it was, a CPU write of it among that:
+/// its image takes the write though the clear would need no copy in.
+#[test]
+fn surface_coherent_a_clear_that_reads_its_surface_reads_a_cpu_write() {
+    on_surface(true, |case| {
+        case.draw(GREEN, None);
+        case.read(0, 0);
+        case.write(7, 7, [1, 2, 3, 4]);
+        case.reads_itself(LoadAction::Clear, [0, 0, 16, 16]);
+        assert_eq!(case.read(7, 7), [1, 2, 3, 4]);
+        assert_eq!(case.read(1, 1), GREEN_TEXEL);
+        assert_eq!(case.read(100, 100), [0, 0, 0, 255], "cleared outside the draw");
+    });
+}
+
+/// Without traps the image holds only what its commands asked for: a draw that reads past what its
+/// pass loads gets it all the same.
+#[test]
+fn surface_lazy_a_draw_that_reads_its_surface_reads_past_its_scissor() {
+    on_surface(false, |case| {
+        case.draw(GREEN, None);
+        wait_for_pages(&case, 1, 1, GREEN_TEXEL);
+        case.reads_itself(LoadAction::Load, [4, 4, 8, 8]);
+        case.draw(RED, scissor(4, 4, 4, 4));
+        wait_for_pages(&case, 5, 5, RED_TEXEL);
+        assert_eq!(case.behind(3, 3), GREEN_TEXEL);
     });
 }
 
@@ -1029,6 +1087,32 @@ impl Case<'_> {
         pass(&command_buffer, texture, &blending, rects, &color, None);
         run(&command_buffer);
         self.read(x, y)
+    }
+
+    /// One command buffer of a pass, loaded as `load` and stored, whose one draw over the pixels
+    /// `[x0, y0, x1, y1)` writes what it reads of the surface at its own pixel.
+    fn reads_itself(&self, load: LoadAction, [x0, y0, x1, y1]: [u64; 4]) {
+        let mut d = RenderPipelineDescriptor::new(function(self.device, "tob_rect", "tob_renders.ll"));
+        d.fragment = Some(function(self.device, "tob_read", "tob_renders.ll"));
+        d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::BGRA8Unorm));
+        let state = (self.device.new_render_pipeline_state(&d, &PipelineOptions::default())).unwrap();
+        let mut descriptor = RenderPassDescriptor::new();
+        let attachment = &mut descriptor.color_attachments[0];
+        attachment.texture = self.texture.clone();
+        attachment.load_action = load;
+        attachment.store_action = StoreAction::Store;
+        let (x, y) = (
+            |p: u64| p as f32 / WIDTH as f32 * 2.0 - 1.0,
+            |p: u64| 1.0 - p as f32 / HEIGHT as f32 * 2.0,
+        );
+        let command_buffer = self.queue.command_buffer().unwrap();
+        let mut encoder = command_buffer.render_command_encoder(&descriptor).unwrap();
+        encoder.set_render_pipeline_state(&state).unwrap();
+        encoder.set_vertex_bytes(&floats4([x(x0), y(y1), x(x1), y(y0)]), 0).unwrap();
+        encoder.set_fragment_texture(self.texture.as_ref(), 0).unwrap();
+        encoder.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0).unwrap();
+        encoder.end_encoding().unwrap();
+        run(&command_buffer);
     }
 
     fn other_import(&self) -> Buffer {

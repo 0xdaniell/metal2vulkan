@@ -313,7 +313,7 @@ impl Device {
     ) -> Result<Image, Error> {
         let apart =
             || Error::Unsupported(self.apart_refusal(Some(base.as_ref()), view.pixel_format));
-        let image = self.image_shadow(call, base, texture, view, apart)?;
+        let image = self.image_shadow(call, base, texture, view, apart, None)?;
         self.shared().counts.view_shadow_made();
         let reinterpreting =
             !self.shared().view_reinterpretation && self.reinterprets(base, view.pixel_format);
@@ -354,7 +354,8 @@ impl Device {
     /// record of the texture `base` was made for, whose copies move the levels and layers `view`
     /// presents (`ShadowSource::Image`). Refused `refused()` where the copies cannot serve the pair
     /// (no transfer usage, formats whose copy units differ), and as `new_texture` refuses the
-    /// image.
+    /// image. LOCAL (Atlas): `over` is the copies of the shadow `base` is, where it is one: this
+    /// image then lies in private memory, as any shadow of a surface's bytes does.
     pub(super) fn image_shadow(
         &self,
         call: &'static str,
@@ -362,6 +363,7 @@ impl Device {
         texture: &ViewRecord,
         view: &ViewRecord,
         refused: impl Fn() -> Error,
+        over: Option<Arc<ShadowCopies>>,
     ) -> Result<Image, Error> {
         let layout = TextureLayout {
             texture_type: texture.texture_type,
@@ -462,7 +464,10 @@ impl Device {
         );
         let shadow_range = range(aspects);
         let mut descriptor = TextureDescriptor::texture_2d(view.pixel_format, 1, 1, false);
-        descriptor.resource_options = base.options;
+        descriptor.resource_options = match over {
+            Some(_) => ResourceOptions::private(),
+            None => base.options,
+        };
         descriptor.allow_gpu_optimized_contents = base.allow_gpu_optimized_contents;
         let image =
             self.new_image_owned(plan, &layout, &descriptor, identity, |placement, raw| {
@@ -474,6 +479,7 @@ impl Device {
                         shadow: raw,
                         regions,
                         through,
+                        over,
                     },
                     shadow_key: identity.key,
                     shadow_range,

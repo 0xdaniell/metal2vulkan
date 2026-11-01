@@ -70,7 +70,8 @@
 //! until its commit returns, as a copy back recorded before it runs before it.
 //!
 //! **Two textures' images over one surface** each learn of the other's writes from its copy back,
-//! so neither leaves any ahead once both are registered: the counts' `shared`.
+//! so neither leaves any ahead once both are registered: the counts' `shared`. A draw that samples
+//! the surface it renders is no such pair: it reads a copy of the image (`texture/usage_shadow.rs`).
 //!
 //! **Who can read stale bytes**, each for at most that bound and only of a surface left ahead: the
 //! guest's CPU through its own mapping of the pages, which reaches the host through no call, and a

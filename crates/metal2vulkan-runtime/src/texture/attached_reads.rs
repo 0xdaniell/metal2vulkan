@@ -38,7 +38,9 @@
 //!   in before each instance whose draws read the shadow, after the instances before it wrote
 //!   the attachment; before the first, ahead of the pass's load actions. Each such draw counts
 //!   (`WorkCounts::attachment_reads_through_copies`, the shadow served or not), and so does each
-//!   copy (`WorkCounts::shadow_copies`). It is exact and announces nothing.
+//!   copy (`WorkCounts::shadow_copies`). It is exact and announces nothing. LOCAL (Atlas): a lazy
+//!   surface's copy takes the texture's image as its truth, not the bytes, so the attachment's
+//!   writes need not go back to the bytes for it (`shadow_lazy.rs`, `ShadowCopies::over`).
 //! - **Only what the instances drew.** A copy after the pass's first instance, of a buffer's
 //!   bytes or of an image's one level and slice, where the instances since the last copy changed
 //!   them only by their draws into a color attachment the pass loads (the encoder's load,

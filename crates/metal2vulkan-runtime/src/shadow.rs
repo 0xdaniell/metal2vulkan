@@ -302,6 +302,10 @@ pub(super) enum ShadowSource {
         /// The buffer the copies go through where Vulkan copies no texels between the two
         /// images' formats (an alpha format and another, `image_plan::copies_between`).
         through: Option<ImageThrough>,
+        /// LOCAL (Atlas): the copies of the shadow `image` itself is, where this one reads a lazy
+        /// surface's image (`texture/attached_reads.rs`): that image must hold the bytes first,
+        /// and each copy into it leaves this one behind ([`ShadowSync::before`]).
+        over: Option<Arc<ShadowCopies>>,
     },
     /// A surface's two planes in a buffer's bytes, which the shadow holds the texels Metal reads
     /// of (`ycbcr.rs`): its copy in converts them, and it is never copied back.
@@ -693,6 +697,14 @@ impl ShadowCopies {
             ShadowSource::Image { .. }
             | ShadowSource::Converted { .. }
             | ShadowSource::YCbCrWrite { .. } => None,
+        }
+    }
+
+    /// LOCAL (Atlas): the shadow whose image this one copies ([`ShadowSource::Image`]'s `over`).
+    fn over(&self) -> Option<&Arc<ShadowCopies>> {
+        match &self.source {
+            ShadowSource::Image { over, .. } => over.as_ref(),
+            _ => None,
         }
     }
 
@@ -1821,6 +1833,34 @@ fn merged_back(shadow: &ShadowUse) -> bool {
     shadow.writes && !shadow.overwrites && shadow.copies.merges_back()
 }
 
+/// LOCAL (Atlas): `shadows` with, first, a read of the shadow each copies the image of, inside what
+/// the copy reads, where one does: `None` where none does. Whatever the command does to that image
+/// (a clear takes no copy in, a pass that reaches no tile no use at all), the copy reads it as the
+/// truth, as a copy of the bytes would.
+fn reads_truths(shadows: &[ShadowUse]) -> Option<Vec<ShadowUse>> {
+    if !shadows.iter().any(|shadow| shadow.copies.over().is_some()) {
+        return None;
+    }
+    let mut with = Vec::with_capacity(shadows.len() + 1);
+    for shadow in shadows {
+        if let Some(over) = shadow.copies.over() {
+            let read = ShadowUse {
+                copies: Arc::clone(over),
+                writes: false,
+                overwrites: false,
+                kept: false,
+                area: None,
+                loads: shadow.loads,
+            };
+            join(&mut with, &read);
+        }
+    }
+    for shadow in shadows {
+        join(&mut with, shadow);
+    }
+    Some(with)
+}
+
 /// Whether a command that uses the shadowed textures `shadows` and has `uses` writes the bytes
 /// of `shadows[i]` two ways: through it, and through `uses` or another shadowed texture over
 /// them (the module's rules).
@@ -2226,7 +2266,9 @@ impl<M> ShadowSync<M> {
             // The image holds the truth as this command buffer's commands left it, whether or
             // not this command buffer may carry it on.
             (entry.copies.stood).store(carry.id, Ordering::Relaxed);
-            if touched != entry.met {
+            // LOCAL (Atlas): a copy of another shadow's image knows no write of that image's truth
+            // but through that shadow's entry, which a later encoder makes anew.
+            if touched != entry.met || entry.copies.over().is_some() {
                 continue;
             }
             carry.entries.push(Carried {
@@ -2473,6 +2515,9 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
         uses: &[Use<ResourceKey>],
         mut merge: impl FnMut(&ShadowCopies, bool, Option<[u32; 4]>) -> Result<M, Error>,
     ) -> Result<Vec<ShadowCopy<M>>, Error> {
+        // LOCAL (Atlas): a shadow that copies another's image needs that image current first.
+        let with_truths = reads_truths(shadows);
+        let shadows = with_truths.as_deref().unwrap_or(shadows);
         // A copy back of an image's shadow would replace the other alias's writes, and only a
         // buffer's bytes laid out as the texture's are merged: such a command is refused before
         // any merge is made (a rotated texture's too).
@@ -2608,6 +2653,7 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
             let carried = entry.carried;
             entry.carried = false;
             let took = carried && cause.is_none() && !overwrites;
+            let mut moved = false;
             if let Some(cause) = cause {
                 if !overwrites {
                     let copy = ShadowCopy {
@@ -2624,6 +2670,7 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
                     }
                     copies.push(copy);
                     entry.only_read = false;
+                    moved = true;
                 }
                 entry.standing = Standing::Current;
                 entry.held = needs;
@@ -2659,11 +2706,21 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
                     }
                     copies.push(copy);
                     entry.only_read = false;
+                    moved = true;
                 }
             }
             // The command writes every texel before it reads any.
             if overwrites {
                 entry.held = None;
+            }
+            // LOCAL (Atlas): the copy above changed the image a shadow of it copied.
+            if moved {
+                let key = shadow.copies.shadow_key;
+                for other in &mut self.entries {
+                    if other.copies.over().is_some_and(|over| over.shadow_key == key) {
+                        other.lose(Lost::Written);
+                    }
+                }
             }
             // What the first copy in of this use moved, or would have moved where the carry took
             // it off: the copy `before` pushes above, or the one it would have pushed.

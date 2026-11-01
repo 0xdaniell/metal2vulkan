@@ -13,7 +13,9 @@
 //!   (`ShadowSource::Image`, as a shadowed view's, `texture/view_shadow.rs`), or, for a texture
 //!   over a buffer (an aliasing or a shadow image), the buffer's bytes (`ShadowSource::Bytes`,
 //!   a second shadow of them, `shadow.rs`). The encoders copy the truth in before a command that
-//!   binds the shadow and back after it writes through it, by `shadow.rs`'s rules.
+//!   binds the shadow and back after it writes through it, by `shadow.rs`'s rules. LOCAL (Atlas):
+//!   a lazy surface's shadow, whose image holds every usage, so that only attachment reads take
+//!   this one, copies that image instead (`shadow_lazy.rs`, `ShadowSource::Image`'s `over`).
 //! - **Bindings.** A slot binding (a compute dispatch's, a draw's, a tile dispatch's) whose
 //!   descriptor needs the storage or sampled usage the texture's image and its usage both lack
 //!   writes the shadow's view and names the shadow in its uses; every other binding of the
@@ -234,6 +236,32 @@ impl Texture {
         if record.presented.rotation != 0 {
             return Err(Error::NotImplemented(RuntimeGap::RotatedTexture));
         }
+        // LOCAL (Atlas): a lazy surface's image, where only an attachment read takes the shadow:
+        // copied from the bytes it would leave that image's writes to go back for it, each frame.
+        if let Storage::Shadow { image, copies, .. } = &self.0.storage {
+            let both = ImageUsageFlags::SAMPLED | ImageUsageFlags::STORAGE;
+            if copies.lazy.is_some() && image.plan().usage.contains(both) {
+                let root = &self.root().0.record;
+                let over = Some(Arc::clone(copies));
+                match device.image_shadow(call, image, root, &wider, refused, over) {
+                    Ok(image) => {
+                        let copies = match &image.owner {
+                            Owner::ViewShadow(shadow) => Arc::clone(&shadow.copies),
+                            _ => return Err(internal("an image shadow without its copies")),
+                        };
+                        return Ok(UsageShadow {
+                            image: image.shared(),
+                            copies,
+                            truth: "its image",
+                            announced: AtomicBool::new(false),
+                        });
+                    }
+                    // Formats no image copy joins: through the bytes, as any shadow.
+                    Err(Error::Unsupported(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         let (image, copies, truth) = match &self.0.storage {
             Storage::Image(image) => {
                 let base = match &image.owner {
@@ -245,7 +273,7 @@ impl Texture {
                     | Owner::HeapShadow(_) => return Err(refused()),
                 };
                 let image =
-                    device.image_shadow(call, base, &self.root().0.record, &wider, refused)?;
+                    device.image_shadow(call, base, &self.root().0.record, &wider, refused, None)?;
                 let copies = match &image.owner {
                     Owner::ViewShadow(shadow) => Arc::clone(&shadow.copies),
                     _ => return Err(internal("an image shadow without its copies")),
