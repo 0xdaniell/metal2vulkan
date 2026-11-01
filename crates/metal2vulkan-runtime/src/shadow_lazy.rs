@@ -103,6 +103,46 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
+/// TEMPORARY diagnostic: one line per event on lazy surfaces, to `M2V_SURFACE_DIAG`.
+pub(crate) mod diag {
+    use std::fs::File;
+    use std::io::{BufWriter, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    static OUT: OnceLock<Option<Mutex<BufWriter<File>>>> = OnceLock::new();
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    fn out() -> Option<&'static Mutex<BufWriter<File>>> {
+        OUT.get_or_init(|| {
+            let path = std::env::var_os("M2V_SURFACE_DIAG")?;
+            let file = File::options().create(true).append(true).open(path).ok()?;
+            Some(Mutex::new(BufWriter::with_capacity(1 << 16, file)))
+        })
+        .as_ref()
+    }
+    pub(crate) fn on() -> bool {
+        out().is_some() && crate::live::on("surface_diag", false)
+    }
+    pub(crate) fn always(line: std::fmt::Arguments<'_>) {
+        static START: OnceLock<Instant> = OnceLock::new();
+        let Some(out) = out() else { return };
+        if BYTES.load(Ordering::Relaxed) > 900 << 20 {
+            return;
+        }
+        let at = START.get_or_init(Instant::now).elapsed().as_micros();
+        let text = format!("{at} {:?} {line}\n", std::thread::current().id());
+        BYTES.fetch_add(text.len() as u64, Ordering::Relaxed);
+        let mut out = out.lock().unwrap();
+        let _ = out.write_all(text.as_bytes());
+        let _ = out.flush();
+    }
+    pub(crate) fn line(line: std::fmt::Arguments<'_>) {
+        if on() {
+            always(line);
+        }
+    }
+}
+
 /// The live switch.
 const SWITCH: &str = "surface_lazy";
 const DEFAULT_MIN_TEXELS: u64 = 2_000_000;
@@ -731,6 +771,12 @@ pub(crate) struct Lazy {
     owner: OnceLock<Weak<dyn Any + Send + Sync>>,
 }
 
+impl Drop for Lazy {
+    fn drop(&mut self) {
+        diag::always(format_args!("X {:p}", std::ptr::from_ref(self)));
+    }
+}
+
 impl Lazy {
     /// The state of a new shadow of `size` and `texels` texels of `device` with `surface` as its
     /// backing over the host addresses `pages`, where the switch takes it.
@@ -774,6 +820,18 @@ impl Lazy {
     /// The texture over it, the display's way to its image.
     pub(crate) fn owned_by(&self, texture: Weak<dyn Any + Send + Sync>) {
         let _ = self.owner.set(texture);
+    }
+
+    /// TEMPORARY diagnostic: pages and whether it took a coherent.
+    pub(crate) fn diag_id(&self) -> String {
+        format!(
+            "{:p} pages {:#x}+{:#x} coherent {} live {}",
+            std::ptr::from_ref(self),
+            self.pages.as_ref().map_or(0, |p| p.start),
+            self.pages.as_ref().map_or(0, |p| p.len()),
+            self.coherent.get().is_some(),
+            self.coherent().is_some(),
+        )
     }
 
     /// Its trap coherence, while it holds: `None` where it never traps or no longer does.
@@ -872,6 +930,7 @@ impl Lazy {
             && (!crate::live::on(PRESENT, false)
                 || !(self.displayed.load(Ordering::Relaxed) || crate::live::on(PRESENT_ALL, false)))
         {
+            diag::line(format_args!("R {:p} cb {id} no-coherent had {}", Arc::as_ptr(self), self.coherent.get().is_some()));
             return false;
         }
         // What it leaves ahead only hooks that find it can bring back, standing or not.
@@ -879,6 +938,7 @@ impl Lazy {
         // Another texture's image over these pages learns of a write through the copy back.
         if self.beside_another() {
             SHARED.fetch_add(1, Ordering::Relaxed);
+            diag::line(format_args!("R {:p} cb {id} shared", Arc::as_ptr(self)));
             return false;
         }
         let Some(holds) = self.keeps.get() else {
@@ -897,6 +957,7 @@ impl Lazy {
         }
         // Its record is what a trap copies: no page, no deferring.
         if coherent.is_some_and(|coherent| !coherent.defers(id, area)) {
+            diag::line(format_args!("R {:p} cb {id} coherent-refused", Arc::as_ptr(self)));
             return false;
         }
         let mut pending = self.pending.lock().unwrap();
@@ -923,6 +984,7 @@ impl Lazy {
             }
         }
         DEFERRED.fetch_add(1, Ordering::Relaxed);
+        diag::line(format_args!("R {:p} cb {id} deferred {:?}", Arc::as_ptr(self), area));
         true
     }
 
@@ -1119,6 +1181,7 @@ impl Lazy {
         report();
         let Some(stood) = *self.stood.lock().unwrap() else {
             REFUSED_BY[Refused::NoStanding as usize].fetch_add(1, Ordering::Relaxed);
+            diag::line(format_args!("N {:p} cb {id} no-standing", std::ptr::from_ref(self)));
             return None;
         };
         let refused = if stood.touched != touched {
@@ -1138,6 +1201,7 @@ impl Lazy {
             REFUSED.fetch_add(1, Ordering::Relaxed);
             REFUSED_BY[refused as usize].fetch_add(1, Ordering::Relaxed);
             self.refused.fetch_add(1, Ordering::Relaxed);
+            diag::line(format_args!("N {:p} cb {id} refused-{}", std::ptr::from_ref(self), refused as usize));
             return None;
         }
         let every = crate::live::get("surface_lazy_resync_ms")
