@@ -261,6 +261,19 @@ pub(crate) fn cpu_wrote(bytes: impl Fn() -> Option<Range<usize>>) {
     }
 }
 
+/// The guest's CPU wrote the pages under `lazy`, the one image over them that traps: the others
+/// have only this to tell them, and with no clock their images would keep the old bytes.
+pub(crate) fn guest_wrote(lazy: &Lazy) {
+    let Some(pages) = &lazy.pages else {
+        return;
+    };
+    for other in surfaces() {
+        if !std::ptr::eq(Arc::as_ptr(&other), lazy) && other.over(pages) {
+            other.written.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Before a CPU read through a texture over the host bytes `bytes`: each surface over them that
 /// holds writes ahead copies them back, which this waits for.
 pub(crate) fn cpu_reads(bytes: impl Fn() -> Option<Range<usize>>) {
@@ -1069,6 +1082,9 @@ impl Lazy {
     pub(super) fn take(&self, id: u64, touched: u64) -> Option<(Option<[u32; 4]>, Option<[u32; 4]>)> {
         // Tracked from here: nothing its copy in reads can change unseen.
         let coherent = self.coherent().filter(|coherent| coherent.tracks());
+        if coherent.is_none() {
+            self.seal_beside();
+        }
         let taken = self.take_standing(id, touched, coherent.is_some());
         match coherent {
             Some(coherent) => {
@@ -1076,6 +1092,21 @@ impl Lazy {
                 taken.map(|(held, was)| (held, bounding_stale(was, stale)))
             }
             None => taken,
+        }
+    }
+
+    /// The surface beside it that traps gets its pages held: writes it took with no trap are news.
+    fn seal_beside(&self) {
+        let Some(pages) = &self.pages else {
+            return;
+        };
+        if !crate::shadow_coherent::surfaces_tracked() {
+            return;
+        }
+        for other in surfaces() {
+            if other.over(pages) && other.coherent().is_some_and(|coherent| coherent.seal()) {
+                guest_wrote(&other);
+            }
         }
     }
 

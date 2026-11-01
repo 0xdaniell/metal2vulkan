@@ -35,6 +35,11 @@
 //! the bound it counts `overwrite_risk`. Writing also demotes the surface to the shadow's own keep
 //! and merge.
 //!
+//! **One image over a surface traps.** A second texture over its pages stays lazy, and its copies
+//! back keep the pages; a trap reaches the first alone, which tells the rest
+//! ([`shadow_lazy::guest_wrote`](super::shadow_lazy::guest_wrote)), and before such a texture reads,
+//! pages open to the guest are held ([`Coherent::seal`]).
+//!
 //! **The next command's copy in** takes the open pages' rectangle alone, and holds them first, so
 //! a later write opens them again ([`Coherent::taking`]).
 //!
@@ -358,6 +363,8 @@ struct State {
     guest: Option<[u32; 4]>,
     /// Each open page, as it was before the guest's write.
     snapshots: BTreeMap<u64, Box<[u8]>>,
+    /// The pages of `snapshots` are open: a write reaches them with no trap.
+    opened: bool,
     frozen: Vec<u64>,
     /// When the last write was: the surface keeps and merges for the hold after it.
     wrote_at: Option<Instant>,
@@ -425,10 +432,26 @@ impl Coherent {
             return true;
         }
         let range = self.range();
+        // One image traps per surface: a trap reaches one, and that one would untrack the pages
+        // from under another. Any other stays lazy, its copies back keeping the pages.
+        {
+            let mut list = all().write().unwrap();
+            let taken = |one: &Arc<Coherent>| {
+                let other = one.range();
+                range.start < other.end && other.start < range.end
+            };
+            if list.iter().any(taken) {
+                state.closed = true;
+                return false;
+            }
+            list.push(self.clone());
+        }
         let live = crate::live::on(SWITCH, false);
         let start = Instant::now();
         let marked = pages().is_some_and(|p| live && p.track(range.start, range.end - range.start));
         if !marked {
+            let me = Arc::as_ptr(self);
+            all().write().unwrap().retain(|other| !std::ptr::eq(Arc::as_ptr(other), me));
             state.closed = true;
             return false;
         }
@@ -436,7 +459,6 @@ impl Coherent {
         let spent = start.elapsed().as_nanos() as u64;
         self.counts.track_ns.fetch_add(spent, Ordering::Relaxed);
         self.charge(&mut state, spent);
-        all().write().unwrap().push(self.clone());
         true
     }
 
@@ -847,7 +869,27 @@ impl Coherent {
         if let Some(mark) = &mark {
             mark.open(&every);
         }
+        state.opened = true;
         self.charge(&mut state, start.elapsed().as_nanos() as u64);
+        drop(state);
+        if let Some(lazy) = self.lazy.upgrade() {
+            super::shadow_lazy::guest_wrote(&lazy);
+        }
+    }
+
+    /// Another image over the surface is about to read it: open pages held, so it reads all the
+    /// guest wrote and the next write traps. Whether any was open.
+    pub(crate) fn seal(&self) -> bool {
+        let mut state = self.lock();
+        if !state.tracked || !std::mem::take(&mut state.opened) {
+            return false;
+        }
+        let list: Vec<u64> = state.snapshots.keys().copied().collect();
+        if let Some(mark) = pages() {
+            let came = mark.hold(&list, true);
+            self.note_came(&mut state, came);
+        }
+        true
     }
 
     /// An encoder is about to use the image: where the guest wrote is stale in it, and comes back
@@ -884,6 +926,7 @@ impl Coherent {
                 self.note_came(&mut state, came);
             }
             state.snapshots.clear();
+            state.opened = false;
             if whole {
                 state.guest = None;
             }
