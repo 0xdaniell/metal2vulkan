@@ -90,10 +90,16 @@ impl Pages for Fake {
         std::mem::take(&mut *self.came.lock().unwrap())
     }
 
-    fn open(&self, page: u64) {
+    fn probe(&self, list: &[u64]) -> Vec<u64> {
+        self.arm(list)
+    }
+
+    fn open(&self, list: &[u64]) {
         let mut pages = self.pages.lock().unwrap();
-        if pages.get(&page) == Some(&Mark::Held) {
-            pages.insert(page, Mark::Open);
+        for page in list {
+            if pages.get(page) == Some(&Mark::Held) {
+                pages.insert(*page, Mark::Open);
+            }
         }
     }
 
@@ -422,8 +428,25 @@ fn surface_coherent_cpu_write_then_gpu_read() {
         // A later write opens it again.
         case.write(7, 7, [5, 6, 7, 8]);
         assert_eq!(case.through_image(7, 7), [5, 6, 7, 0]);
-        // Its rectangle alone: the first use's and the pages' own rows.
         assert_eq!(case.count("copy_ins"), 3);
+    });
+}
+
+/// A CPU writer down the whole surface stops once: a probe per page would stall it for a surface
+/// this size, and on a real guest every probe walks every tracked surface.
+#[test]
+fn surface_coherent_a_cpu_writer_stops_once() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        case.read(0, 0);
+        case.draw(GREEN, None);
+        for y in 0..HEIGHT {
+            case.write(1, y, [1, 2, 3, 4]);
+        }
+        assert_eq!(case.count("writes"), 1);
+        assert_eq!(case.through_image(1, 0), [1, 2, 3, 0], "the image took the writes");
+        assert_eq!(case.through_image(1, HEIGHT - 1), [1, 2, 3, 0]);
+        assert_eq!(case.through_image(0, HEIGHT - 1), [0, 255, 0, 0], "and what the GPU made holds");
     });
 }
 
