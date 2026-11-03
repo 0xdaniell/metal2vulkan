@@ -2331,11 +2331,18 @@ pub(super) struct ShadowCarry {
 /// at its use: that copy reads the pages as the GPU runs it.
 ///
 /// [`Coherent::taking`]: super::shadow_coherent
+///
+/// Each wait starts its own notes: a surface taken after two waits copies in at each, with the
+/// first batch from its wait's place on that uses it, so a CPU write before the later signal is
+/// not left to the earlier batch's copy.
 #[derive(Default)]
 pub(super) struct LateCopies {
-    /// The command buffer waits for a shared event before the work encoded from here on.
-    waited: bool,
-    shadows: Vec<Arc<ShadowCopies>>,
+    /// The command buffer's part (`command_buffer::State::recorded`) the last wait for a shared
+    /// event holds back: the work encoded from here on waits for it.
+    since: Option<usize>,
+    /// Each surface noted, with the part of the wait it was noted after, and whether an earlier
+    /// encoder of the command buffer had left writes ahead in its image then.
+    shadows: Vec<(usize, bool, Arc<ShadowCopies>)>,
 }
 
 impl Default for ShadowCarry {
@@ -2396,22 +2403,28 @@ impl ShadowCarry {
         self.entries.clear();
     }
 
-    /// LOCAL (Atlas): the work encoded from here on waits for a shared event ([`LateCopies`]).
-    pub(super) fn waits_for_shared_event(&mut self) {
-        self.late.waited = true;
+    /// LOCAL (Atlas): the work encoded from part `part` on waits for a shared event
+    /// ([`LateCopies`]).
+    pub(super) fn waits_for_shared_event(&mut self, part: usize) {
+        self.late.since = Some(part);
     }
 
-    /// LOCAL (Atlas): the shadows of the late copies in ([`LateCopies`]) that `met` says a batch
-    /// going now uses, taken out: each goes with the first such batch.
-    pub(super) fn take_late(&mut self, met: impl Fn(&ShadowCopies) -> bool) -> Vec<Arc<ShadowCopies>> {
+    /// LOCAL (Atlas): the shadows of the late copies in ([`LateCopies`]) that a batch of parts
+    /// ending at `end` takes: noted after a wait before that end, and used by the batch (`met`).
+    /// Each goes with the first such batch.
+    pub(super) fn take_late(
+        &mut self,
+        end: usize,
+        met: impl Fn(&ShadowCopies) -> bool,
+    ) -> Vec<(bool, Arc<ShadowCopies>)> {
         if self.late.shadows.is_empty() {
             return Vec::new();
         }
-        let (taken, kept) = std::mem::take(&mut self.late.shadows)
+        let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.late.shadows)
             .into_iter()
-            .partition(|copies| met(copies));
+            .partition(|(from, _, copies)| *from < end && met(copies));
         self.late.shadows = kept;
-        taken
+        taken.into_iter().map(|(_, left, copies)| (left, copies)).collect()
     }
 }
 
@@ -2449,20 +2462,26 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
                 // LOCAL (Atlas): an earlier command buffer's image, where nothing wrote its bytes
                 // since (`shadow_lazy.rs`).
                 let lazily = match (&carried, &copies.lazy) {
-                    (None, Some(lazy)) => lazy.take(self.carry.id, met),
+                    (None, Some(lazy)) => {
+                        lazy.take(self.carry.id, met, self.carry.late.since.is_some())
+                    }
                     _ => None,
                 };
                 // LOCAL (Atlas): a trapping surface's standing taken after a wait for a shared
                 // event: the CPU may write before the signal, which the batch copies in as it
-                // goes ([`LateCopies`]). Not over writes an earlier encoder of this command
-                // buffer left ahead, which the copy in would replace with the pages' bytes.
-                if let (Some(_), Some(lazy), true) = (&lazily, &copies.lazy, self.carry.late.waited) {
+                // goes ([`LateCopies`]), once per wait. A standing this command buffer's own
+                // earlier encoder left is taken after the wait too (`Lazy::take`): its copy in is
+                // the batch's alone, which takes the texels the CPU changed where any write the
+                // pages lack meets them (`shadow_coherent::Coherent::taking_late`).
+                if let (Some(_), Some(lazy), Some(since)) = (&lazily, &copies.lazy, self.carry.late.since) {
                     let late = &mut self.carry.late.shadows;
                     if lazy.whole_image()
-                        && !late.iter().any(|known| known.shadow_key == copies.shadow_key)
-                        && !lazy.left_open_by(self.carry.id)
+                        && !(late.iter()).any(|(from, _, known)| {
+                            *from == since && known.shadow_key == copies.shadow_key
+                        })
                     {
-                        late.push(Arc::clone(copies));
+                        let left = lazy.left_open_by(self.carry.id);
+                        late.push((since, left, Arc::clone(copies)));
                     }
                 }
                 let only_read = lazily.is_some() && (copies.lazy.as_ref())

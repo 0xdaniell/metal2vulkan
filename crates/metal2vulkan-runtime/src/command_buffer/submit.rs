@@ -1197,7 +1197,7 @@ impl CommandBufferShared {
             return Ok(());
         };
         let recorded = &state.recorded[range.clone()];
-        let shadows = carry.take_late(|copies| {
+        let shadows = carry.take_late(range.end, |copies| {
             (recorded.iter()).any(|part| {
                 (part.summary.lazy_uses())
                     .any(|used| used.key == copies.shadow_key || copies.meets(used))
@@ -1208,7 +1208,7 @@ impl CommandBufferShared {
         }
         let id = carry.id();
         let copies: Vec<_> = (shadows.iter())
-            .filter_map(|copies| crate::shadow_lazy::late_copy_in(copies, id))
+            .flat_map(|(left, copies)| crate::shadow_lazy::late_copy_in(copies, id, *left))
             .collect();
         if copies.is_empty() {
             return Ok(());

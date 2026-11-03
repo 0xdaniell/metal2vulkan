@@ -105,6 +105,9 @@ const HOLD_MAX_S: u64 = 30;
 const RECORDS: usize = 8;
 const PROBE_GIVEN_UP: Duration = Duration::from_millis(1);
 const DEFAULT_WAIT_MS: u64 = 50;
+/// The rectangles a late copy in takes of the texels the guest changed, at most
+/// ([`Coherent::taking_late`]).
+const LATE_RECTS: usize = 64;
 /// The closed surfaces' lines kept between reports.
 const ENDED_KEPT: usize = 256;
 /// A GPU copy of a surface, per MiB: 2.97 ms for 5.76 Mtexels of 4 bytes (`STUDY-virt.md`).
@@ -1160,26 +1163,162 @@ impl Coherent {
 
     /// A held batch of the command buffer `id` is about to go, whose encoders took the image's
     /// standing as they were encoded ([`taking`](Self::taking)): where the guest's CPU wrote
-    /// since, before the signal the batch waited for, the rectangle its copy in takes, recorded
+    /// since, before the signal the batch waited for, the rectangles its copy in takes, recorded
     /// at the batch's start (`command_buffer/submit.rs`). Called under the scheduler's lock, it
-    /// waits for no record: a write of another command buffer still running over the rectangle
-    /// is counted (`overwrite_risk`, [`Fallback::LateCopyInBusy`]), as a bounded wait past its
-    /// bound is. The command buffer's own records run after the copy.
-    pub(crate) fn taking_late(&self, id: u64) -> Option<[u32; 4]> {
+    /// waits for no record. Where a write the pages lack meets the guest's rectangle, a record of
+    /// any command buffer still open or running (another one's in flight, or an earlier encoder
+    /// of this one that left its writes ahead), a copy of the rectangle would put the pages'
+    /// older bytes over it in the image. So then the rectangles are the texels the CPU changed
+    /// alone: each open page against its snapshot, after the pages are held, so no write lands
+    /// past the compare. A texel both wrote is a race Metal leaves undefined too. Counted as busy
+    /// (`overwrite_risk`, [`Fallback::LateCopyInBusy`]) is what that cannot cover: a GPU copy
+    /// back in flight, a page the guest reached with no snapshot, a shadow whose copy in is not
+    /// cut to a rectangle (`cut` false), or changes too scattered for [`LATE_RECTS`].
+    ///
+    /// The command buffer's own record (`id`) counts only where an earlier encoder of it left
+    /// writes ahead before the wait (`left`): the rest of its writes run after the copy.
+    pub(crate) fn taking_late(&self, id: u64, left: bool, cut: bool) -> Vec<[u32; 4]> {
         let mut state = self.lock();
         if !state.tracked || state.closed {
-            return None;
+            return Vec::new();
         }
-        let area = state.guest?;
-        let busy = state.flushing != 0
-            || (state.running.iter()).any(|record| record.id != id && meet(record.area, area));
-        if busy && !state.snapshots.is_empty() {
+        let Some(area) = state.guest else {
+            return Vec::new();
+        };
+        let ahead = |state: &State, rects: &[[u32; 4]]| {
+            (state.open.iter().chain(&state.running))
+                .filter(|record| left || record.id != id)
+                .any(|record| rects.iter().any(|rect| meet(record.area, *rect)))
+        };
+        let behind = ahead(&state, &[area]);
+        let mut busy = state.flushing != 0 && !state.snapshots.is_empty();
+        let mut rects = vec![area];
+        if behind && cut && !state.snapshots.is_empty() {
+            self.sync_done(&mut state, SyncBy::CopyIn);
+            let list: Vec<u64> = state.snapshots.keys().copied().collect();
+            let came = pages().map(|mark| mark.hold(&list, true)).unwrap_or_default();
+            let (changed, whole) = self.changed(&state, area);
+            rects = changed;
+            busy |= whole && ahead(&state, &rects);
+            state.guest = None;
+            // A page the guest reached as the marks moved came with no snapshot: its rectangle
+            // goes to the next copy in, as `take_guest`'s does.
+            self.note_came(&mut state, came);
+            state.snapshots.clear();
+            state.opened = false;
+        } else {
+            busy |= behind;
+            self.take_guest(&mut state);
+        }
+        if busy {
             self.counts.overwrite_risk.fetch_add(1, Ordering::Relaxed);
             count(Fallback::LateCopyInBusy);
         }
-        self.take_guest(&mut state);
-        count(Fallback::LateCopyIn);
-        Some(area)
+        if !rects.is_empty() {
+            count(Fallback::LateCopyIn);
+        }
+        rects
+    }
+
+    /// The rectangles of `area`'s texels the guest changed against its open pages' snapshots,
+    /// and whether they are coarser than that: a page in `area` with no snapshot takes its whole
+    /// rectangle, and past [`LATE_RECTS`] each band of rows changed takes its bounds, then
+    /// `area` alone.
+    fn changed(&self, state: &State, area: [u32; 4]) -> (Vec<[u32; 4]>, bool) {
+        let layout = &self.layout;
+        let texel = layout.texel;
+        let mut coarse = false;
+        // Whether the bytes `[from, to)` are as their pages' snapshots hold them: `None` where a
+        // page has none.
+        let same = |from: u64, to: u64| -> Option<bool> {
+            let mut at = from;
+            while at < to {
+                let page = at & !(PAGE - 1);
+                let end = to.min(page + PAGE);
+                let was = state.snapshots.get(&page)?;
+                let was = &was[(at - page) as usize..(end - page) as usize];
+                // SAFETY: `[at, end)` lies in the surface's mapping, in pages held: no write of
+                // the guest moves them meanwhile.
+                let now = unsafe { std::slice::from_raw_parts(at as *const u8, was.len()) };
+                if was != now {
+                    return Some(false);
+                }
+                at = end;
+            }
+            Some(true)
+        };
+        // Per row, the runs of texels changed: `(y, x0, x1)`, ascending.
+        let mut runs: Vec<(u32, u32, u32)> = Vec::new();
+        for y in area[1]..area[3] {
+            let row = layout.at(0, y);
+            let mut run: Option<u32> = None;
+            let mut x = area[0];
+            while x < area[2] {
+                // The texels that start in this texel's page.
+                let page = layout.at(x, y) & !(PAGE - 1);
+                let past = ((page + PAGE - row).div_ceil(texel) as u32).clamp(x + 1, area[2]);
+                let span = same(layout.at(x, y), layout.at(past - 1, y) + texel);
+                for tx in x..past {
+                    let changed = match span {
+                        Some(true) => false,
+                        Some(false) => {
+                            let at = layout.at(tx, y);
+                            same(at, at + texel) != Some(true)
+                        }
+                        None => {
+                            coarse = true;
+                            true
+                        }
+                    };
+                    match (changed, run) {
+                        (true, None) => run = Some(tx),
+                        (false, Some(from)) => {
+                            runs.push((y, from, tx));
+                            run = None;
+                        }
+                        _ => {}
+                    }
+                }
+                x = past;
+            }
+            if let Some(from) = run {
+                runs.push((y, from, area[2]));
+            }
+        }
+        // Runs of one span on consecutive rows join.
+        let mut rects: Vec<[u32; 4]> = Vec::new();
+        let mut open: Vec<usize> = Vec::new();
+        let mut row = None;
+        for (y, x0, x1) in runs.iter().copied() {
+            if row != Some(y) {
+                open.retain(|at| rects[*at][3] == y);
+                row = Some(y);
+            }
+            match (open.iter()).find(|at| rects[**at][0] == x0 && rects[**at][2] == x1 && rects[**at][3] == y) {
+                Some(at) => rects[*at][3] = y + 1,
+                None => {
+                    open.push(rects.len());
+                    rects.push([x0, y, x1, y + 1]);
+                }
+            }
+        }
+        if rects.len() > LATE_RECTS {
+            coarse = true;
+            let mut bands: Vec<[u32; 4]> = Vec::new();
+            for (y, x0, x1) in runs {
+                match bands.last_mut() {
+                    Some(band) if band[3] >= y => {
+                        *band = [band[0].min(x0), band[1], band[2].max(x1), band[3].max(y + 1)];
+                    }
+                    _ => bands.push([x0, y, x1, y + 1]),
+                }
+            }
+            rects = bands;
+            if rects.len() > LATE_RECTS {
+                rects = vec![area];
+            }
+        }
+        (rects, coarse)
     }
 
     /// A GPU copy back of what ran is about to record: everything done went on the CPU, and what

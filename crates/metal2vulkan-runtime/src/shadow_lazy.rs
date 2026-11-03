@@ -513,21 +513,32 @@ pub(crate) fn signalled_by<M>(id: u64) -> Option<Vec<(Arc<Lazy>, ShadowCopy<M>, 
 
 /// The copy in a held batch of the command buffer `id` takes as it goes, of a trapping surface
 /// an encoder of it took the standing of after a wait for a shared event (`shadow::LateCopies`):
-/// what the guest's CPU wrote since that encoding, before the signal. `None` where it wrote
-/// nothing, or the surface no longer traps.
-pub(crate) fn late_copy_in(copies: &Arc<ShadowCopies>, id: u64) -> Option<ShadowCopy> {
-    let lazy = copies.lazy.as_ref()?;
-    let area = lazy.coherent()?.taking_late(id)?;
-    let copy = ShadowCopy {
-        copies: Arc::clone(copies),
-        step: Step::Into,
-        kept: false,
-        area: Some(area),
-        cause: Some(CopyCause::Bounded),
-        moves: None,
+/// what the guest's CPU wrote since that encoding, before the signal, one copy per rectangle
+/// ([`Coherent::taking_late`](super::shadow_coherent)). None where it wrote nothing, or the
+/// surface no longer traps.
+/// `left`: an earlier encoder of it left writes ahead in the image before the wait.
+pub(crate) fn late_copy_in(copies: &Arc<ShadowCopies>, id: u64, left: bool) -> Vec<ShadowCopy> {
+    let Some(lazy) = copies.lazy.as_ref() else {
+        return Vec::new();
     };
-    lazy.copied_in(CopyCause::Bounded, copy.texels_copied_in());
-    Some(copy)
+    let Some(coherent) = lazy.coherent() else {
+        return Vec::new();
+    };
+    let list: Vec<ShadowCopy> = (coherent.taking_late(id, left, copies.cuts()).into_iter())
+        .map(|area| ShadowCopy {
+            copies: Arc::clone(copies),
+            step: Step::Into,
+            kept: false,
+            area: Some(area),
+            cause: Some(CopyCause::Bounded),
+            moves: None,
+        })
+        .collect();
+    let texels = list.iter().map(ShadowCopy::texels_copied_in).sum();
+    if !list.is_empty() {
+        lazy.copied_in(CopyCause::Bounded, texels);
+    }
+    list
 }
 
 /// The copies back a command of the command buffer `id` needs before it, its uses `uses`: of what
@@ -1175,14 +1186,28 @@ impl Lazy {
 
     /// Where the image stands for an encoder that met `touched`, of a command buffer of identity
     /// `id`: `Some((held, stale))` where it needs no copy in (the module docs).
-    pub(super) fn take(&self, id: u64, touched: u64) -> Option<(Option<[u32; 4]>, Option<[u32; 4]>)> {
+    ///
+    /// LOCAL (Atlas): with `waited` (the command buffer waits for a shared event before this
+    /// encoder, `shadow::LateCopies`), a trapping surface's standing its own earlier encoder left
+    /// is taken too, as a carried one would be, and its copy in waits for the batch to go: a copy
+    /// in of the pages now would replace what those encoders left ahead, which the pages lack, and
+    /// the batch's copy in takes what the CPU wrote, keeping the rest
+    /// (`shadow_coherent::Coherent::taking_late`).
+    pub(super) fn take(
+        &self,
+        id: u64,
+        touched: u64,
+        waited: bool,
+    ) -> Option<(Option<[u32; 4]>, Option<[u32; 4]>)> {
         // Tracked from here: nothing its copy in reads can change unseen.
         let coherent = self.coherent().filter(|coherent| coherent.tracks());
         if coherent.is_none() {
             self.seal_beside();
         }
-        let taken = self.take_standing(id, touched, coherent.is_some());
+        let own = waited && coherent.is_some() && self.stood_by(id);
+        let taken = self.take_standing(id, touched, coherent.is_some(), own);
         match coherent {
+            Some(_) if own => taken,
             Some(coherent) => {
                 let stale = coherent.taking(taken.is_none());
                 taken.map(|(held, was)| (held, bounding_stale(was, stale)))
@@ -1206,11 +1231,17 @@ impl Lazy {
         }
     }
 
+    /// Whether its standing is one an encoder of the command buffer `id` left.
+    fn stood_by(&self, id: u64) -> bool {
+        (*self.stood.lock().unwrap()).is_some_and(|stood| stood.id == id)
+    }
+
     fn take_standing(
         &self,
         id: u64,
         touched: u64,
         tracked: bool,
+        own: bool,
     ) -> Option<(Option<[u32; 4]>, Option<[u32; 4]>)> {
         report();
         let Some(stood) = *self.stood.lock().unwrap() else {
@@ -1223,8 +1254,10 @@ impl Lazy {
             Some(Refused::Written)
         } else if stood.epoch != EPOCH.load(Ordering::Relaxed) {
             Some(Refused::Epoch)
-        } else if stood.id == id {
+        } else if stood.id == id && !own {
             Some(Refused::OwnBuffer)
+        } else if own {
+            None
         } else if !committed_ids().lock().unwrap().contains(&stood.id) {
             Some(Refused::Uncommitted)
         } else {

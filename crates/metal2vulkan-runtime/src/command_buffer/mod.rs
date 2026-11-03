@@ -1302,10 +1302,11 @@ impl State {
     /// LOCAL (Atlas): the work encoded next waits for a shared event, which the host may set
     /// after a CPU write a trapping surface's copy in must take (`shadow::LateCopies`).
     pub(super) fn shadows_wait_for_shared_event(&mut self) {
-        (self.shadow_carry.get_or_insert_with(ShadowCarry::default)).waits_for_shared_event();
+        let part = self.recorded.len();
+        (self.shadow_carry.get_or_insert_with(ShadowCarry::default)).waits_for_shared_event(part);
     }
 
-        pub(super) fn shadows_not_carried(&mut self) {
+    pub(super) fn shadows_not_carried(&mut self) {
         if let Some(carry) = &mut self.shadow_carry {
             carry.clear();
         }
