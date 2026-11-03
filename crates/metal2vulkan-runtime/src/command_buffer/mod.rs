@@ -1299,7 +1299,13 @@ impl State {
     /// Carry no shadowed texture's image on: the work encoded next reads what another writer the
     /// wait orders before it left in the truth, which every texture copies in again to hold
     /// (`shadow::ShadowCarry`).
-    pub(super) fn shadows_not_carried(&mut self) {
+    /// LOCAL (Atlas): the work encoded next waits for a shared event, which the host may set
+    /// after a CPU write a trapping surface's copy in must take (`shadow::LateCopies`).
+    pub(super) fn shadows_wait_for_shared_event(&mut self) {
+        (self.shadow_carry.get_or_insert_with(ShadowCarry::default)).waits_for_shared_event();
+    }
+
+        pub(super) fn shadows_not_carried(&mut self) {
         if let Some(carry) = &mut self.shadow_carry {
             carry.clear();
         }
@@ -2241,10 +2247,18 @@ impl CommandBuffer {
     /// `encodeWaitForEvent:value:`: the work encoded after it starts once the event's value
     /// reached `value`. Refused as [`CommandBuffer::encode_signal_event`] is.
     pub fn encode_wait_for_event(&self, event: EventRef<'_>, value: u64) -> Result<(), Error> {
+        let settable = matches!(event, EventRef::Shared(_));
         self.event_command("encode_wait_for_event", event, |batches, event| {
             batches.wait(event, value);
         })
-        .inspect(|()| self.state().shadows_not_carried())
+        .inspect(|()| {
+            let mut state = self.state();
+            state.shadows_not_carried();
+            // LOCAL (Atlas): the host may set it (`shadow::LateCopies`).
+            if settable {
+                state.shadows_wait_for_shared_event();
+            }
+        })
     }
 
     /// Wait for the caller's binary semaphore `semaphore` before the work encoded after it: the

@@ -1677,11 +1677,9 @@ fn surface_coherent_a_plain_event_chain_reads_the_writes() {
 
 /// E1, the other way: a command buffer committed to wait for a shared event before it draws over
 /// the surface; the guest writes a texel, then sets the event. Metal's draw sees the write, so its
-/// copy in must come after the wait, not as the command was encoded. Open: the encoder's copy in
-/// is decided as it is encoded, so the write lands in the pages (kept by the merge) but the draw
-/// never sees it; a fix needs a copy in recorded as the held batch is submitted.
+/// copy in must come after the wait, not as the command was encoded: the encoder took the image's
+/// standing, and the held batch copies in what the CPU wrote as it goes (`shadow::LateCopies`).
 #[test]
-#[ignore = "open (E1 copy in): fails at 76ab0722 and after the signal fix; run by name"]
 fn surface_coherent_a_cpu_write_before_a_signal_reaches_a_waiting_command() {
     on_surface(true, |case| {
         case.draw(RED, None);
@@ -1703,9 +1701,15 @@ fn surface_coherent_a_cpu_write_before_a_signal_reaches_a_waiting_command() {
             None,
         );
         command_buffer.commit().unwrap();
+        let late = shadow_coherent::fallback_counts().late_copies_in;
         case.write(0, 0, [1, 2, 3, 4]);
         hold.set_signaled_value(1);
         command_buffer.wait_until_completed_for(SOON).unwrap();
+        assert_eq!(
+            shadow_coherent::fallback_counts().late_copies_in,
+            late + 1,
+            "the held batch copied in as it went"
+        );
         assert_eq!(
             case.read(0, 0),
             [1, 2, 3, 0],

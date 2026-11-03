@@ -511,6 +511,25 @@ pub(crate) fn signalled_by<M>(id: u64) -> Option<Vec<(Arc<Lazy>, ShadowCopy<M>, 
     any.then_some(copies)
 }
 
+/// The copy in a held batch of the command buffer `id` takes as it goes, of a trapping surface
+/// an encoder of it took the standing of after a wait for a shared event (`shadow::LateCopies`):
+/// what the guest's CPU wrote since that encoding, before the signal. `None` where it wrote
+/// nothing, or the surface no longer traps.
+pub(crate) fn late_copy_in(copies: &Arc<ShadowCopies>, id: u64) -> Option<ShadowCopy> {
+    let lazy = copies.lazy.as_ref()?;
+    let area = lazy.coherent()?.taking_late(id)?;
+    let copy = ShadowCopy {
+        copies: Arc::clone(copies),
+        step: Step::Into,
+        kept: false,
+        area: Some(area),
+        cause: Some(CopyCause::Bounded),
+        moves: None,
+    };
+    lazy.copied_in(CopyCause::Bounded, copy.texels_copied_in());
+    Some(copy)
+}
+
 /// The copies back a command of the command buffer `id` needs before it, its uses `uses`: of what
 /// that command buffer's earlier encoders left ahead in a trapping surface whose bytes it meets.
 /// The record stays, whose texels the copy repeats, so what the record holds lasts the copy.
@@ -1140,6 +1159,13 @@ impl Lazy {
             written: self.written.load(Ordering::Relaxed),
             epoch: EPOCH.load(Ordering::Relaxed),
         });
+    }
+
+    /// Whether an encoder of the command buffer of identity `id` left writes ahead in its image,
+    /// not committed yet.
+    pub(super) fn left_open_by(&self, id: u64) -> bool {
+        (self.pending.lock().unwrap().as_ref())
+            .is_some_and(|left| left.open.iter().any(|(open, _)| *open == id))
     }
 
     /// The encoder's end left the image not holding the truth.

@@ -2241,6 +2241,7 @@ impl<M> ShadowSync<M> {
             id: self.carry.id,
             entries: Vec::new(),
             left: self.carry.left,
+            late: std::mem::take(&mut self.carry.late),
         };
         carry.entries.append(&mut self.carry.entries);
         for entry in &self.entries {
@@ -2317,6 +2318,24 @@ pub(super) struct ShadowCarry {
     /// LOCAL (Atlas): an encoder of it left writes ahead in a trapping surface's image, which a
     /// later command that meets the bytes copies back (`shadow_lazy::met_by_command`).
     left: bool,
+    /// LOCAL (Atlas): the copies in its held batches take as they go ([`LateCopies`]).
+    late: LateCopies,
+}
+
+/// LOCAL (Atlas): the trapping surfaces (`shadow_coherent.rs`) whose standing an encoder took
+/// after a wait for a shared event, which copy in what the guest's CPU wrote since, as the batch
+/// that waited goes (`command_buffer/submit.rs`, `shadow_lazy::late_copy_in`). Metal's commands
+/// after `encodeWaitForEvent:` see the CPU's writes before the event's `setSignaledValue:`, and
+/// the copy in an encoder takes as it is encoded ([`Coherent::taking`]) sees only those before
+/// it. A wait for an `MTLEvent`, which no host call sets, adds none, nor does a texture copied in
+/// at its use: that copy reads the pages as the GPU runs it.
+///
+/// [`Coherent::taking`]: super::shadow_coherent
+#[derive(Default)]
+pub(super) struct LateCopies {
+    /// The command buffer waits for a shared event before the work encoded from here on.
+    waited: bool,
+    shadows: Vec<Arc<ShadowCopies>>,
 }
 
 impl Default for ShadowCarry {
@@ -2327,6 +2346,7 @@ impl Default for ShadowCarry {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             entries: Vec::new(),
             left: false,
+            late: LateCopies::default(),
         }
     }
 }
@@ -2375,6 +2395,24 @@ impl ShadowCarry {
     pub(super) fn clear(&mut self) {
         self.entries.clear();
     }
+
+    /// LOCAL (Atlas): the work encoded from here on waits for a shared event ([`LateCopies`]).
+    pub(super) fn waits_for_shared_event(&mut self) {
+        self.late.waited = true;
+    }
+
+    /// LOCAL (Atlas): the shadows of the late copies in ([`LateCopies`]) that `met` says a batch
+    /// going now uses, taken out: each goes with the first such batch.
+    pub(super) fn take_late(&mut self, met: impl Fn(&ShadowCopies) -> bool) -> Vec<Arc<ShadowCopies>> {
+        if self.late.shadows.is_empty() {
+            return Vec::new();
+        }
+        let (taken, kept) = std::mem::take(&mut self.late.shadows)
+            .into_iter()
+            .partition(|copies| met(copies));
+        self.late.shadows = kept;
+        taken
+    }
 }
 
 /// What a merge's scratch keeps of a shadow's texels (`shadow_merge.rs`): the rectangle
@@ -2414,6 +2452,19 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
                     (None, Some(lazy)) => lazy.take(self.carry.id, met),
                     _ => None,
                 };
+                // LOCAL (Atlas): a trapping surface's standing taken after a wait for a shared
+                // event: the CPU may write before the signal, which the batch copies in as it
+                // goes ([`LateCopies`]). Not over writes an earlier encoder of this command
+                // buffer left ahead, which the copy in would replace with the pages' bytes.
+                if let (Some(_), Some(lazy), true) = (&lazily, &copies.lazy, self.carry.late.waited) {
+                    let late = &mut self.carry.late.shadows;
+                    if lazy.whole_image()
+                        && !late.iter().any(|known| known.shadow_key == copies.shadow_key)
+                        && !lazy.left_open_by(self.carry.id)
+                    {
+                        late.push(Arc::clone(copies));
+                    }
+                }
                 let only_read = lazily.is_some() && (copies.lazy.as_ref())
                     .is_some_and(|lazy| lazy.whole_image());
                 let (standing, held, stale) = match (&carried, lazily) {

@@ -189,9 +189,15 @@ pub(crate) enum Fallback {
     /// An event signal kept while a surface held writes its pages did not show yet: seen at its
     /// completion turn alone (`event_timeline.rs`).
     SignalBehindArm,
+    /// A held batch went with a copy in of what the CPU wrote after its encoders took the image's
+    /// standing ([`Coherent::taking_late`]).
+    LateCopyIn,
+    /// Of those, the copies in made while another command buffer's write over the rectangle still
+    /// ran, whose texels the copy may lose: the submission waits for nothing.
+    LateCopyInBusy,
 }
 
-const FALLBACKS: usize = Fallback::SignalBehindArm as usize + 1;
+const FALLBACKS: usize = Fallback::LateCopyInBusy as usize + 1;
 static FALLBACK: [AtomicU64; FALLBACKS] = [const { AtomicU64::new(0) }; FALLBACKS];
 
 pub(crate) fn count(what: Fallback) {
@@ -246,6 +252,11 @@ pub struct CoherentFallbackCounts {
     /// Event signals seen at their completion turn alone, as a surface held writes its pages did
     /// not show yet when they were submitted (`event_timeline.rs`).
     pub signals_behind_arm: u64,
+    /// Held batches that went with a copy in of what the CPU wrote after their encoders took the
+    /// image's standing: a write before the signal a batch waited for.
+    pub late_copies_in: u64,
+    /// Of those, the ones made while another command buffer's write over the rectangle ran.
+    pub late_copies_in_busy: u64,
 }
 
 /// The counts of [`CoherentFallbackCounts`] so far.
@@ -271,6 +282,8 @@ pub fn fallback_counts() -> CoherentFallbackCounts {
         flush_nothing_left: read(Fallback::FlushNothingLeft),
         met_untracked: read(Fallback::MetUntracked),
         signals_behind_arm: read(Fallback::SignalBehindArm),
+        late_copies_in: read(Fallback::LateCopyIn),
+        late_copies_in_busy: read(Fallback::LateCopyInBusy),
     }
 }
 
@@ -1123,20 +1136,50 @@ impl Coherent {
                     self.counts.overwrite_risk.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            self.sync_done(&mut state, SyncBy::CopyIn);
-            let list: Vec<u64> = state.snapshots.keys().copied().collect();
-            if let Some(mark) = pages() {
-                let came = mark.hold(&list, true);
-                state.guest = None;
-                self.note_came(&mut state, came);
-            }
-            state.snapshots.clear();
-            state.opened = false;
+            self.take_guest(&mut state);
             if whole {
                 state.guest = None;
             }
         }
         stale
+    }
+
+    /// The pages hold everything done, then the open ones are held: the copy in about to read
+    /// them reads all the guest wrote, and its next write traps.
+    fn take_guest(&self, state: &mut State) {
+        self.sync_done(state, SyncBy::CopyIn);
+        let list: Vec<u64> = state.snapshots.keys().copied().collect();
+        if let Some(mark) = pages() {
+            let came = mark.hold(&list, true);
+            state.guest = None;
+            self.note_came(state, came);
+        }
+        state.snapshots.clear();
+        state.opened = false;
+    }
+
+    /// A held batch of the command buffer `id` is about to go, whose encoders took the image's
+    /// standing as they were encoded ([`taking`](Self::taking)): where the guest's CPU wrote
+    /// since, before the signal the batch waited for, the rectangle its copy in takes, recorded
+    /// at the batch's start (`command_buffer/submit.rs`). Called under the scheduler's lock, it
+    /// waits for no record: a write of another command buffer still running over the rectangle
+    /// is counted (`overwrite_risk`, [`Fallback::LateCopyInBusy`]), as a bounded wait past its
+    /// bound is. The command buffer's own records run after the copy.
+    pub(crate) fn taking_late(&self, id: u64) -> Option<[u32; 4]> {
+        let mut state = self.lock();
+        if !state.tracked || state.closed {
+            return None;
+        }
+        let area = state.guest?;
+        let busy = state.flushing != 0
+            || (state.running.iter()).any(|record| record.id != id && meet(record.area, area));
+        if busy && !state.snapshots.is_empty() {
+            self.counts.overwrite_risk.fetch_add(1, Ordering::Relaxed);
+            count(Fallback::LateCopyInBusy);
+        }
+        self.take_guest(&mut state);
+        count(Fallback::LateCopyIn);
+        Some(area)
     }
 
     /// A GPU copy back of what ran is about to record: everything done went on the CPU, and what
