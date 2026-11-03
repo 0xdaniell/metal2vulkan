@@ -264,6 +264,12 @@ pub(crate) fn ordered(id: u64, part: usize) -> Order {
     }
 }
 
+/// LOCAL (Atlas): whether the scheduler planned any part of the command buffer `id`, which has a
+/// batch it has not planned ([`planned_through`]).
+pub(crate) fn parts_planned(id: u64) -> bool {
+    (plans().lock().unwrap().through.get(&id)).is_some_and(|&through| through > 0)
+}
+
 /// Whether the command buffer `id` was committed and has a batch the scheduler has not planned.
 pub(crate) fn unplanned(id: u64) -> bool {
     plans().lock().unwrap().unplanned.contains(&id)
@@ -671,21 +677,20 @@ pub(crate) fn late_copy_in(
     list
 }
 
-/// LOCAL (Atlas): the copies back a batch of the command buffer `id` planned after its commit (it
-/// waited for an event), its parts' uses `uses`, takes first, of the trapping surfaces whose bytes
-/// they meet ([`Coherent::before_late_batch`]): its commit's copy back ([`met_by`]) covered what
-/// ran then, and what completed or went since lies before the batch too. Under the scheduler's
-/// lock; nothing waits. With each, what it holds until it completes.
+/// LOCAL (Atlas): the copies a batch of the command buffer `id` planned after its commit (it waited
+/// for an event), its parts' uses `uses`, takes of the trapping surfaces whose bytes they meet
+/// ([`Coherent::before_late_batch`]): its commit's copy back ([`met_by`]) covered what ran then,
+/// and what completed or went since lies before the batch too: the copies back, with what each
+/// holds until it completes. Under the scheduler's lock; nothing waits.
 pub(crate) fn before_late_batch<'a>(
     id: u64,
     uses: impl Fn() -> Vec<&'a Use<ResourceKey>>,
 ) -> Vec<(ShadowCopy, Vec<Hold>)> {
+    let mut before = Vec::new();
     if !ahead() {
-        return Vec::new();
+        return before;
     }
     let uses = uses();
-
-    let mut copies = Vec::new();
     for lazy in surfaces() {
         let Some(coherent) = lazy.coherent() else {
             continue;
@@ -693,23 +698,30 @@ pub(crate) fn before_late_batch<'a>(
         if lazy.own_thread() || !uses.iter().any(|used| lazy.meets(used)) {
             continue;
         }
-        let Some((mark, _)) = coherent.before_late_batch(id) else {
-            continue;
-        };
+        let late = coherent.before_late_batch(id);
         let left = (lazy.pending.lock().unwrap().as_ref())
-            .and_then(|left| Some((left.settled?, left.copies.clone(), left.holds.clone())));
-        let Some((area, held, holds)) = left else {
-            count(Fallback::FlushNothingLeft);
-            coherent.late_batch_failed(id, mark);
-            continue;
-        };
-        let copy: ShadowCopy = copy_back_of(held, area);
-        coherent.flush_recorded(copy.texels_back() * 4);
-        FLUSHES.fetch_add(1, Ordering::Relaxed);
-        FLUSHED_TEXELS.fetch_add(copy.texels_back(), Ordering::Relaxed);
-        copies.push((copy, holds));
+            .map(|left| (left.settled, left.copies.clone(), left.holds.clone()));
+        if let Some((mark, _)) = late.flush {
+            match &left {
+                Some((Some(area), held, holds)) => {
+                    let copy: ShadowCopy = copy_back_of(held.clone(), *area);
+                    coherent.flush_recorded(copy.texels_back() * 4);
+                    FLUSHES.fetch_add(1, Ordering::Relaxed);
+                    FLUSHED_TEXELS.fetch_add(copy.texels_back(), Ordering::Relaxed);
+                    before.push((copy, holds.clone()));
+                }
+                _ => {
+                    count(Fallback::FlushNothingLeft);
+                    coherent.late_batch_failed(id, mark);
+                }
+            }
+        }
+        // A record it leaves holds planned writes that land only at its completion: counted.
+        if !late.left_planned.is_empty() {
+            count(Fallback::PlanLeftPlanned);
+        }
     }
-    copies
+    before
 }
 
 /// The copies back a command of the command buffer `id` needs before it, its uses `uses`: of what

@@ -228,9 +228,13 @@ pub(crate) enum Fallback {
     /// orders it before the batch, or no copy back may run without a wait, and it lands at its
     /// completion as ever.
     PlanLeft,
+    /// As `PlanLeft`, a record left whose command buffer the scheduler planned in part: its planned
+    /// writes may lie before the batch and land only at its completion, over what the batch wrote
+    /// of the bytes where they meet (lane `..._planned_in_part_elsewhere_after`). Not closed yet.
+    PlanLeftPlanned,
 }
 
-const FALLBACKS: usize = Fallback::PlanLeft as usize + 1;
+const FALLBACKS: usize = Fallback::PlanLeftPlanned as usize + 1;
 static FALLBACK: [AtomicU64; FALLBACKS] = [const { AtomicU64::new(0) }; FALLBACKS];
 /// The late copies in's compares of snapshot pages, every surface's ([`Coherent::taking_late`]):
 /// how many, and their ns in all and at most. Under the scheduler's lock, so the VM's smoke check
@@ -314,6 +318,8 @@ pub struct CoherentFallbackCounts {
     pub plan_copies_back: u64,
     /// Such batches that met what ran, held, or a surface with open snapshots: left.
     pub plan_left: u64,
+    /// Of what such batches left, records whose command buffer was planned in part.
+    pub plan_left_planned: u64,
 }
 
 /// The counts of [`CoherentFallbackCounts`] so far.
@@ -349,6 +355,7 @@ pub fn fallback_counts() -> CoherentFallbackCounts {
         plan_syncs: read(Fallback::PlanSync),
         plan_copies_back: read(Fallback::PlanCopyBack),
         plan_left: read(Fallback::PlanLeft),
+        plan_left_planned: read(Fallback::PlanLeftPlanned),
     }
 }
 
@@ -604,6 +611,17 @@ struct State {
     /// LOCAL (Atlas): copies back recorded in a batch ([`Coherent::before_late_batch`]): the
     /// command buffer, the mark and the sequence covered, for its completion.
     owed: Vec<(u64, u64, u64)>,
+}
+
+/// LOCAL (Atlas): what a batch planned after its commit takes of a trapping surface
+/// ([`Coherent::before_late_batch`]).
+#[derive(Default)]
+pub(crate) struct LateBatch {
+    /// A copy back to record at its start: its mark and the sequence it covers.
+    pub(crate) flush: Option<(u64, u64)>,
+    /// The areas of records it leaves whose command buffers the scheduler planned in part
+    /// (counted, [`Fallback::PlanLeftPlanned`]).
+    pub(crate) left_planned: Vec<[u32; 4]>,
 }
 
 /// A surface's trap coherence, beside its [`Lazy`].
@@ -1526,10 +1544,11 @@ impl Coherent {
     /// its completion). What runs held for an event is not ordered before the batch by Metal
     /// either, and lands at its completion as ever; open snapshots ask a wait, which the
     /// scheduler's lock cannot take: both left, counted.
-    pub(crate) fn before_late_batch(&self, id: u64) -> Option<(u64, u64)> {
+    pub(crate) fn before_late_batch(&self, id: u64) -> LateBatch {
+        let mut late = LateBatch::default();
         let mut state = self.lock();
         if state.closed || !state.tracked {
-            return None;
+            return late;
         }
         if !state.done.is_empty() {
             count(Fallback::PlanSync);
@@ -1538,11 +1557,11 @@ impl Coherent {
         let flushed_to = state.flushed_to;
         let others = |record: &&Record| record.id != id && record.seq > flushed_to;
         if !state.running.iter().any(|record| others(&record)) {
-            return None;
+            return late;
         }
         if !state.snapshots.is_empty() {
             count(Fallback::PlanLeft);
-            return None;
+            return late;
         }
         let held = (state.running.iter())
             .filter(others)
@@ -1551,17 +1570,32 @@ impl Coherent {
             .min();
         let mark = state.seq;
         let through = held.map_or(mark, |seq| seq - 1);
-        if through <= flushed_to {
-            count(Fallback::PlanLeft);
-            return None;
-        }
+        // What it leaves: records from the first held one on. One whose command buffer the
+        // scheduler planned in part (or whole, past the held one) may hold writes Metal orders
+        // before the batch, which land only at its completion: the batch's own writes of the bytes
+        // must reach the image after it ([`LateBatch::left_planned`]). One with none of it planned
+        // holds none (`PlanLeft`).
         if held.is_some() {
-            count(Fallback::PlanLeft);
+            late.left_planned = (state.running.iter())
+                .filter(others)
+                .filter(|record| record.seq > through)
+                .filter(|record| {
+                    !super::shadow_lazy::unplanned(record.id)
+                        || super::shadow_lazy::parts_planned(record.id)
+                })
+                .map(|record| record.area)
+                .collect();
+            if late.left_planned.is_empty() {
+                count(Fallback::PlanLeft);
+            }
         }
-        // In flight beside any copy back of `flushing`: `owed` keeps the surface busy meanwhile.
-        count(Fallback::PlanCopyBack);
-        state.owed.push((id, mark, through));
-        Some((mark, through))
+        if through > flushed_to {
+            // In flight beside any copy back of `flushing`: `owed` keeps the surface busy meanwhile.
+            count(Fallback::PlanCopyBack);
+            state.owed.push((id, mark, through));
+            late.flush = Some((mark, through));
+        }
+        late
     }
 
     /// LOCAL (Atlas): the copy back [`before_late_batch`](Self::before_late_batch) asked of the
@@ -1946,7 +1980,7 @@ fn process_line(label: &str) -> String {
          \"late_compares\":{},\"late_compare_ns\":{},\"late_compare_ns_max\":{},\
          \"late_beside\":{},\"late_beside_unplanned\":{},\"late_beside_held\":{},\
          \"late_beside_uncommitted\":{},\"plan_syncs\":{},\"plan_copies_back\":{},\
-         \"plan_left\":{},\"flushes_held_back\":{},\
+         \"plan_left\":{},\"plan_left_planned\":{},\"flushes_held_back\":{},\
          \"signals_behind_arm\":{},\"met_untracked\":{},\"flush_nothing_left\":{},\
          \"host_reads\":{},\"host_reads_synced\":{},\"host_writes\":{},\"host_writes_opened\":{},\
          \"demotions\":{},\"closed_by_overlap\":{},\"closed_by_marks\":{},\"retired_dead\":{},\
@@ -1964,6 +1998,7 @@ fn process_line(label: &str) -> String {
         c.plan_syncs,
         c.plan_copies_back,
         c.plan_left,
+        c.plan_left_planned,
         c.flushes_held_back,
         c.signals_behind_arm,
         c.met_untracked,
