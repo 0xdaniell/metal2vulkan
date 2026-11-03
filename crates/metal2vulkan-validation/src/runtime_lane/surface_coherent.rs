@@ -1947,3 +1947,169 @@ fn surface_coherent_a_standing_after_a_wait_keeps_a_later_buffer_write_signalled
 fn surface_coherent_an_own_standing_after_a_wait_keeps_a_later_buffer_write() {
     gpu_write_through_another_import(OtherImport::Buffer, true, true);
 }
+
+/// Where the writer through another import holds back, in [`held_writer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriterHeld {
+    /// It writes, signals the reader's event, then waits for `gate` before more work: its last
+    /// batch is not planned as the reader's batch goes. Metal orders the write before the reader.
+    AfterItsSignal,
+    /// It waits for `gate` before its write, which comes only after the reader completed: Metal
+    /// orders the write after the reader, whose blend it then replaces.
+    BeforeItsWrite,
+    /// As `BeforeItsWrite`, the gate set by the reader's own signal after its blend: the writer's
+    /// batch goes while the reader runs.
+    BeforeItsWriteAfterTheReadersSignal,
+}
+
+/// The writer of [`gpu_write_through_another_import`] through a buffer of its own, with a batch
+/// held for `gate` (`held`). The reader waits for `hold`: set by the writer's signal (after its
+/// write), or by the CPU (before the write, which waits for the gate the CPU sets once the reader
+/// completed).
+fn held_writer(held: WriterHeld) {
+    on_surface(true, |case| {
+        let other_buffer = case.other_import();
+        case.draw(RED, None);
+        assert_eq!(case.read(0, 0), RED_TEXEL);
+        let hold = case.device.new_shared_event().unwrap();
+        let gate = case.device.new_shared_event().unwrap();
+        let waiting = case.queue.command_buffer().unwrap();
+        blend_after(&case, &waiting, &hold, None);
+        if held == WriterHeld::BeforeItsWriteAfterTheReadersSignal {
+            waiting.encode_signal_event((&gate).into(), 1).unwrap();
+        }
+        waiting.commit().unwrap();
+        let other = case.device.new_command_queue().unwrap();
+        let writer = other.command_buffer().unwrap();
+        let bytes: Vec<u8> = (0..16).flat_map(|_| [1u8, 2, 3, 4]).collect();
+        let source = staged(case.device, &bytes);
+        let blit_write = |writer: &CommandBuffer| {
+            let mut blit = writer.blit_command_encoder().unwrap();
+            blit.copy_from_buffer_to_buffer(&source, 0, &other_buffer, 100 * ROW, 64).unwrap();
+            blit.end_encoding().unwrap();
+        };
+        let elsewhere = staged(case.device, &[9u8; 64]);
+        match held {
+            WriterHeld::AfterItsSignal => {
+                blit_write(&writer);
+                writer.encode_signal_event((&hold).into(), 1).unwrap();
+                writer.encode_wait_for_event((&gate).into(), 1).unwrap();
+                // Later work of its own, past the surface's rows.
+                let mut blit = writer.blit_command_encoder().unwrap();
+                blit.copy_from_buffer_to_buffer(&elsewhere, 0, &other_buffer, 255 * ROW + 4032, 64)
+                    .unwrap();
+                blit.end_encoding().unwrap();
+                writer.commit().unwrap();
+                waiting.wait_until_completed_for(SOON).unwrap();
+                gate.set_signaled_value(1);
+            }
+            WriterHeld::BeforeItsWrite => {
+                writer.encode_wait_for_event((&gate).into(), 1).unwrap();
+                blit_write(&writer);
+                writer.commit().unwrap();
+                hold.set_signaled_value(1);
+                waiting.wait_until_completed_for(SOON).unwrap();
+                gate.set_signaled_value(1);
+            }
+            WriterHeld::BeforeItsWriteAfterTheReadersSignal => {
+                writer.encode_wait_for_event((&gate).into(), 1).unwrap();
+                blit_write(&writer);
+                writer.commit().unwrap();
+                hold.set_signaled_value(1);
+                waiting.wait_until_completed_for(SOON).unwrap();
+            }
+        }
+        writer.wait_until_completed_for(SOON).unwrap();
+        let counts = shadow_coherent::fallback_counts();
+        eprintln!(
+            "HELD {held:?} late_beside={} unplanned={} held={} uncommitted={} held_back={} busy={} \
+             plan sync/back/left={}/{}/{} (9,100)={:?} (0,0)={:?} behind(9,100)={:?}",
+            counts.late_beside,
+            counts.late_beside_unplanned,
+            counts.late_beside_held,
+            counts.late_beside_uncommitted,
+            counts.flushes_held_back,
+            counts.late_copies_in_busy,
+            counts.plan_syncs,
+            counts.plan_copies_back,
+            counts.plan_left,
+            case.read(9, 100),
+            case.read(0, 0),
+            case.behind(9, 100),
+        );
+        let wrote = match held {
+            WriterHeld::AfterItsSignal => [1, 2, 3, 0],
+            WriterHeld::BeforeItsWrite | WriterHeld::BeforeItsWriteAfterTheReadersSignal => {
+                [1, 2, 3, 4]
+            }
+        };
+        assert_eq!(case.read(9, 100), wrote, "the write through the other import, in its order");
+        assert_eq!(case.read(0, 0), [0, 0, 255, 0], "the blend");
+    });
+}
+
+#[test]
+fn surface_coherent_a_standing_after_a_wait_keeps_a_write_whose_writer_holds_after_its_signal() {
+    held_writer(WriterHeld::AfterItsSignal);
+}
+
+#[test]
+fn surface_coherent_a_standing_after_a_wait_leaves_a_write_held_past_the_reader() {
+    held_writer(WriterHeld::BeforeItsWrite);
+}
+
+#[test]
+fn surface_coherent_a_standing_after_a_wait_leaves_a_write_held_past_the_readers_signal() {
+    held_writer(WriterHeld::BeforeItsWriteAfterTheReadersSignal);
+}
+
+/// A writer through another import whose batch waits for an event the CPU sets while a held
+/// reader runs (nothing orders the two, so Metal allows either result): its batch goes planned
+/// after the reader's, and carries the copy back of the reader's record first
+/// (`shadow_lazy::before_late_batch`), so the pages hold one order or the other, whole.
+#[test]
+fn surface_coherent_a_late_batch_through_another_import_copies_back_what_runs_first() {
+    on_surface(true, |case| {
+        let other_buffer = case.other_import();
+        case.draw(RED, None);
+        assert_eq!(case.read(0, 0), RED_TEXEL);
+        let before = shadow_coherent::fallback_counts();
+        let hold = case.device.new_shared_event().unwrap();
+        let gate = case.device.new_shared_event().unwrap();
+        let waiting = case.queue.command_buffer().unwrap();
+        blend_after(&case, &waiting, &hold, None);
+        // Long enough to still run as the writer's batch goes.
+        for _ in 0..64 {
+            case.pass(&waiting, GREEN, scissor(0, 200, WIDTH, 1));
+        }
+        waiting.commit().unwrap();
+        let other = case.device.new_command_queue().unwrap();
+        let writer = other.command_buffer().unwrap();
+        writer.encode_wait_for_event((&gate).into(), 1).unwrap();
+        let bytes: Vec<u8> = (0..16).flat_map(|_| [1u8, 2, 3, 4]).collect();
+        let source = staged(case.device, &bytes);
+        let mut blit = writer.blit_command_encoder().unwrap();
+        blit.copy_from_buffer_to_buffer(&source, 0, &other_buffer, 100 * ROW, 64).unwrap();
+        blit.end_encoding().unwrap();
+        writer.commit().unwrap();
+        hold.set_signaled_value(1);
+        gate.set_signaled_value(1);
+        for command_buffer in [&writer, &waiting] {
+            command_buffer.wait_until_completed_for(SOON).unwrap();
+        }
+        let after = shadow_coherent::fallback_counts();
+        let read = case.read(9, 100);
+        eprintln!(
+            "LATEBATCH sync/back/left={}/{}/{} (9,100)={read:?} (0,200)={:?}",
+            after.plan_syncs - before.plan_syncs,
+            after.plan_copies_back - before.plan_copies_back,
+            after.plan_left - before.plan_left,
+            case.read(0, 200),
+        );
+        assert!(read == [1, 2, 3, 4] || read == [0, 0, 255, 0], "one order, whole: {read:?}");
+        assert_eq!(case.read(0, 0), [0, 0, 255, 0], "the blend");
+        assert_eq!(case.read(0, 200), GREEN_TEXEL, "the reader's passes");
+        let report = shadow_coherent::report("late-batch");
+        assert!(!report.contains("\"sync_errors\":1"), "{report}");
+    });
+}

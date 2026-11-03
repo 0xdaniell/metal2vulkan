@@ -45,3 +45,18 @@ fn a_command_buffer_is_unplanned_from_its_commit_to_its_last_batch() {
     crate::shadow_lazy::planned(id);
     assert!(!crate::shadow_lazy::unplanned(id));
 }
+
+#[test]
+fn a_write_is_ordered_before_once_its_parts_are_planned() {
+    use crate::shadow_lazy::{ordered, Order};
+    let id = u64::MAX - 9;
+    assert_eq!(ordered(id, 1), Order::Uncommitted);
+    crate::shadow_lazy::committed(id);
+    assert_eq!(ordered(id, 1), Order::Held);
+    assert_eq!(ordered(id, usize::MAX), Order::Held, "its encoder still open");
+    crate::shadow_lazy::planned_through(id, 1);
+    assert_eq!(ordered(id, 1), Order::Before);
+    assert_eq!(ordered(id, 2), Order::Held, "a part after the wait");
+    crate::shadow_lazy::planned(id);
+    assert_eq!(ordered(id, 2), Order::Before);
+}

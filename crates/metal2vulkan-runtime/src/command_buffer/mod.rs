@@ -1287,7 +1287,10 @@ impl State {
     /// by [`shadows_carried`](Self::shadows_carried), so an encoder abandoned without ending
     /// leaves it carrying none and every texture copies in again.
     pub(super) fn shadows_to_carry(&mut self) -> ShadowCarry {
-        self.shadow_carry.take().unwrap_or_default()
+        let mut carry = self.shadow_carry.take().unwrap_or_default();
+        // LOCAL (Atlas): the earlier encoders' writes lie in the parts recorded so far.
+        carry.parts_recorded(self.recorded.len());
+        carry
     }
 
     /// Take back what an ended encoder leaves its command buffer's later encoders
@@ -2578,6 +2581,14 @@ impl CommandBuffer {
                 };
                 for surface in met {
                     surface.flush(crate::shadow_coherent::SyncBy::GpuReader);
+                }
+            }
+            {
+                // LOCAL (Atlas): its last encoder's writes lie in the parts it recorded.
+                let mut state = self.state();
+                let end = state.recorded.len();
+                if let Some(carry) = state.shadow_carry.as_mut() {
+                    carry.parts_recorded(end);
                 }
             }
             crate::shadow_lazy::committed(id);

@@ -207,12 +207,30 @@ pub(crate) enum Fallback {
     /// import after the batch's encoder took the image's standing, ordered before the batch by
     /// the tracker (`shadow_lazy::late_copy_in`).
     LateBeside,
-    /// Such a write whose command buffer was not planned yet as the batch went: the copy leaves
-    /// it, as nothing orders it before the batch.
+    /// Such a write not known as the batch went (let go of, [`BESIDE_KEPT`] later, or its command
+    /// buffer past what is remembered): the copy leaves it, which may be stale.
+    ///
+    /// [`BESIDE_KEPT`]: super::shadow_lazy
     LateBesideUnplanned,
+    /// Such a write in a part of its committed command buffer the scheduler had not planned as
+    /// the batch went (held for an event): Metal orders it after the batch, and the copy leaves it.
+    LateBesideHeld,
+    /// Such a write of a command buffer not committed as the batch went: nothing orders it before
+    /// the batch, and the copy leaves it.
+    LateBesideUncommitted,
+    /// A batch planned after its command buffer's commit (it waited for an event) meets the
+    /// surface's bytes: what completed since the commit's copy back synced first, on the CPU
+    /// ([`Coherent::before_late_batch`]).
+    PlanSync,
+    /// Such a batch: a copy back of what runs, planned, recorded at the batch's start.
+    PlanCopyBack,
+    /// Such a batch: what runs is held for an event, or the pages hold open snapshots: nothing
+    /// orders it before the batch, or no copy back may run without a wait, and it lands at its
+    /// completion as ever.
+    PlanLeft,
 }
 
-const FALLBACKS: usize = Fallback::LateBesideUnplanned as usize + 1;
+const FALLBACKS: usize = Fallback::PlanLeft as usize + 1;
 static FALLBACK: [AtomicU64; FALLBACKS] = [const { AtomicU64::new(0) }; FALLBACKS];
 /// The late copies in's compares of snapshot pages, every surface's ([`Coherent::taking_late`]):
 /// how many, and their ns in all and at most. Under the scheduler's lock, so the VM's smoke check
@@ -283,8 +301,19 @@ pub struct CoherentFallbackCounts {
     /// Held batches' copies in of a rectangle another command buffer wrote through another
     /// import after the standing was taken.
     pub late_beside: u64,
-    /// Such writes left out: their command buffer was not planned as the batch went.
+    /// Copies in that left such a write not known (let go of, or past what is remembered).
     pub late_beside_unplanned: u64,
+    /// Copies in that left such a write in a part its committed command buffer had not planned:
+    /// ordered after the batch.
+    pub late_beside_held: u64,
+    /// Copies in that left such a write of a command buffer not committed: ordered after it.
+    pub late_beside_uncommitted: u64,
+    /// Batches planned after their commit that met a surface with records done: synced first.
+    pub plan_syncs: u64,
+    /// Such batches that carried a copy back of what ran, planned.
+    pub plan_copies_back: u64,
+    /// Such batches that met what ran, held, or a surface with open snapshots: left.
+    pub plan_left: u64,
 }
 
 /// The counts of [`CoherentFallbackCounts`] so far.
@@ -315,6 +344,11 @@ pub fn fallback_counts() -> CoherentFallbackCounts {
         flushes_held_back: read(Fallback::FlushHeldBack),
         late_beside: read(Fallback::LateBeside),
         late_beside_unplanned: read(Fallback::LateBesideUnplanned),
+        late_beside_held: read(Fallback::LateBesideHeld),
+        late_beside_uncommitted: read(Fallback::LateBesideUncommitted),
+        plan_syncs: read(Fallback::PlanSync),
+        plan_copies_back: read(Fallback::PlanCopyBack),
+        plan_left: read(Fallback::PlanLeft),
     }
 }
 
@@ -567,6 +601,9 @@ struct State {
     /// The last sync's time, which a trap's own time holds.
     synced_ns: u64,
     seen: HashSet<u64>,
+    /// LOCAL (Atlas): copies back recorded in a batch ([`Coherent::before_late_batch`]): the
+    /// command buffer, the mark and the sequence covered, for its completion.
+    owed: Vec<(u64, u64, u64)>,
 }
 
 /// A surface's trap coherence, beside its [`Lazy`].
@@ -780,6 +817,17 @@ impl Coherent {
     /// The command buffer `id` is done, before anything tells the guest: its pages trap from here.
     pub(crate) fn completing(&self, id: u64) {
         let mut state = self.lock();
+        // LOCAL (Atlas): a copy back its batch carried landed with it.
+        if state.owed.iter().any(|owed| owed.0 == id) {
+            let (mine, kept): (Vec<_>, Vec<_>) = state.owed.iter().partition(|owed| owed.0 == id);
+            state.owed = kept;
+            drop(state);
+            // Mark 0: a copy back of `flushing` may share the mark, and stays in flight.
+            for (_, _, through) in mine {
+                self.flushed(0, through);
+            }
+            state = self.lock();
+        }
         let found = match state.running.iter().position(|record| record.id == id) {
             Some(at) => Some(state.running.swap_remove(at)),
             // Its commit has not returned yet.
@@ -1003,7 +1051,7 @@ impl Coherent {
         let until = Instant::now() + Duration::from_millis(knob("surface_coherent_wait_ms", DEFAULT_WAIT_MS));
         loop {
             let overlaps = |area| state.running.iter().any(|record| meet(record.area, area));
-            let busy = state.flushing != 0 || area.is_some_and(overlaps);
+            let busy = state.flushing != 0 || !state.owed.is_empty() || area.is_some_and(overlaps);
             if !busy {
                 return (state, true);
             }
@@ -1230,7 +1278,7 @@ impl Coherent {
                 .any(|record| rects.iter().any(|rect| meet(record.area, *rect)))
         };
         let behind = ahead(&state, &[area]);
-        let mut busy = state.flushing != 0 && !state.snapshots.is_empty();
+        let mut busy = (state.flushing != 0 || !state.owed.is_empty()) && !state.snapshots.is_empty();
         let mut rects = vec![area];
         if behind && cut && !state.snapshots.is_empty() {
             self.sync_done(&mut state, SyncBy::CopyIn);
@@ -1470,6 +1518,60 @@ impl Coherent {
         Some((mark, held.map_or(mark, |seq| seq - 1)))
     }
 
+    /// LOCAL (Atlas): a batch of the command buffer `id` planned after its commit (it waited for an
+    /// event, under the scheduler's lock) meets the surface's bytes, which its commit's copy back
+    /// (`shadow_lazy::met_by`) covered only as far as what ran then: what completed since syncs
+    /// now, on the CPU (complete, nothing to wait for), so the batch's writes of the pages stay
+    /// after it; what runs, planned, the batch copies back first (`Some((mark, through))`, landed at
+    /// its completion). What runs held for an event is not ordered before the batch by Metal
+    /// either, and lands at its completion as ever; open snapshots ask a wait, which the
+    /// scheduler's lock cannot take: both left, counted.
+    pub(crate) fn before_late_batch(&self, id: u64) -> Option<(u64, u64)> {
+        let mut state = self.lock();
+        if state.closed || !state.tracked {
+            return None;
+        }
+        if !state.done.is_empty() {
+            count(Fallback::PlanSync);
+            self.sync_done(&mut state, SyncBy::GpuReader);
+        }
+        let flushed_to = state.flushed_to;
+        let others = |record: &&Record| record.id != id && record.seq > flushed_to;
+        if !state.running.iter().any(|record| others(&record)) {
+            return None;
+        }
+        if !state.snapshots.is_empty() {
+            count(Fallback::PlanLeft);
+            return None;
+        }
+        let held = (state.running.iter())
+            .filter(others)
+            .filter(|record| super::shadow_lazy::unplanned(record.id))
+            .map(|record| record.seq)
+            .min();
+        let mark = state.seq;
+        let through = held.map_or(mark, |seq| seq - 1);
+        if through <= flushed_to {
+            count(Fallback::PlanLeft);
+            return None;
+        }
+        if held.is_some() {
+            count(Fallback::PlanLeft);
+        }
+        // In flight beside any copy back of `flushing`: `owed` keeps the surface busy meanwhile.
+        count(Fallback::PlanCopyBack);
+        state.owed.push((id, mark, through));
+        Some((mark, through))
+    }
+
+    /// LOCAL (Atlas): the copy back [`before_late_batch`](Self::before_late_batch) asked of the
+    /// batch of the command buffer `id` was not recorded after all.
+    pub(crate) fn late_batch_failed(&self, id: u64, mark: u64) {
+        let mut state = self.lock();
+        state.owed.retain(|owed| (owed.0, owed.1) != (id, mark));
+        self.moved.notify_all();
+    }
+
     /// The copy back of everything up to `through`, of `bytes`, recorded and committed.
     pub(crate) fn flush_recorded(&self, bytes: u64) {
         self.counts.flushes.fetch_add(1, Ordering::Relaxed);
@@ -1563,7 +1665,7 @@ impl Coherent {
     fn unmapping(&self) -> bool {
         let mut state = self.lock();
         self.sync_done(&mut state, SyncBy::Unmap);
-        if !state.running.is_empty() || state.flushing != 0 {
+        if !state.running.is_empty() || state.flushing != 0 || !state.owed.is_empty() {
             return false;
         }
         state.open.clear();
@@ -1842,7 +1944,9 @@ fn process_line(label: &str) -> String {
     format!(
         "{{\"process\":\"{label}\",\"late_copies_in\":{},\"late_copies_in_busy\":{},\
          \"late_compares\":{},\"late_compare_ns\":{},\"late_compare_ns_max\":{},\
-         \"late_beside\":{},\"late_beside_unplanned\":{},\"flushes_held_back\":{},\
+         \"late_beside\":{},\"late_beside_unplanned\":{},\"late_beside_held\":{},\
+         \"late_beside_uncommitted\":{},\"plan_syncs\":{},\"plan_copies_back\":{},\
+         \"plan_left\":{},\"flushes_held_back\":{},\
          \"signals_behind_arm\":{},\"met_untracked\":{},\"flush_nothing_left\":{},\
          \"host_reads\":{},\"host_reads_synced\":{},\"host_writes\":{},\"host_writes_opened\":{},\
          \"demotions\":{},\"closed_by_overlap\":{},\"closed_by_marks\":{},\"retired_dead\":{},\
@@ -1855,6 +1959,11 @@ fn process_line(label: &str) -> String {
         read(&LATE_COMPARE_NS_MAX),
         c.late_beside,
         c.late_beside_unplanned,
+        c.late_beside_held,
+        c.late_beside_uncommitted,
+        c.plan_syncs,
+        c.plan_copies_back,
+        c.plan_left,
         c.flushes_held_back,
         c.signals_behind_arm,
         c.met_untracked,

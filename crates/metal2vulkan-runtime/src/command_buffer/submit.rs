@@ -458,7 +458,12 @@ impl CommandBufferShared {
         state
             .place(range.clone())
             .map_err(|error| recording_error(device, error))?;
-        // LOCAL (Atlas): what the CPU wrote of trapping surfaces before the signal it waited for.
+        // LOCAL (Atlas): what trapping surfaces' records left in their images since the commit's
+        // copy back, then what the CPU wrote of them before the signal it waited for.
+        let waited = (state.shadow_carry.as_ref()).is_some_and(|carry| carry.waited_before(range.end));
+        if waited {
+            self.record_copies_back_before(&mut state, range.clone())?;
+        }
         self.record_late_copies_in(&mut state, range.clone())?;
         // No work of an encoder that recorded nothing for a command (a buffer it named was
         // detached), nor of one whose submission failed rebound or detached, goes to the queue.
@@ -1050,9 +1055,14 @@ impl CommandBufferShared {
         scheduler.tracker.apply(plan);
         // LOCAL (Atlas): all of it is planned: a trapping surface's copy back planned from here
         // is ordered after its writes (`shadow_coherent::Coherent::before_flush`).
-        if last && crate::shadow_lazy::active() {
+        // Of a batch before its last, its parts before the batch's end are: a held batch's copy in
+        // takes their writes through other imports (`shadow_lazy::late_copy_in`).
+        if crate::shadow_lazy::active() {
             if let Some(carry) = state.shadow_carry.as_ref() {
-                crate::shadow_lazy::planned(carry.id());
+                match last {
+                    true => crate::shadow_lazy::planned(carry.id()),
+                    false => crate::shadow_lazy::planned_through(carry.id(), range.end),
+                }
             }
         }
         held_moves.submitted();
@@ -1195,6 +1205,77 @@ impl CommandBufferShared {
     /// orders them after earlier writers, and a barrier after them, before the part's own work.
     /// Nothing, and no command buffer, where the CPU wrote nothing (counted:
     /// `CoherentFallbackCounts::late_copies_in`).
+    fn record_copies_back_before(
+        &self,
+        state: &mut State,
+        range: std::ops::Range<usize>,
+    ) -> Result<(), CommandBufferError> {
+        let Some(id) = state.shadow_carry.as_ref().map(|carry| carry.id()) else {
+            return Ok(());
+        };
+        if range.is_empty() {
+            return Ok(());
+        }
+        let copies = {
+            let recorded = &state.recorded[range.clone()];
+            crate::shadow_lazy::before_late_batch(id, || {
+                (recorded.iter()).flat_map(|part| part.summary.lazy_uses()).collect()
+            })
+        };
+        if copies.is_empty() {
+            return Ok(());
+        }
+        let device = &self.device;
+        let mut uses = Vec::new();
+        let mut planned = Vec::new();
+        for (copy, _) in &copies {
+            let dispatched = copy.dispatched(device);
+            let rows = match dispatched {
+                Some(_) => None,
+                None => copy.staged_back(device),
+            };
+            match &dispatched {
+                Some(_) => uses.extend(copy.dispatched_uses()),
+                None => uses.extend(copy.uses_with(rows.as_ref())),
+            }
+            planned.push((dispatched, rows));
+        }
+        let mut aliased = Vec::new();
+        if device.shared().aliases.augment_into(&uses, &mut aliased) {
+            uses = aliased;
+        }
+        let raw = self.record_raw(state, |_, buffer| {
+            let vk = device.shared().vk();
+            // SAFETY: the command buffer is recording; the images and the buffers over the pages
+            // are live (the copies and their holds, kept with the command buffer), in `GENERAL`;
+            // the barrier the tracker plans before the part orders the copies after the records'
+            // writes, and this one the part's work after them.
+            unsafe {
+                for ((copy, _), (dispatched, rows)) in copies.iter().zip(&planned) {
+                    match dispatched {
+                        Some(back) => back.record(vk, buffer),
+                        None => copy.record(vk, buffer, rows.as_ref()),
+                    }
+                }
+                Barrier::everything().record(vk, buffer);
+            }
+            Ok(())
+        })?;
+        let first = &mut state.recorded[range.start];
+        first.raws.insert(0, raw);
+        first.summary.join(Summary::outside_encoders(uses));
+        for (dispatched, rows) in planned {
+            if let Some(back) = dispatched {
+                state.retained.push(Box::new(back));
+            }
+            if let Some(sets) = rows.and_then(|rows| rows.retained()) {
+                state.retained.push(Box::new(sets));
+            }
+        }
+        state.retained.push(Box::new(copies));
+        Ok(())
+    }
+
     fn record_late_copies_in(
         &self,
         state: &mut State,

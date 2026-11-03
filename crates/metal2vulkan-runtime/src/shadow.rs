@@ -2208,6 +2208,12 @@ impl<M> ShadowSync<M> {
         self.carry.id
     }
 
+    /// LOCAL (Atlas): note a copy back the encoder recorded past [`wrote`](Self::wrote)
+    /// (`shadow_lazy::note_copy_back`).
+    pub(super) fn note_copy_back(&mut self, uses: &[Use<ResourceKey>]) {
+        super::shadow_lazy::note_copy_back(uses, self.carry.id, &mut self.carry.noted);
+    }
+
     /// Carry no texture's image on, and let every texture the encoder met go: the encoder's
     /// commands from here on read another writer's bytes, which each texture copies in again to
     /// hold, and its later encoders take none of the images this one leaves (`ShadowCarry`).
@@ -2225,7 +2231,7 @@ impl<M> ShadowSync<M> {
     /// writes nothing else here would see.
     pub(super) fn wrote(&mut self, uses: &[Use<ResourceKey>]) {
         // LOCAL (Atlas): any surface's, whatever this encoder uses (`shadow_lazy.rs`).
-        super::shadow_lazy::note_writes(uses, self.carry.id);
+        super::shadow_lazy::note_writes(uses, self.carry.id, &mut self.carry.noted);
         if self.carry.entries.is_empty() {
             return;
         }
@@ -2248,6 +2254,7 @@ impl<M> ShadowSync<M> {
             entries: Vec::new(),
             left: self.carry.left,
             late: std::mem::take(&mut self.carry.late),
+            noted: std::mem::take(&mut self.carry.noted),
         };
         carry.entries.append(&mut self.carry.entries);
         for entry in &self.entries {
@@ -2326,6 +2333,9 @@ pub(super) struct ShadowCarry {
     left: bool,
     /// LOCAL (Atlas): the copies in its held batches take as they go ([`LateCopies`]).
     late: LateCopies,
+    /// LOCAL (Atlas): its writes through other imports of trapping surfaces whose parts are not
+    /// all recorded yet ([`parts_recorded`](Self::parts_recorded)).
+    noted: super::shadow_lazy::Noted,
 }
 
 /// LOCAL (Atlas): the trapping surfaces (`shadow_coherent.rs`) whose standing an encoder took
@@ -2346,6 +2356,8 @@ pub(super) struct LateCopies {
     /// The command buffer's part (`command_buffer::State::recorded`) the last wait for a shared
     /// event holds back: the work encoded from here on waits for it.
     since: Option<usize>,
+    /// The part the first such wait holds back.
+    waited_from: Option<usize>,
     /// Each surface noted, with the part of the wait it was noted after, whether an earlier
     /// encoder of the command buffer had left writes ahead in its image then, and the count of
     /// writes of its bytes its standing was taken at (`shadow_lazy::Lazy::taken_written`).
@@ -2361,6 +2373,7 @@ impl Default for ShadowCarry {
             entries: Vec::new(),
             left: false,
             late: LateCopies::default(),
+            noted: Vec::new(),
         }
     }
 }
@@ -2404,16 +2417,31 @@ impl ShadowCarry {
         self.id
     }
 
+    /// LOCAL (Atlas): its encoders so far recorded all their parts before `end`
+    /// (`command_buffer::State::recorded`): their writes through other imports lie before it.
+    pub(super) fn parts_recorded(&mut self, end: usize) {
+        if !self.noted.is_empty() {
+            super::shadow_lazy::parts_recorded(&mut self.noted, self.id, end);
+        }
+    }
+
     /// Carry nothing, under the same identity: every shadowed texture copies in again at its
     /// next use, and a first copy in of one this command buffer stood behind still reads as that.
     pub(super) fn clear(&mut self) {
         self.entries.clear();
     }
 
+    /// LOCAL (Atlas): whether work before part `end` waits for a shared event: a batch ending there
+    /// is planned after the wait, past its commit (`shadow_lazy::before_late_batch`).
+    pub(super) fn waited_before(&self, end: usize) -> bool {
+        self.late.waited_from.is_some_and(|part| part < end)
+    }
+
     /// LOCAL (Atlas): the work encoded from part `part` on waits for a shared event
     /// ([`LateCopies`]).
     pub(super) fn waits_for_shared_event(&mut self, part: usize) {
         self.late.since = Some(part);
+        self.late.waited_from.get_or_insert(part);
     }
 
     /// LOCAL (Atlas): the shadows of the late copies in ([`LateCopies`]) that a batch of parts

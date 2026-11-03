@@ -98,7 +98,7 @@ use super::tracker::{Summary, Use, UseRange};
 use crate::exit_guard;
 use std::any::Any;
 use std::cell::Cell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
@@ -193,6 +193,23 @@ fn committed_ids() -> &'static Mutex<VecDeque<u64>> {
 struct Plans {
     unplanned: HashSet<u64>,
     planned: VecDeque<u64>,
+    /// Of those not planned to their end, the end of the parts planned (`batch_range(..).end`).
+    through: HashMap<u64, usize>,
+}
+
+/// How a write through another import of a command buffer's parts before `part` stands against a
+/// held batch going now ([`ordered`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Order {
+    /// The scheduler planned every part it lies in: the tracker orders a copy planned now after it.
+    Before,
+    /// Committed, its part not planned: held for an event the batch going now is not ordered
+    /// after, so Metal orders the write after the batch too.
+    Held,
+    /// Not committed (or its encoder still open): nothing orders it before the batch.
+    Uncommitted,
+    /// Past what is remembered: not known.
+    Unknown,
 }
 
 /// The planned command buffers remembered: an older one counts as not planned ([`was_planned`]).
@@ -208,6 +225,7 @@ fn plans() -> &'static Mutex<Plans> {
 /// Under the scheduler's lock, one short lock of its own.
 pub(crate) fn planned(id: u64) {
     let mut plans = plans().lock().unwrap();
+    plans.through.remove(&id);
     if plans.unplanned.remove(&id) {
         if plans.planned.len() == PLANNED_KEPT {
             plans.planned.pop_front();
@@ -216,14 +234,39 @@ pub(crate) fn planned(id: u64) {
     }
 }
 
+/// LOCAL (Atlas): the scheduler planned the parts of the command buffer `id` before `end`, a batch
+/// that does not end it (`command_buffer/submit.rs`).
+pub(crate) fn planned_through(id: u64, end: usize) {
+    let mut plans = plans().lock().unwrap();
+    if plans.unplanned.contains(&id) {
+        let through = plans.through.entry(id).or_insert(0);
+        *through = (*through).max(end);
+    }
+}
+
+/// How a write of the command buffer `id` in its parts before `part` (`usize::MAX`: its encoder
+/// is open) stands against the batch going now.
+pub(crate) fn ordered(id: u64, part: usize) -> Order {
+    let plans = plans().lock().unwrap();
+    if plans.unplanned.contains(&id) {
+        return match plans.through.get(&id).is_some_and(|&through| through >= part) {
+            true => Order::Before,
+            false => Order::Held,
+        };
+    }
+    if plans.planned.contains(&id) {
+        return Order::Before;
+    }
+    drop(plans);
+    match committed_ids().lock().unwrap().contains(&id) {
+        true => Order::Unknown,
+        false => Order::Uncommitted,
+    }
+}
+
 /// Whether the command buffer `id` was committed and has a batch the scheduler has not planned.
 pub(crate) fn unplanned(id: u64) -> bool {
     plans().lock().unwrap().unplanned.contains(&id)
-}
-
-/// Whether the scheduler planned all of the command buffer `id`, lately.
-fn was_planned(id: u64) -> bool {
-    plans().lock().unwrap().planned.contains(&id)
 }
 
 /// Whether a texture over host pages of `width` and `texels` stays a shadow to render lazily
@@ -405,6 +448,7 @@ pub(crate) fn committed(id: u64) {
     // bounded, the oldest is lost first, which counts it planned.
     if plans.unplanned.len() >= PLANNED_KEPT {
         plans.unplanned.clear();
+        plans.through.clear();
     }
     plans.unplanned.insert(id);
 }
@@ -414,7 +458,7 @@ pub(crate) fn committed(id: u64) {
 /// standing. A surface's own copy back counts too: its encoder's end reads the count after it
 /// ([`Lazy::stand`]). LOCAL (Atlas): a trapping surface keeps each, for a held batch whose
 /// encoder took its standing before ([`Beside`], [`late_copy_in`]).
-pub(super) fn note_writes(uses: &[Use<ResourceKey>], id: u64) {
+pub(super) fn note_writes(uses: &[Use<ResourceKey>], id: u64, noted: &mut Noted) {
     if !ANY.load(Ordering::Relaxed) {
         return;
     }
@@ -423,8 +467,25 @@ pub(super) fn note_writes(uses: &[Use<ResourceKey>], id: u64) {
         for lazy in all.iter().filter_map(Weak::upgrade) {
             if lazy.meets(used) && !lazy.own_thread() {
                 let count = lazy.written.fetch_add(1, Ordering::Relaxed) + 1;
-                lazy.note_beside(count, id, used);
+                if lazy.note_beside(count, id, used) {
+                    noted.push((Arc::downgrade(&lazy), count));
+                }
             }
+        }
+    }
+}
+
+/// LOCAL (Atlas): the writes [`note_writes`] kept ([`Beside`]) of an encoder whose parts are not
+/// all recorded yet: their surface and count, for [`parts_recorded`].
+pub(crate) type Noted = Vec<(Weak<Lazy>, u64)>;
+
+/// LOCAL (Atlas): the encoders that made the writes `noted` recorded all their parts before
+/// `end` (`command_buffer::State::recorded`): each write lies in a part before it.
+/// `id`: their command buffer's identity.
+pub(crate) fn parts_recorded(noted: &mut Noted, id: u64, end: usize) {
+    for (lazy, count) in noted.drain(..) {
+        if let Some(lazy) = lazy.upgrade() {
+            lazy.beside_recorded(count, id, end);
         }
     }
 }
@@ -432,11 +493,11 @@ pub(super) fn note_writes(uses: &[Use<ResourceKey>], id: u64) {
 /// Note a copy back recorded past [`note_writes`]: a command of an unordered encoder. A standing of
 /// another texture's image over the bytes must drop with it, which `surface_lazy` alone leaves to
 /// the next resync: the new switches close that.
-pub(crate) fn note_copy_back(uses: &[Use<ResourceKey>], id: u64) {
+pub(crate) fn note_copy_back(uses: &[Use<ResourceKey>], id: u64, noted: &mut Noted) {
     if ANY.load(Ordering::Relaxed)
         && (crate::live::on(SCOPED, false) || crate::live::on(PRESENT, false))
     {
-        note_writes(uses, id);
+        note_writes(uses, id, noted);
     }
 }
 
@@ -576,8 +637,8 @@ pub(crate) fn signalled_by<M>(id: u64) -> Option<Vec<(Arc<Lazy>, ShadowCopy<M>, 
 /// through another import (a buffer over the pages, another texture's copy back) after the
 /// encoder took the standing (`written`, [`Lazy::written`] then), where the scheduler planned
 /// that command buffer before this batch: the tracker orders the copy after its write, as Metal
-/// orders it before the batch through the event the batch waited for. A write not planned yet is
-/// ordered after the batch, and left (counted, [`Fallback::LateBesideUnplanned`]).
+/// orders it before the batch through the event the batch waited for. A write whose part is not
+/// planned yet is ordered after the batch, by Metal too, and left ([`Lazy::beside_since`]).
 pub(crate) fn late_copy_in(
     copies: &Arc<ShadowCopies>,
     id: u64,
@@ -608,6 +669,47 @@ pub(crate) fn late_copy_in(
         lazy.copied_in(CopyCause::Bounded, texels);
     }
     list
+}
+
+/// LOCAL (Atlas): the copies back a batch of the command buffer `id` planned after its commit (it
+/// waited for an event), its parts' uses `uses`, takes first, of the trapping surfaces whose bytes
+/// they meet ([`Coherent::before_late_batch`]): its commit's copy back ([`met_by`]) covered what
+/// ran then, and what completed or went since lies before the batch too. Under the scheduler's
+/// lock; nothing waits. With each, what it holds until it completes.
+pub(crate) fn before_late_batch<'a>(
+    id: u64,
+    uses: impl Fn() -> Vec<&'a Use<ResourceKey>>,
+) -> Vec<(ShadowCopy, Vec<Hold>)> {
+    if !ahead() {
+        return Vec::new();
+    }
+    let uses = uses();
+
+    let mut copies = Vec::new();
+    for lazy in surfaces() {
+        let Some(coherent) = lazy.coherent() else {
+            continue;
+        };
+        if lazy.own_thread() || !uses.iter().any(|used| lazy.meets(used)) {
+            continue;
+        }
+        let Some((mark, _)) = coherent.before_late_batch(id) else {
+            continue;
+        };
+        let left = (lazy.pending.lock().unwrap().as_ref())
+            .and_then(|left| Some((left.settled?, left.copies.clone(), left.holds.clone())));
+        let Some((area, held, holds)) = left else {
+            count(Fallback::FlushNothingLeft);
+            coherent.late_batch_failed(id, mark);
+            continue;
+        };
+        let copy: ShadowCopy = copy_back_of(held, area);
+        coherent.flush_recorded(copy.texels_back() * 4);
+        FLUSHES.fetch_add(1, Ordering::Relaxed);
+        FLUSHED_TEXELS.fetch_add(copy.texels_back(), Ordering::Relaxed);
+        copies.push((copy, holds));
+    }
+    copies
 }
 
 /// The copies back a command of the command buffer `id` needs before it, its uses `uses`: of what
@@ -856,13 +958,28 @@ pub fn ahead_counts() -> AheadCounts {
 /// [`Lazy::written`] count each made, for a held batch's copy in (`late_copy_in`): the last
 /// [`BESIDE_KEPT`], each with its command buffer's identity (0: not known) and rectangle (`None`:
 /// every texel), and the count the last one let go reached.
+///
+/// Each write is kept as a [`BesideWrite`]; one of the same command buffer's open encoder right
+/// after another joins it, its rectangle the two's bounding one: the pages hold the truth over all
+/// of it as the copy in reads them (it syncs what is done first, and refuses what runs).
 #[derive(Default)]
 struct Beside {
-    writes: VecDeque<(u64, u64, Option<[u32; 4]>)>,
+    writes: VecDeque<BesideWrite>,
     lost: u64,
 }
 
-const BESIDE_KEPT: usize = 32;
+#[derive(Clone, Copy)]
+struct BesideWrite {
+    /// The [`Lazy::written`] count it made (the last, of joined ones).
+    count: u64,
+    id: u64,
+    /// The end of its command buffer's parts it lies before; `usize::MAX` while its encoder is
+    /// open ([`parts_recorded`]).
+    part: usize,
+    area: Option<[u32; 4]>,
+}
+
+const BESIDE_KEPT: usize = 256;
 
 /// One surface's standing.
 pub(crate) struct Lazy {
@@ -1320,9 +1437,9 @@ impl Lazy {
 
     /// LOCAL (Atlas): a write `used` of its bytes through another import by the command buffer
     /// `id` made the [`Lazy::written`] count `count` ([`Beside`]): kept where it traps.
-    fn note_beside(&self, count: u64, id: u64, used: &Use<ResourceKey>) {
+    fn note_beside(&self, count: u64, id: u64, used: &Use<ResourceKey>) -> bool {
         let Some(coherent) = self.coherent() else {
-            return;
+            return false;
         };
         let area = match (self.truth.get(), &used.range) {
             (Some((_, _, UseRange::Bytes(truth))), UseRange::Bytes(bytes)) => {
@@ -1333,37 +1450,82 @@ impl Lazy {
             _ => None,
         };
         let mut beside = self.beside.lock().unwrap();
-        if beside.writes.len() == BESIDE_KEPT {
-            if let Some((count, _, _)) = beside.writes.pop_front() {
-                beside.lost = beside.lost.max(count);
+        if let Some(last) = beside.writes.back_mut() {
+            if last.id == id && last.part == usize::MAX {
+                last.count = count;
+                last.area = match (last.area, area) {
+                    (Some(_), Some(_)) => bounding(last.area, area),
+                    _ => None,
+                };
+                return true;
             }
         }
-        beside.writes.push_back((count, id, area));
+        if beside.writes.len() == BESIDE_KEPT {
+            if let Some(gone) = beside.writes.pop_front() {
+                beside.lost = beside.lost.max(gone.count);
+            }
+        }
+        beside.writes.push_back(BesideWrite { count, id, part: usize::MAX, area });
+        true
+    }
+
+    /// LOCAL (Atlas): the write that made `count` lies in its command buffer's parts before `end`.
+    fn beside_recorded(&self, count: u64, id: u64, end: usize) {
+        let mut beside = self.beside.lock().unwrap();
+        // Joined writes share one entry, whose count is the last's: the first at or past `count`
+        // (another's where that one was let go of).
+        if let Some(write) = beside.writes.iter_mut().find(|write| write.count >= count) {
+            if write.id == id && write.part == usize::MAX {
+                write.part = end;
+            }
+        }
     }
 
     /// LOCAL (Atlas): the rectangles written through other imports after the count `written` by
-    /// command buffers other than `id` the scheduler planned all of ([`late_copy_in`]); one that
-    /// it has not, or one let go of, counted and left.
+    /// command buffers other than `id` in parts the scheduler planned ([`late_copy_in`]): the
+    /// tracker orders the copy after those, as Metal orders them before the batch. The others are
+    /// ordered after the batch by Metal too, and left, counted by why ([`ordered`]); one let go of
+    /// before it was looked at is not known ([`Fallback::LateBesideUnplanned`]).
     fn beside_since(&self, written: u64, id: u64, coherent: &Coherent) -> Vec<[u32; 4]> {
         if self.written.load(Ordering::Relaxed) == written {
             return Vec::new();
         }
         let beside = self.beside.lock().unwrap();
-        if beside.lost > written {
-            count(Fallback::LateBesideUnplanned);
-        }
+        let mut unknown = beside.lost > written;
+        let (mut held, mut uncommitted) = (false, false);
         let mut areas: Vec<[u32; 4]> = Vec::new();
-        for (count_at, by, area) in beside.writes.iter().copied() {
-            if count_at <= written || by == id {
+        for write in beside.writes.iter().copied() {
+            if write.count <= written || write.id == id {
                 continue;
             }
-            if by == 0 || !was_planned(by) {
-                count(Fallback::LateBesideUnplanned);
-                continue;
+            match ordered(write.id, write.part) {
+                Order::Before => {}
+                Order::Held => {
+                    held = true;
+                    continue;
+                }
+                Order::Uncommitted => {
+                    uncommitted = true;
+                    continue;
+                }
+                Order::Unknown => {
+                    unknown = true;
+                    continue;
+                }
             }
-            let area = area.unwrap_or_else(|| coherent.whole());
+            let area = write.area.unwrap_or_else(|| coherent.whole());
             if !areas.contains(&area) {
                 areas.push(area);
+            }
+        }
+        // One count of each per copy in.
+        for (left, why) in [
+            (held, Fallback::LateBesideHeld),
+            (uncommitted, Fallback::LateBesideUncommitted),
+            (unknown, Fallback::LateBesideUnplanned),
+        ] {
+            if left {
+                count(why);
             }
         }
         areas
