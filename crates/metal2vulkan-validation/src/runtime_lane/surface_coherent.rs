@@ -2148,11 +2148,12 @@ fn surface_coherent_a_late_batch_keeps_its_write_past_a_reader_planned_in_part()
         reader.wait_until_completed_for(SOON).unwrap();
         let after = shadow_coherent::fallback_counts();
         eprintln!(
-            "PARTLY sync/back/left/left_planned={}/{}/{}/{} busy={} risk {} (9,100)={:?} (9,200)={:?}",
+            "PARTLY sync/back/left/left_planned/owed={}/{}/{}/{}/{} busy={} risk {} (9,100)={:?} (9,200)={:?}",
             after.plan_syncs - before.plan_syncs,
             after.plan_copies_back - before.plan_copies_back,
             after.plan_left - before.plan_left,
             after.plan_left_planned - before.plan_left_planned,
+            after.plan_owed_copies_in - before.plan_owed_copies_in,
             after.late_copies_in_busy - before.late_copies_in_busy,
             shadow_coherent::report("partly").contains("\"overwrite_risk\":0"),
             case.read(9, 100),
@@ -2164,10 +2165,10 @@ fn surface_coherent_a_late_batch_keeps_its_write_past_a_reader_planned_in_part()
 }
 
 /// As above, the reader's work after the gate leaving the surface: no copy in after its wait
-/// takes the write, and the record lands its draw over it at its completion. A known gap, counted
-/// `plan_left_planned`; closing it needs each record's area by part.
+/// takes the write, and the record would land its draw over it at its completion; the writer's
+/// late batch keeps the record and owes its next batch the copy in
+/// (`shadow_lazy::owed_copies_in`).
 #[test]
-#[ignore = "known gap: plan_left_planned (ADOPT.md, known limits)"]
 fn surface_coherent_a_late_batch_keeps_its_write_past_a_reader_planned_in_part_elsewhere_after() {
     on_surface(true, |case| {
         let other_buffer = case.other_import();
@@ -2200,11 +2201,12 @@ fn surface_coherent_a_late_batch_keeps_its_write_past_a_reader_planned_in_part_e
         reader.wait_until_completed_for(SOON).unwrap();
         let after = shadow_coherent::fallback_counts();
         eprintln!(
-            "PARTLY-ELSEWHERE sync/back/left/left_planned={}/{}/{}/{} busy={} risk {} (9,100)={:?} (9,200)={:?}",
+            "PARTLY-ELSEWHERE sync/back/left/left_planned/owed={}/{}/{}/{}/{} busy={} risk {} (9,100)={:?} (9,200)={:?}",
             after.plan_syncs - before.plan_syncs,
             after.plan_copies_back - before.plan_copies_back,
             after.plan_left - before.plan_left,
             after.plan_left_planned - before.plan_left_planned,
+            after.plan_owed_copies_in - before.plan_owed_copies_in,
             after.late_copies_in_busy - before.late_copies_in_busy,
             shadow_coherent::report("partly").contains("\"overwrite_risk\":0"),
             case.read(9, 100),

@@ -698,7 +698,7 @@ pub(crate) fn before_late_batch<'a>(
         if lazy.own_thread() || !uses.iter().any(|used| lazy.meets(used)) {
             continue;
         }
-        let late = coherent.before_late_batch(id);
+        let late = coherent.before_late_batch(id, lazy.writes_of(id, &uses));
         let left = (lazy.pending.lock().unwrap().as_ref())
             .map(|left| (left.settled, left.copies.clone(), left.holds.clone()));
         if let Some((mark, _)) = late.flush {
@@ -716,12 +716,54 @@ pub(crate) fn before_late_batch<'a>(
                 }
             }
         }
-        // A record it leaves holds planned writes that land only at its completion: counted.
-        if !late.left_planned.is_empty() {
-            count(Fallback::PlanLeftPlanned);
-        }
     }
     before
+}
+
+/// LOCAL (Atlas): the copies in the batch of the command buffer `id` going now takes first, of
+/// each trapping surface a late batch's copy back kept a record of it for
+/// ([`Coherent::before_late_batch`]): what other command buffers wrote through other imports
+/// since, in parts the scheduler planned (path 4's `Lazy::beside_since`, `Coherent::taking_beside`).
+/// Its record's landing at completion then carries them. Under the scheduler's lock.
+pub(crate) fn owed_copies_in(id: u64) -> Vec<ShadowCopy> {
+    let mut list = Vec::new();
+    if !crate::shadow_coherent::owes_copies_in() {
+        return list;
+    }
+    for lazy in surfaces() {
+        let Some(coherent) = lazy.coherent() else {
+            continue;
+        };
+        let Some(since) = coherent.take_owed_in(id) else {
+            continue;
+        };
+        let held = (lazy.pending.lock().unwrap().as_ref()).map(|left| left.copies.clone());
+        let Some(Ok(copies)) = held.map(|held| held.downcast::<ShadowCopies>()) else {
+            count(Fallback::PlanLeftPlanned);
+            continue;
+        };
+        let beside = lazy.beside_since(since, id, coherent);
+        let areas = coherent.taking_beside(id, false, beside);
+        if areas.is_empty() {
+            continue;
+        }
+        count(Fallback::PlanOwedCopyIn);
+        let mut texels = 0;
+        for area in areas {
+            let copy = ShadowCopy {
+                copies: Arc::clone(&copies),
+                step: Step::Into,
+                kept: false,
+                area: Some(area),
+                cause: Some(CopyCause::Bounded),
+                moves: None,
+            };
+            texels += copy.texels_copied_in();
+            list.push(copy);
+        }
+        lazy.copied_in(CopyCause::Bounded, texels);
+    }
+    list
 }
 
 /// The copies back a command of the command buffer `id` needs before it, its uses `uses`: of what
@@ -1479,6 +1521,27 @@ impl Lazy {
         }
         beside.writes.push_back(BesideWrite { count, id, part: usize::MAX, area });
         true
+    }
+
+    /// LOCAL (Atlas): what the command buffer `id`, its uses `uses`, wrote of its bytes through
+    /// other imports, as [`Beside`] kept it.
+    fn writes_of(&self, id: u64, uses: &[&Use<ResourceKey>]) -> crate::shadow_coherent::Writes {
+        use crate::shadow_coherent::Writes;
+        if !uses.iter().any(|used| !used.write.is_empty() && self.meets(used)) {
+            return Writes::None;
+        }
+        let beside = self.beside.lock().unwrap();
+        match (beside.writes.iter()).filter(|write| write.id == id).map(|write| write.count).min() {
+            // A joined entry's count is its last write's: the one before it is past its first.
+            Some(count) => {
+                let before = (beside.writes.iter())
+                    .take_while(|write| write.count < count)
+                    .map(|write| write.count)
+                    .last();
+                Writes::Since(before.unwrap_or(beside.lost))
+            }
+            None => Writes::Unknown,
+        }
     }
 
     /// LOCAL (Atlas): the write that made `count` lies in its command buffer's parts before `end`.
