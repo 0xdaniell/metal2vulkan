@@ -1048,6 +1048,13 @@ impl CommandBufferShared {
         let handlers = (schedules && !state.submission.is_empty()) || forms;
         state.submitting = handlers;
         scheduler.tracker.apply(plan);
+        // LOCAL (Atlas): all of it is planned: a trapping surface's copy back planned from here
+        // is ordered after its writes (`shadow_coherent::Coherent::before_flush`).
+        if last && crate::shadow_lazy::active() {
+            if let Some(carry) = state.shadow_carry.as_ref() {
+                crate::shadow_lazy::planned(carry.id());
+            }
+        }
         held_moves.submitted();
         shared.counts.held_depths_released(held_moves.released);
         let several = shared.queues.len() > 1;
@@ -1208,7 +1215,9 @@ impl CommandBufferShared {
         }
         let id = carry.id();
         let copies: Vec<_> = (shadows.iter())
-            .flat_map(|(left, copies)| crate::shadow_lazy::late_copy_in(copies, id, *left))
+            .flat_map(|(left, written, copies)| {
+                crate::shadow_lazy::late_copy_in(copies, id, *left, *written)
+            })
             .collect();
         if copies.is_empty() {
             return Ok(());

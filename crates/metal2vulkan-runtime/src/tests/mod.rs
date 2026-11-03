@@ -245,6 +245,7 @@ mod shader_cache;
 mod shader_cache_off_thread;
 mod shader_cache_queue;
 mod shader_cache_time;
+mod coherent_late;
 mod shadow;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod shadow_carried_read;

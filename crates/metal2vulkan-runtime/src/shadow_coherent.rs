@@ -198,10 +198,28 @@ pub(crate) enum Fallback {
     /// Of those, the copies in made while another command buffer's write over the rectangle still
     /// ran, whose texels the copy may lose: the submission waits for nothing.
     LateCopyInBusy,
+    /// A GPU copy back (`shadow_lazy`'s `flush`) left a running record out of what it moved: its
+    /// command buffer had batches the scheduler had not planned yet (held for an event), which
+    /// the copy is not ordered after, so the record lands at its completion as ever
+    /// ([`Coherent::before_flush`]).
+    FlushHeldBack,
+    /// A held batch's copy in took a rectangle another command buffer wrote through another
+    /// import after the batch's encoder took the image's standing, ordered before the batch by
+    /// the tracker (`shadow_lazy::late_copy_in`).
+    LateBeside,
+    /// Such a write whose command buffer was not planned yet as the batch went: the copy leaves
+    /// it, as nothing orders it before the batch.
+    LateBesideUnplanned,
 }
 
-const FALLBACKS: usize = Fallback::LateCopyInBusy as usize + 1;
+const FALLBACKS: usize = Fallback::LateBesideUnplanned as usize + 1;
 static FALLBACK: [AtomicU64; FALLBACKS] = [const { AtomicU64::new(0) }; FALLBACKS];
+/// The late copies in's compares of snapshot pages, every surface's ([`Coherent::taking_late`]):
+/// how many, and their ns in all and at most. Under the scheduler's lock, so the VM's smoke check
+/// reads them ([`report`]'s first line).
+static LATE_COMPARES: AtomicU64 = AtomicU64::new(0);
+static LATE_COMPARE_NS: AtomicU64 = AtomicU64::new(0);
+static LATE_COMPARE_NS_MAX: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn count(what: Fallback) {
     FALLBACK[what as usize].fetch_add(1, Ordering::Relaxed);
@@ -260,6 +278,13 @@ pub struct CoherentFallbackCounts {
     pub late_copies_in: u64,
     /// Of those, the ones made while another command buffer's write over the rectangle ran.
     pub late_copies_in_busy: u64,
+    /// GPU copies back that left a running record out: its command buffer had batches unplanned.
+    pub flushes_held_back: u64,
+    /// Held batches' copies in of a rectangle another command buffer wrote through another
+    /// import after the standing was taken.
+    pub late_beside: u64,
+    /// Such writes left out: their command buffer was not planned as the batch went.
+    pub late_beside_unplanned: u64,
 }
 
 /// The counts of [`CoherentFallbackCounts`] so far.
@@ -287,6 +312,9 @@ pub fn fallback_counts() -> CoherentFallbackCounts {
         signals_behind_arm: read(Fallback::SignalBehindArm),
         late_copies_in: read(Fallback::LateCopyIn),
         late_copies_in_busy: read(Fallback::LateCopyInBusy),
+        flushes_held_back: read(Fallback::FlushHeldBack),
+        late_beside: read(Fallback::LateBeside),
+        late_beside_unplanned: read(Fallback::LateBesideUnplanned),
     }
 }
 
@@ -487,6 +515,17 @@ struct Counts {
     probes: AtomicU64,
     overwrite_risk: AtomicU64,
     sync_errors: AtomicU64,
+    /// Held batches' copies in of what the CPU wrote ([`Coherent::taking_late`]), and of those
+    /// the ones counted busy.
+    late_copies: AtomicU64,
+    late_busy: AtomicU64,
+    /// Of the late copies in, the ones that compared the open pages with their snapshots under
+    /// the scheduler's lock, and what the compares took, in all and at most.
+    late_compares: AtomicU64,
+    late_compare_ns: AtomicU64,
+    late_compare_ns_max: AtomicU64,
+    /// Rectangles held batches copied in that other imports wrote ([`Coherent::taking_beside`]).
+    late_beside: AtomicU64,
 }
 
 #[derive(Default)]
@@ -1197,7 +1236,15 @@ impl Coherent {
             self.sync_done(&mut state, SyncBy::CopyIn);
             let list: Vec<u64> = state.snapshots.keys().copied().collect();
             let came = pages().map(|mark| mark.hold(&list, true)).unwrap_or_default();
+            let comparing = Instant::now();
             let (changed, whole) = self.changed(&state, area);
+            let ns = comparing.elapsed().as_nanos() as u64;
+            self.counts.late_compares.fetch_add(1, Ordering::Relaxed);
+            self.counts.late_compare_ns.fetch_add(ns, Ordering::Relaxed);
+            self.counts.late_compare_ns_max.fetch_max(ns, Ordering::Relaxed);
+            LATE_COMPARES.fetch_add(1, Ordering::Relaxed);
+            LATE_COMPARE_NS.fetch_add(ns, Ordering::Relaxed);
+            LATE_COMPARE_NS_MAX.fetch_max(ns, Ordering::Relaxed);
             rects = changed;
             busy |= whole && ahead(&state, &rects);
             state.guest = None;
@@ -1212,12 +1259,73 @@ impl Coherent {
         }
         if busy {
             self.counts.overwrite_risk.fetch_add(1, Ordering::Relaxed);
+            self.counts.late_busy.fetch_add(1, Ordering::Relaxed);
             count(Fallback::LateCopyInBusy);
         }
         if !rects.is_empty() {
+            self.counts.late_copies.fetch_add(1, Ordering::Relaxed);
             count(Fallback::LateCopyIn);
         }
         rects
+    }
+
+    /// LOCAL (Atlas): the rectangle of the surface's bytes `[from, to)`, counted from its first
+    /// texel: its rows, or the texels of one row. `None` where it holds no texel.
+    pub(crate) fn area_of_bytes(&self, from: u64, to: u64) -> Option<[u32; 4]> {
+        let Layout { row, texel, width, height, .. } = self.layout;
+        if row == 0 || texel == 0 || to <= from {
+            return None;
+        }
+        let (y0, y1) = ((from / row) as u32, (to.div_ceil(row) as u32).min(height));
+        if y0 >= y1 {
+            return None;
+        }
+        let area = match y1 - y0 {
+            1 => {
+                let start = from - u64::from(y0) * row;
+                let end = to - u64::from(y0) * row;
+                let x0 = ((start / texel) as u32).min(width);
+                let x1 = (end.div_ceil(texel) as u32).min(width);
+                [x0, y0, x1, y1]
+            }
+            _ => [0, y0, width, y1],
+        };
+        (area[0] < area[2]).then_some(area)
+    }
+
+    /// Every texel of the surface.
+    pub(crate) fn whole(&self) -> [u32; 4] {
+        self.layout.whole()
+    }
+
+    /// LOCAL (Atlas): a held batch of the command buffer `id` is about to copy in `areas`, which
+    /// other command buffers wrote through another import of the bytes after its encoder took
+    /// the image's standing, planned before it, so the tracker orders the copy after them
+    /// (`shadow_lazy::late_copy_in`). What is done goes to the pages first. A record still open
+    /// or running over them (another command buffer's, or this one's where it left writes ahead
+    /// before the wait, `left`) holds texels the pages may lack: counted busy, as in
+    /// [`taking_late`](Self::taking_late). `areas` as they go, none where the surface no longer
+    /// traps.
+    pub(crate) fn taking_beside(&self, id: u64, left: bool, areas: Vec<[u32; 4]>) -> Vec<[u32; 4]> {
+        let mut state = self.lock();
+        if !state.tracked || state.closed || areas.is_empty() {
+            return Vec::new();
+        }
+        self.sync_done(&mut state, SyncBy::CopyIn);
+        let busy = (state.open.iter().chain(&state.running))
+            .filter(|record| left || record.id != id)
+            .filter(|record| record.seq == 0 || record.seq > state.flushed_to || record.id == id)
+            .any(|record| areas.iter().any(|area| meet(record.area, *area)));
+        if busy {
+            self.counts.overwrite_risk.fetch_add(1, Ordering::Relaxed);
+            self.counts.late_busy.fetch_add(1, Ordering::Relaxed);
+            count(Fallback::LateCopyInBusy);
+        }
+        self.counts.late_beside.fetch_add(areas.len() as u64, Ordering::Relaxed);
+        for _ in &areas {
+            count(Fallback::LateBeside);
+        }
+        areas
     }
 
     /// The rectangles of `area`'s texels the guest changed against its open pages' snapshots,
@@ -1324,7 +1432,15 @@ impl Coherent {
     /// A GPU copy back of what ran is about to record: everything done went on the CPU, and what
     /// is still running goes by the copy, up to the sequence given. `None` where nothing runs. The
     /// lock is not held while it records.
-    pub(crate) fn before_flush(&self, by: SyncBy) -> Option<u64> {
+    ///
+    /// LOCAL (Atlas): `Some((mark, through))`: `mark` names the copy in flight, and the copy moves
+    /// the records up to `through` alone. A record whose command buffer still has a batch the
+    /// scheduler has not planned (one held for an event, `shadow_lazy::planned`) is not covered,
+    /// nor is any after it: the tracker orders the copy after what was planned before it, so the
+    /// held batch runs after the copy, and that record lands at its completion as ever. Before,
+    /// the copy covered it, its completion then armed nothing, and its writes never reached the
+    /// pages (lane `surface_coherent_a_standing_after_a_wait_keeps_a_later_buffer_write_before_the_signal`).
+    pub(crate) fn before_flush(&self, by: SyncBy) -> Option<(u64, u64)> {
         let mut state = self.lock();
         self.sync_done(&mut state, by);
         if state.running.is_empty() {
@@ -1342,9 +1458,16 @@ impl Coherent {
                 self.counts.overwrite_risk.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let through = state.seq;
-        state.flushing = through;
-        Some(through)
+        let held = (state.running.iter())
+            .filter(|record| super::shadow_lazy::unplanned(record.id))
+            .map(|record| record.seq)
+            .min();
+        if held.is_some() {
+            count(Fallback::FlushHeldBack);
+        }
+        let mark = state.seq;
+        state.flushing = mark;
+        Some((mark, held.map_or(mark, |seq| seq - 1)))
     }
 
     /// The copy back of everything up to `through`, of `bytes`, recorded and committed.
@@ -1360,10 +1483,11 @@ impl Coherent {
         self.moved.notify_all();
     }
 
-    /// That copy back completed.
-    pub(crate) fn flushed(&self, through: u64) {
+    /// That copy back, `mark` of [`before_flush`](Self::before_flush), completed: the records up
+    /// to `through` are in the pages.
+    pub(crate) fn flushed(&self, mark: u64, through: u64) {
         let mut state = self.lock();
-        if state.flushing == through {
+        if state.flushing == mark {
             state.flushing = 0;
         }
         state.flushed_to = state.flushed_to.max(through);
@@ -1514,7 +1638,9 @@ impl Coherent {
              \"trap_ns\":{},\"trap_ns_max\":{},\"resumes\":{},\"arm_ns\":{},\"arms\":{},\
              \"hold_ns\":{},\"demotions\":{},\"eager_frames\":{},\"merges\":{},\"came\":{},\
              \"probes\":{},\"flushes\":{},\"flushed_bytes\":{},\"copy_ins\":{},\"copy_in_bytes\":{},\
-             \"overwrite_risk\":{},\"sync_errors\":{},\"pending_done\":{},\"open_pages\":{},\
+             \"overwrite_risk\":{},\"sync_errors\":{},\"late_copies\":{},\"late_busy\":{},\
+             \"late_compares\":{},\"late_compare_ns\":{},\"late_compare_ns_max\":{},\
+             \"late_beside\":{},\"pending_done\":{},\"open_pages\":{},\
              \"per_present_ns\":{{\"detect\":{detect:.0},\"sync\":{sync:.0},\"fetch\":{fetch:.0},\
              \"total\":{total:.0},\"eager_would\":{eager:.0}}},\"pays\":{}}}\n",
             self.layout.first_page(),
@@ -1556,6 +1682,12 @@ impl Coherent {
             read(&c.copy_in_bytes),
             read(&c.overwrite_risk),
             read(&c.sync_errors),
+            read(&c.late_copies),
+            read(&c.late_busy),
+            read(&c.late_compares),
+            read(&c.late_compare_ns),
+            read(&c.late_compare_ns_max),
+            read(&c.late_beside),
             state.done.len(),
             state.snapshots.len(),
             read(&c.spent_ns) < read(&c.saved_ns),
@@ -1688,9 +1820,56 @@ pub(crate) fn unarmed() -> bool {
 
 /// One line a surface: what [`Coherent::line`] says, under `label`. A surface that went comes once.
 pub fn report(label: &str) -> String {
-    let mut lines: String = std::mem::take(&mut *ended().lock().unwrap_or_else(|e| e.into_inner())).concat();
-    for surface in tracked() {
+    let ended: String = std::mem::take(&mut *ended().lock().unwrap_or_else(|e| e.into_inner())).concat();
+    let surfaces = tracked();
+    let mut lines = String::new();
+    // The process's counts first, where any surface traps or went: a surface's line stays last.
+    if !ended.is_empty() || !surfaces.is_empty() {
+        lines.push_str(&process_line(label));
+    }
+    lines.push_str(&ended);
+    for surface in surfaces {
         lines.push_str(&surface.line(label, &surface.lock()));
     }
     lines
+}
+
+/// [`report`]'s line of the process's counts: [`fallback_counts`]' silent fallbacks, and the
+/// late copies in's compares (count, ns in all, ns at most).
+fn process_line(label: &str) -> String {
+    let c = fallback_counts();
+    let read = |count: &AtomicU64| count.load(Ordering::Relaxed);
+    format!(
+        "{{\"process\":\"{label}\",\"late_copies_in\":{},\"late_copies_in_busy\":{},\
+         \"late_compares\":{},\"late_compare_ns\":{},\"late_compare_ns_max\":{},\
+         \"late_beside\":{},\"late_beside_unplanned\":{},\"flushes_held_back\":{},\
+         \"signals_behind_arm\":{},\"met_untracked\":{},\"flush_nothing_left\":{},\
+         \"host_reads\":{},\"host_reads_synced\":{},\"host_writes\":{},\"host_writes_opened\":{},\
+         \"demotions\":{},\"closed_by_overlap\":{},\"closed_by_marks\":{},\"retired_dead\":{},\
+         \"orphan_faults\":{},\"defer_refused_closed\":{},\"defer_refused_eager\":{},\
+         \"defer_refused_wrote\":{}}}\n",
+        c.late_copies_in,
+        c.late_copies_in_busy,
+        read(&LATE_COMPARES),
+        read(&LATE_COMPARE_NS),
+        read(&LATE_COMPARE_NS_MAX),
+        c.late_beside,
+        c.late_beside_unplanned,
+        c.flushes_held_back,
+        c.signals_behind_arm,
+        c.met_untracked,
+        c.flush_nothing_left,
+        c.host_reads,
+        c.host_reads_synced,
+        c.host_writes,
+        c.host_writes_opened,
+        c.demotions,
+        c.closed_by_overlap,
+        c.closed_by_marks,
+        c.retired_dead,
+        c.orphan_faults,
+        c.defer_refused_closed,
+        c.defer_refused_eager,
+        c.defer_refused_wrote,
+    )
 }

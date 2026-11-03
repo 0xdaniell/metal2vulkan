@@ -187,6 +187,45 @@ fn committed_ids() -> &'static Mutex<VecDeque<u64>> {
     IDS.get_or_init(Mutex::default)
 }
 
+/// LOCAL (Atlas): the command buffers committed whose last batch the scheduler has not planned
+/// yet ([`planned`]), and the last [`PLANNED_KEPT`] that it planned.
+#[derive(Default)]
+struct Plans {
+    unplanned: HashSet<u64>,
+    planned: VecDeque<u64>,
+}
+
+/// The planned command buffers remembered: an older one counts as not planned ([`was_planned`]).
+const PLANNED_KEPT: usize = 4096;
+
+fn plans() -> &'static Mutex<Plans> {
+    static PLANS: OnceLock<Mutex<Plans>> = OnceLock::new();
+    PLANS.get_or_init(Mutex::default)
+}
+
+/// LOCAL (Atlas): the scheduler planned the last batch of the command buffer of identity `id`
+/// (`command_buffer/submit.rs`): a copy back planned after this is ordered after all of its work.
+/// Under the scheduler's lock, one short lock of its own.
+pub(crate) fn planned(id: u64) {
+    let mut plans = plans().lock().unwrap();
+    if plans.unplanned.remove(&id) {
+        if plans.planned.len() == PLANNED_KEPT {
+            plans.planned.pop_front();
+        }
+        plans.planned.push_back(id);
+    }
+}
+
+/// Whether the command buffer `id` was committed and has a batch the scheduler has not planned.
+pub(crate) fn unplanned(id: u64) -> bool {
+    plans().lock().unwrap().unplanned.contains(&id)
+}
+
+/// Whether the scheduler planned all of the command buffer `id`, lately.
+fn was_planned(id: u64) -> bool {
+    plans().lock().unwrap().planned.contains(&id)
+}
+
 /// Whether a texture over host pages of `width` and `texels` stays a shadow to render lazily
 /// (`host_rt.rs`): `surface_lazy_min_width` (default none) keeps a narrow surface, a Simulator's
 /// portrait display among them, out, as it is made and whatever is presented later.
@@ -334,6 +373,9 @@ pub(crate) fn display_image(bytes: &Range<usize>) -> Option<Hold> {
 
 /// A command buffer completed, before its handlers: its writes in images trap from here.
 pub(crate) fn completing(id: u64) {
+    if ANY.load(Ordering::Relaxed) {
+        planned(id);
+    }
     if !crate::shadow_coherent::surfaces_tracked() {
         return;
     }
@@ -356,12 +398,23 @@ pub(crate) fn committed(id: u64) {
         ids.pop_front();
     }
     ids.push_back(id);
+    drop(ids);
+    // Before its commit hands its batches to the scheduler: none is planned yet.
+    let mut plans = plans().lock().unwrap();
+    // A command buffer whose batches never reach the scheduler (a commit refused) stays here:
+    // bounded, the oldest is lost first, which counts it planned.
+    if plans.unplanned.len() >= PLANNED_KEPT {
+        plans.unplanned.clear();
+    }
+    plans.unplanned.insert(id);
 }
 
-/// Note a recorded command with `uses` (the host memory's among them): each of its writes of a
-/// surface's truth drops that surface's standing. A surface's own copy back counts too: its
-/// encoder's end reads the count after it ([`Lazy::stand`]).
-pub(super) fn note_writes(uses: &[Use<ResourceKey>]) {
+/// Note a recorded command with `uses` (the host memory's among them) of the command buffer `id`
+/// (`shadow::ShadowCarry::id`): each of its writes of a surface's truth drops that surface's
+/// standing. A surface's own copy back counts too: its encoder's end reads the count after it
+/// ([`Lazy::stand`]). LOCAL (Atlas): a trapping surface keeps each, for a held batch whose
+/// encoder took its standing before ([`Beside`], [`late_copy_in`]).
+pub(super) fn note_writes(uses: &[Use<ResourceKey>], id: u64) {
     if !ANY.load(Ordering::Relaxed) {
         return;
     }
@@ -369,7 +422,8 @@ pub(super) fn note_writes(uses: &[Use<ResourceKey>]) {
     for used in uses.iter().filter(|used| !used.write.is_empty()) {
         for lazy in all.iter().filter_map(Weak::upgrade) {
             if lazy.meets(used) && !lazy.own_thread() {
-                lazy.written.fetch_add(1, Ordering::Relaxed);
+                let count = lazy.written.fetch_add(1, Ordering::Relaxed) + 1;
+                lazy.note_beside(count, id, used);
             }
         }
     }
@@ -378,11 +432,11 @@ pub(super) fn note_writes(uses: &[Use<ResourceKey>]) {
 /// Note a copy back recorded past [`note_writes`]: a command of an unordered encoder. A standing of
 /// another texture's image over the bytes must drop with it, which `surface_lazy` alone leaves to
 /// the next resync: the new switches close that.
-pub(crate) fn note_copy_back(uses: &[Use<ResourceKey>]) {
+pub(crate) fn note_copy_back(uses: &[Use<ResourceKey>], id: u64) {
     if ANY.load(Ordering::Relaxed)
         && (crate::live::on(SCOPED, false) || crate::live::on(PRESENT, false))
     {
-        note_writes(uses);
+        note_writes(uses, id);
     }
 }
 
@@ -517,14 +571,29 @@ pub(crate) fn signalled_by<M>(id: u64) -> Option<Vec<(Arc<Lazy>, ShadowCopy<M>, 
 /// ([`Coherent::taking_late`](super::shadow_coherent)). None where it wrote nothing, or the
 /// surface no longer traps.
 /// `left`: an earlier encoder of it left writes ahead in the image before the wait.
-pub(crate) fn late_copy_in(copies: &Arc<ShadowCopies>, id: u64, left: bool) -> Vec<ShadowCopy> {
+///
+/// LOCAL (Atlas), the fourth path: with them, what other command buffers wrote of the bytes
+/// through another import (a buffer over the pages, another texture's copy back) after the
+/// encoder took the standing (`written`, [`Lazy::written`] then), where the scheduler planned
+/// that command buffer before this batch: the tracker orders the copy after its write, as Metal
+/// orders it before the batch through the event the batch waited for. A write not planned yet is
+/// ordered after the batch, and left (counted, [`Fallback::LateBesideUnplanned`]).
+pub(crate) fn late_copy_in(
+    copies: &Arc<ShadowCopies>,
+    id: u64,
+    left: bool,
+    written: u64,
+) -> Vec<ShadowCopy> {
     let Some(lazy) = copies.lazy.as_ref() else {
         return Vec::new();
     };
     let Some(coherent) = lazy.coherent() else {
         return Vec::new();
     };
-    let list: Vec<ShadowCopy> = (coherent.taking_late(id, left, copies.cuts()).into_iter())
+    let mut areas = coherent.taking_late(id, left, copies.cuts());
+    let beside = lazy.beside_since(written, id, coherent);
+    areas.extend(coherent.taking_beside(id, left, beside));
+    let list: Vec<ShadowCopy> = (areas.into_iter())
         .map(|area| ShadowCopy {
             copies: Arc::clone(copies),
             step: Step::Into,
@@ -783,10 +852,26 @@ pub fn ahead_counts() -> AheadCounts {
     }
 }
 
+/// LOCAL (Atlas): the writes of a trapping surface's bytes through another import, by the
+/// [`Lazy::written`] count each made, for a held batch's copy in (`late_copy_in`): the last
+/// [`BESIDE_KEPT`], each with its command buffer's identity (0: not known) and rectangle (`None`:
+/// every texel), and the count the last one let go reached.
+#[derive(Default)]
+struct Beside {
+    writes: VecDeque<(u64, u64, Option<[u32; 4]>)>,
+    lost: u64,
+}
+
+const BESIDE_KEPT: usize = 32;
+
 /// One surface's standing.
 pub(crate) struct Lazy {
     truth: OnceLock<(ResourceKey, Option<ResourceKey>, UseRange)>,
     written: AtomicU64,
+    /// LOCAL (Atlas): [`Beside`], of a trapping surface.
+    beside: Mutex<Beside>,
+    /// LOCAL (Atlas): [`Lazy::written`] as the last standing taken found it.
+    taken_written: AtomicU64,
     stood: Mutex<Option<Stood>>,
     resynced: Mutex<Instant>,
     /// The [`Device`] its queue comes from.
@@ -831,6 +916,8 @@ impl Lazy {
             Arc::new(Lazy {
                 truth: OnceLock::new(),
                 written: AtomicU64::new(0),
+                beside: Mutex::default(),
+                taken_written: AtomicU64::new(0),
                 stood: Mutex::new(None),
                 resynced: Mutex::new(Instant::now()),
                 device: Arc::new(device.clone()),
@@ -1094,9 +1181,9 @@ impl Lazy {
             let mut encoder = command_buffer.blit_command_encoder().ok()?;
             encoder.surface_copy_back(&copy, holds);
             encoder.end_encoding().ok()?;
-            if let (Some(coherent), Some(through)) = (&coherent, through) {
+            if let (Some(coherent), Some((mark, through))) = (&coherent, through) {
                 let done = coherent.clone();
-                let handler = Box::new(move |_: &CommandBuffer| done.flushed(through));
+                let handler = Box::new(move |_: &CommandBuffer| done.flushed(mark, through));
                 command_buffer.add_completed_handler(handler).ok()?;
             }
             command_buffer.commit().ok()?;
@@ -1231,6 +1318,63 @@ impl Lazy {
         }
     }
 
+    /// LOCAL (Atlas): a write `used` of its bytes through another import by the command buffer
+    /// `id` made the [`Lazy::written`] count `count` ([`Beside`]): kept where it traps.
+    fn note_beside(&self, count: u64, id: u64, used: &Use<ResourceKey>) {
+        let Some(coherent) = self.coherent() else {
+            return;
+        };
+        let area = match (self.truth.get(), &used.range) {
+            (Some((_, _, UseRange::Bytes(truth))), UseRange::Bytes(bytes)) => {
+                let from = bytes.start.max(truth.start) - truth.start;
+                let to = bytes.end.min(truth.end).saturating_sub(truth.start);
+                coherent.area_of_bytes(from, to)
+            }
+            _ => None,
+        };
+        let mut beside = self.beside.lock().unwrap();
+        if beside.writes.len() == BESIDE_KEPT {
+            if let Some((count, _, _)) = beside.writes.pop_front() {
+                beside.lost = beside.lost.max(count);
+            }
+        }
+        beside.writes.push_back((count, id, area));
+    }
+
+    /// LOCAL (Atlas): the rectangles written through other imports after the count `written` by
+    /// command buffers other than `id` the scheduler planned all of ([`late_copy_in`]); one that
+    /// it has not, or one let go of, counted and left.
+    fn beside_since(&self, written: u64, id: u64, coherent: &Coherent) -> Vec<[u32; 4]> {
+        if self.written.load(Ordering::Relaxed) == written {
+            return Vec::new();
+        }
+        let beside = self.beside.lock().unwrap();
+        if beside.lost > written {
+            count(Fallback::LateBesideUnplanned);
+        }
+        let mut areas: Vec<[u32; 4]> = Vec::new();
+        for (count_at, by, area) in beside.writes.iter().copied() {
+            if count_at <= written || by == id {
+                continue;
+            }
+            if by == 0 || !was_planned(by) {
+                count(Fallback::LateBesideUnplanned);
+                continue;
+            }
+            let area = area.unwrap_or_else(|| coherent.whole());
+            if !areas.contains(&area) {
+                areas.push(area);
+            }
+        }
+        areas
+    }
+
+    /// LOCAL (Atlas): [`Lazy::written`] as the last standing taken found it, for its note
+    /// (`shadow::LateCopies`).
+    pub(super) fn taken_written(&self) -> u64 {
+        self.taken_written.load(Ordering::Relaxed)
+    }
+
     /// Whether its standing is one an encoder of the command buffer `id` left.
     fn stood_by(&self, id: u64) -> bool {
         (*self.stood.lock().unwrap()).is_some_and(|stood| stood.id == id)
@@ -1286,6 +1430,7 @@ impl Lazy {
                 return None;
             }
         }
+        self.taken_written.store(stood.written, Ordering::Relaxed);
         TAKEN.fetch_add(1, Ordering::Relaxed);
         self.taken.fetch_add(1, Ordering::Relaxed);
         Some((stood.held, stood.stale))

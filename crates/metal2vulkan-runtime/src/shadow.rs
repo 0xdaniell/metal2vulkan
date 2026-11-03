@@ -2202,6 +2202,12 @@ impl<M> ShadowSync<M> {
         self.entries.is_empty()
     }
 
+    /// LOCAL (Atlas): the identity of the command buffer the encoder records for
+    /// ([`ShadowCarry::id`]).
+    pub(super) fn carry_id(&self) -> u64 {
+        self.carry.id
+    }
+
     /// Carry no texture's image on, and let every texture the encoder met go: the encoder's
     /// commands from here on read another writer's bytes, which each texture copies in again to
     /// hold, and its later encoders take none of the images this one leaves (`ShadowCarry`).
@@ -2219,7 +2225,7 @@ impl<M> ShadowSync<M> {
     /// writes nothing else here would see.
     pub(super) fn wrote(&mut self, uses: &[Use<ResourceKey>]) {
         // LOCAL (Atlas): any surface's, whatever this encoder uses (`shadow_lazy.rs`).
-        super::shadow_lazy::note_writes(uses);
+        super::shadow_lazy::note_writes(uses, self.carry.id);
         if self.carry.entries.is_empty() {
             return;
         }
@@ -2340,9 +2346,10 @@ pub(super) struct LateCopies {
     /// The command buffer's part (`command_buffer::State::recorded`) the last wait for a shared
     /// event holds back: the work encoded from here on waits for it.
     since: Option<usize>,
-    /// Each surface noted, with the part of the wait it was noted after, and whether an earlier
-    /// encoder of the command buffer had left writes ahead in its image then.
-    shadows: Vec<(usize, bool, Arc<ShadowCopies>)>,
+    /// Each surface noted, with the part of the wait it was noted after, whether an earlier
+    /// encoder of the command buffer had left writes ahead in its image then, and the count of
+    /// writes of its bytes its standing was taken at (`shadow_lazy::Lazy::taken_written`).
+    shadows: Vec<(usize, bool, u64, Arc<ShadowCopies>)>,
 }
 
 impl Default for ShadowCarry {
@@ -2416,15 +2423,15 @@ impl ShadowCarry {
         &mut self,
         end: usize,
         met: impl Fn(&ShadowCopies) -> bool,
-    ) -> Vec<(bool, Arc<ShadowCopies>)> {
+    ) -> Vec<(bool, u64, Arc<ShadowCopies>)> {
         if self.late.shadows.is_empty() {
             return Vec::new();
         }
         let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.late.shadows)
             .into_iter()
-            .partition(|(from, _, copies)| *from < end && met(copies));
+            .partition(|(from, _, _, copies)| *from < end && met(copies));
         self.late.shadows = kept;
-        taken.into_iter().map(|(_, left, copies)| (left, copies)).collect()
+        taken.into_iter().map(|(_, left, written, copies)| (left, written, copies)).collect()
     }
 }
 
@@ -2476,12 +2483,12 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
                 if let (Some(_), Some(lazy), Some(since)) = (&lazily, &copies.lazy, self.carry.late.since) {
                     let late = &mut self.carry.late.shadows;
                     if lazy.whole_image()
-                        && !(late.iter()).any(|(from, _, known)| {
+                        && !(late.iter()).any(|(from, _, _, known)| {
                             *from == since && known.shadow_key == copies.shadow_key
                         })
                     {
                         let left = lazy.left_open_by(self.carry.id);
-                        late.push((since, left, Arc::clone(copies)));
+                        late.push((since, left, lazy.taken_written(), Arc::clone(copies)));
                     }
                 }
                 let only_read = lazily.is_some() && (copies.lazy.as_ref())
