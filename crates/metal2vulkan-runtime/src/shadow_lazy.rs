@@ -93,7 +93,7 @@ use super::device::Device;
 use super::queue::CommandQueue;
 use super::resource::ResourceKey;
 use super::shadow::{bounding, CopyCause, ShadowCopies, ShadowCopy, Step};
-use super::shadow_coherent::{Coherent, Layout, Reader, SyncBy};
+use super::shadow_coherent::{count, Coherent, Fallback, Layout, Reader, SyncBy};
 use super::tracker::{Summary, Use, UseRange};
 use crate::exit_guard;
 use std::any::Any;
@@ -392,24 +392,40 @@ pub(crate) fn ahead() -> bool {
 }
 
 /// The surfaces to copy back before the commit of a command buffer whose encoders' uses are
-/// `summaries`: each that committed writes of lie ahead and that it uses the bytes of (the module
-/// docs). A copy in is such a use, so its command buffer's own writes wait for its commit.
-pub(crate) fn met_by(summaries: &[&Summary<ResourceKey>]) -> Vec<Arc<Lazy>> {
+/// `summaries`, its buffers lying over the host bytes `bytes`: each that committed writes of lie
+/// ahead and that it uses the bytes of (the module docs). A copy in is such a use, so its command
+/// buffer's own writes wait for its commit. The bytes find a reader on another device, whose keys
+/// are its own.
+pub(crate) fn met_by(summaries: &[&Summary<ResourceKey>], bytes: &[Range<usize>]) -> Vec<Arc<Lazy>> {
     let mut met = Vec::new();
     // Most surfaces stay ahead for good where the pages trap: their keys rule most of them out.
     let keys: HashSet<ResourceKey> = (summaries.iter())
-        .flat_map(|s| s.all_uses().iter().map(|used| used.key))
+        .flat_map(|s| s.lazy_uses().map(|used| used.key))
         .collect();
     for lazy in surfaces() {
-        if !lazy.truth.get().is_some_and(|(key, alias, _)| {
+        let keyed = lazy.truth.get().is_some_and(|(key, alias, _)| {
             keys.contains(key) || alias.is_some_and(|alias| keys.contains(&alias))
-        }) {
+        });
+        let over = || bytes.iter().any(|bytes| lazy.over(bytes));
+        if !keyed && !over() {
             continue;
         }
         let settled = (lazy.pending.lock().unwrap().as_ref())
             .is_some_and(|left| left.settled.is_some());
-        let used = || (summaries.iter()).any(|s| s.all_uses().iter().any(|u| lazy.meets(u)));
+        if !keyed {
+            if settled && !lazy.own_thread() {
+                met.push(lazy);
+            }
+            continue;
+        }
+        // An untracked use counts: the tracker orders nothing by it, but its reads are the
+        // pages' all the same, and a trapping surface has no clock to bring them later.
+        let used = || (summaries.iter()).any(|s| s.lazy_uses().any(|u| lazy.meets(u)));
         if settled && !lazy.own_thread() && used() {
+            let tracked = || (summaries.iter()).any(|s| s.all_uses().iter().any(|u| lazy.meets(u)));
+            if !tracked() {
+                count(Fallback::MetUntracked);
+            }
             met.push(lazy);
         }
     }
@@ -467,6 +483,32 @@ pub(crate) fn deferred_by(id: u64) -> Vec<(Arc<Lazy>, ShadowCopy, Vec<Hold>)> {
         left.push((lazy, copy, holds));
     }
     left
+}
+
+/// What the command buffer `id`'s encoders left ahead, for a copy back before it signals a shared
+/// event, whose CPU waiter reads the pages once it is signalled: `None` where they left nothing.
+/// A surface that does not trap copies back as the copies' encoder opens ([`deferred_by`]); one
+/// that traps keeps its record, which the copy repeats, so its pages trap again at completion.
+pub(crate) fn signalled_by<M>(id: u64) -> Option<Vec<(Arc<Lazy>, ShadowCopy<M>, Vec<Hold>)>> {
+    let mut copies = Vec::new();
+    let mut any = false;
+    for lazy in surfaces() {
+        let pending = lazy.pending.lock().unwrap();
+        let Some(ahead) = pending.as_ref() else {
+            continue;
+        };
+        let Some((_, area)) = ahead.open.iter().find(|(open, _)| *open == id) else {
+            continue;
+        };
+        any = true;
+        if lazy.coherent().is_some() {
+            let copy = copy_back_of(ahead.copies.clone(), *area);
+            let holds = ahead.holds.clone();
+            drop(pending);
+            copies.push((lazy, copy, holds));
+        }
+    }
+    any.then_some(copies)
 }
 
 /// The copies back a command of the command buffer `id` needs before it, its uses `uses`: of what
@@ -888,6 +930,7 @@ impl Lazy {
             && (!crate::live::on(PRESENT, false)
                 || !(self.displayed.load(Ordering::Relaxed) || crate::live::on(PRESENT_ALL, false)))
         {
+            count(Fallback::LazyDeferNotPresent);
             return false;
         }
         // What it leaves ahead only hooks that find it can bring back, standing or not.
@@ -895,18 +938,22 @@ impl Lazy {
         // Another texture's image over these pages learns of a write through the copy back.
         if self.beside_another() {
             SHARED.fetch_add(1, Ordering::Relaxed);
+            count(Fallback::LazyDeferBeside);
             return false;
         }
         let Some(holds) = self.keeps.get() else {
+            count(Fallback::LazyDeferKeepsGone);
             return false;
         };
         let holds: Option<Vec<Hold>> = holds.iter().map(Weak::upgrade).collect();
         let Some(holds) = holds else {
+            count(Fallback::LazyDeferKeepsGone);
             return false;
         };
         if self.queue.get().is_none() {
             let device = self.device.downcast_ref::<Device>();
             let Some(queue) = device.and_then(|d| d.new_command_queue().ok()) else {
+                count(Fallback::LazyDeferNoQueue);
                 return false;
             };
             let _ = self.queue.set(Arc::new(queue));
@@ -982,10 +1029,17 @@ impl Lazy {
             Some(coherent) => Some(coherent.before_flush(by)?),
             None => None,
         };
-        let (area, copies, holds) = {
-            let pending = self.pending.lock().unwrap();
-            let left = pending.as_ref()?;
-            (left.settled, left.copies.clone(), left.holds.clone())
+        let left = (self.pending.lock().unwrap().as_ref())
+            .map(|left| (left.settled, left.copies.clone(), left.holds.clone()));
+        // What ran may have completed and been synced since `before_flush` marked the copy in
+        // flight: the mark must go with it, or the surface's unmap answers busy for good and every
+        // wait for a settled surface runs to its bound.
+        let Some((area, copies, holds)) = left else {
+            if let Some(coherent) = &coherent {
+                count(Fallback::FlushNothingLeft);
+                coherent.flush_failed();
+            }
+            return None;
         };
         // The image's: `Pending`'s and this one, where neither texture nor command holds it. A
         // trapping surface's pages stay the guest's until its unmap, whatever texture went.

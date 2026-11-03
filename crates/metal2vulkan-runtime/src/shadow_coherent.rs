@@ -117,9 +117,11 @@ const LEDGER_SPAN: Duration = Duration::from_secs(1);
 /// What marks a surface's pages. Addresses are the surface's own mapping's, whole pages, ascending,
 /// one surface to a call; each call comes under the surface's lock, which [`fault`] takes.
 pub trait Pages: Send + Sync {
-    /// Every page held from now on: whether it can be, this surface.
+    /// The pages of `[start, start + len)` held from now on, as one range of their own: whether
+    /// they can be. Pages of the same mapping outside it stay unmarked (a plane beside, the
+    /// allocation's tail past the rows), and a range over one tracked already is refused.
     fn track(&self, start: u64, len: u64) -> bool;
-    /// Every marker off the surface around `start`.
+    /// Every marker off the range [`track`](Self::track) gave that holds `start`; nothing else.
     fn untrack(&self, start: u64);
     /// Held pages armed: the next access traps. Others stay. The pages a CPU reached as their
     /// markers moved come back, still held, and they may hold a write: the caller has them.
@@ -141,6 +143,124 @@ pub trait Pages: Send + Sync {
 }
 
 static PAGES: RwLock<Option<Arc<dyn Pages>>> = RwLock::new(None);
+
+/// A silent fallback or a host access the surfaces' traps answer, counted process-wide
+/// ([`fallback_counts`]): a run counts each, where nothing else says it happened.
+#[derive(Clone, Copy)]
+pub(crate) enum Fallback {
+    /// A surface's first use found another live surface over its pages: it never traps, and its
+    /// texture copies back per encoder ([`Coherent::tracks`]).
+    ClosedByOverlap,
+    /// The marks refused the surface, or the switch was off at its first use.
+    ClosedByMarks,
+    /// A surface whose texture went was synced and untracked for a new one over its pages.
+    RetiredDead,
+    /// A fault named no surface's range: the marks there went ([`fault`]).
+    OrphanFault,
+    /// [`Coherent::defers`] said no: the surface no longer traps.
+    DeferClosed,
+    /// Said no: demoted, copying back per encoder for now.
+    DeferEager,
+    /// Said no: a CPU write came within the hold, and it keeps and merges.
+    DeferWrote,
+    /// `shadow_lazy`'s `defer` said no: no traps, and not presented under `surface_lazy_present`.
+    LazyDeferNotPresent,
+    /// Said no: another texture's image lies over the pages (`shadow_lazy`'s `SHARED`).
+    LazyDeferBeside,
+    /// Said no: what its copies back hold went.
+    LazyDeferKeepsGone,
+    /// Said no: no queue for its copies back.
+    LazyDeferNoQueue,
+    /// A surface was demoted.
+    Demotion,
+    /// A host reader outside any command buffer (Reims' video and scaler) read surface bytes.
+    HostRead,
+    /// Of those, the reads a trapping surface lay under, which it synced first.
+    HostReadSynced,
+    /// A host writer outside any command buffer wrote surface bytes.
+    HostWrite,
+    /// Of those, the writes a trapping surface lay under, which it took as a CPU write.
+    HostWriteOpened,
+    /// A copy back (`shadow_lazy`'s `flush`) found nothing left to copy after its surface had
+    /// marked a copy in flight: it is unmarked now, where it once stayed marked for good.
+    FlushNothingLeft,
+    /// A command buffer met a surface's bytes through an untracked use alone (`met_by`).
+    MetUntracked,
+}
+
+const FALLBACKS: usize = Fallback::MetUntracked as usize + 1;
+static FALLBACK: [AtomicU64; FALLBACKS] = [const { AtomicU64::new(0) }; FALLBACKS];
+
+pub(crate) fn count(what: Fallback) {
+    FALLBACK[what as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The process's counts of what [`Fallback`] names, in `WorkCounts::coherent`: every device's
+/// counts show the same, as surfaces trap across devices. Not part of the API.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CoherentFallbackCounts {
+    /// Surfaces that never trapped: another live one lay over their pages.
+    pub closed_by_overlap: u64,
+    /// Surfaces that never trapped: the marks refused them, or the switch was off.
+    pub closed_by_marks: u64,
+    /// Surfaces whose texture went, synced and untracked for a new texture over their pages.
+    pub retired_dead: u64,
+    /// Faults that named no surface's range.
+    pub orphan_faults: u64,
+    /// Encoders' ends that copied back: their surface no longer traps.
+    pub defer_refused_closed: u64,
+    /// Encoders' ends that copied back: their surface was demoted.
+    pub defer_refused_eager: u64,
+    /// Encoders' ends that copied back: a CPU write came within the hold.
+    pub defer_refused_wrote: u64,
+    /// Lazy encoders' ends that copied back: no traps, not presented.
+    pub lazy_defer_refused_not_present: u64,
+    /// Lazy encoders' ends that copied back: another image over the pages.
+    pub lazy_defer_refused_beside: u64,
+    /// Lazy encoders' ends that copied back: what its copies hold went.
+    pub lazy_defer_refused_keeps_gone: u64,
+    /// Lazy encoders' ends that copied back: no queue.
+    pub lazy_defer_refused_no_queue: u64,
+    /// Demotions, every surface's.
+    pub demotions: u64,
+    /// Host reads of surface bytes outside any command buffer.
+    pub host_reads: u64,
+    /// Of those, over a trapping surface, which synced first.
+    pub host_reads_synced: u64,
+    /// Host writes of surface bytes outside any command buffer.
+    pub host_writes: u64,
+    /// Of those, over a trapping surface, taken as a CPU write.
+    pub host_writes_opened: u64,
+    /// Copies back that found nothing left after marking a copy in flight.
+    pub flush_nothing_left: u64,
+    /// Command buffers that met a surface through an untracked use alone.
+    pub met_untracked: u64,
+}
+
+/// The counts of [`CoherentFallbackCounts`] so far.
+pub fn fallback_counts() -> CoherentFallbackCounts {
+    let read = |what: Fallback| FALLBACK[what as usize].load(Ordering::Relaxed);
+    CoherentFallbackCounts {
+        closed_by_overlap: read(Fallback::ClosedByOverlap),
+        closed_by_marks: read(Fallback::ClosedByMarks),
+        retired_dead: read(Fallback::RetiredDead),
+        orphan_faults: read(Fallback::OrphanFault),
+        defer_refused_closed: read(Fallback::DeferClosed),
+        defer_refused_eager: read(Fallback::DeferEager),
+        defer_refused_wrote: read(Fallback::DeferWrote),
+        lazy_defer_refused_not_present: read(Fallback::LazyDeferNotPresent),
+        lazy_defer_refused_beside: read(Fallback::LazyDeferBeside),
+        lazy_defer_refused_keeps_gone: read(Fallback::LazyDeferKeepsGone),
+        lazy_defer_refused_no_queue: read(Fallback::LazyDeferNoQueue),
+        demotions: read(Fallback::Demotion),
+        host_reads: read(Fallback::HostRead),
+        host_reads_synced: read(Fallback::HostReadSynced),
+        host_writes: read(Fallback::HostWrite),
+        host_writes_opened: read(Fallback::HostWriteOpened),
+        flush_nothing_left: read(Fallback::FlushNothingLeft),
+        met_untracked: read(Fallback::MetUntracked),
+    }
+}
 
 /// The last words of the surfaces that went since the last report.
 fn ended() -> &'static Mutex<Vec<String>> {
@@ -285,9 +405,12 @@ pub(crate) enum SyncBy {
     Demotion,
     /// The surface leaves.
     Unmap,
+    /// A host outside any command buffer reads the pages ([`host_reads`]).
+    HostRead,
 }
 
-const SYNC_BY: [&str; 7] = ["trap", "gpu_read", "cpu_read", "copy_in", "refused", "demotion", "unmap"];
+const SYNC_BY: [&str; 8] =
+    ["trap", "gpu_read", "cpu_read", "copy_in", "refused", "demotion", "unmap", "host_read"];
 
 /// What trapping spent lately against what the copies it replaced would have, in ns.
 #[derive(Default)]
@@ -432,16 +555,27 @@ impl Coherent {
             return true;
         }
         let range = self.range();
+        let meets = |one: &Arc<Coherent>| {
+            let other = one.range();
+            range.start < other.end && other.start < range.end
+        };
+        // A surface over these pages whose texture went keeps what it left ahead in its image,
+        // and its traps would bring that over what this one's copies write: it lands in the pages
+        // first and lets them go. Neither lock of `all` is held meanwhile, as `close` takes it.
+        let dead: Vec<Arc<Coherent>> = (all().read().unwrap().iter())
+            .filter(|one| meets(one) && one.lazy.strong_count() == 0)
+            .cloned()
+            .collect();
+        for one in dead {
+            one.retire();
+        }
         // One image traps per surface: a trap reaches one, and that one would untrack the pages
         // from under another. Any other stays lazy, its copies back keeping the pages.
         {
             let mut list = all().write().unwrap();
-            let taken = |one: &Arc<Coherent>| {
-                let other = one.range();
-                range.start < other.end && other.start < range.end
-            };
-            if list.iter().any(taken) {
+            if list.iter().any(meets) {
                 state.closed = true;
+                count(Fallback::ClosedByOverlap);
                 return false;
             }
             list.push(self.clone());
@@ -453,6 +587,7 @@ impl Coherent {
             let me = Arc::as_ptr(self);
             all().write().unwrap().retain(|other| !std::ptr::eq(Arc::as_ptr(other), me));
             state.closed = true;
+            count(Fallback::ClosedByMarks);
             return false;
         }
         state.tracked = true;
@@ -476,12 +611,14 @@ impl Coherent {
     pub(crate) fn defers(&self, id: u64, area: Option<[u32; 4]>) -> bool {
         let mut state = self.lock();
         if state.closed || !state.tracked {
+            count(Fallback::DeferClosed);
             return false;
         }
         let now = Instant::now();
         match state.eager_until {
             Some(until) if now < until => {
                 self.counts.eager.fetch_add(1, Ordering::Relaxed);
+                count(Fallback::DeferEager);
                 return false;
             }
             Some(_) => {
@@ -491,6 +628,7 @@ impl Coherent {
             None => {}
         }
         if state.wrote_at.is_some_and(|at| at.elapsed() < self.hold()) {
+            count(Fallback::DeferWrote);
             return false;
         }
         let whole = self.layout.whole();
@@ -555,6 +693,7 @@ impl Coherent {
         state.out_until = Some(until);
         state.ledger = Ledger::default();
         self.counts.demotions.fetch_add(1, Ordering::Relaxed);
+        count(Fallback::Demotion);
         // What is pending goes now, and what is running at its completion.
         self.sync_done(state, SyncBy::Demotion);
     }
@@ -844,10 +983,16 @@ impl Coherent {
             return;
         }
         self.counts.writes.fetch_add(1, Ordering::Relaxed);
+        self.wrote(state, mark);
+    }
+
+    /// A CPU write is about to land in the pages, the guest's or a host's: the whole surface opens
+    /// and the image takes what changes, as the module docs say.
+    fn wrote(&self, state: MutexGuard<'_, State>, mark: Option<Arc<dyn Pages>>) {
         // A running write needs no wait: the merge at its completion keeps this one. A GPU copy
         // back already on its way cannot merge.
         let (settled, clear) = self.wait_settled(state, None);
-        state = settled;
+        let mut state = settled;
         self.sync_done(&mut state, SyncBy::Trap);
         if !clear {
             self.counts.overwrite_risk.fetch_add(1, Ordering::Relaxed);
@@ -875,6 +1020,54 @@ impl Coherent {
         if let Some(lazy) = self.lazy.upgrade() {
             super::shadow_lazy::guest_wrote(&lazy);
         }
+    }
+
+    /// A host outside any command buffer is about to read the pages (Reims' video encoder,
+    /// scaler, JPEG): what is done goes there first, and a write still running, which the guest
+    /// may have heard of by a shared event, is waited for a bounded time and goes too.
+    fn host_reads(&self) {
+        let state = self.lock();
+        if !state.tracked {
+            return;
+        }
+        count(Fallback::HostReadSynced);
+        let mut state = state;
+        self.sync_done(&mut state, SyncBy::HostRead);
+        if !state.running.is_empty() {
+            let (settled, _) = self.wait_settled(state, Some(self.layout.whole()));
+            state = settled;
+            self.sync_done(&mut state, SyncBy::HostRead);
+        }
+    }
+
+    /// A host outside any command buffer is about to write the pages (Reims' video decoder,
+    /// scaler, JPEG): as a CPU write of the whole surface, so the next copy in takes it.
+    fn host_writes(&self) {
+        let state = self.lock();
+        if !state.tracked {
+            return;
+        }
+        count(Fallback::HostWriteOpened);
+        self.counts.writes.fetch_add(1, Ordering::Relaxed);
+        self.wrote(state, pages());
+    }
+
+    /// Its texture went, and another texture over the pages is about to track them: everything
+    /// done lands in the pages, and a write still running is waited for a bounded time, then the
+    /// marks go. What runs past the bound reaches the image alone, as for any surface untracked.
+    fn retire(&self) {
+        let mut state = self.lock();
+        if !state.tracked {
+            return;
+        }
+        self.sync_done(&mut state, SyncBy::Unmap);
+        if !state.running.is_empty() {
+            let (settled, _) = self.wait_settled(state, Some(self.layout.whole()));
+            state = settled;
+            self.sync_done(&mut state, SyncBy::Unmap);
+        }
+        count(Fallback::RetiredDead);
+        self.close(&mut state, true);
     }
 
     /// Another image over the surface is about to read it: open pages held, so it reads all the
@@ -1191,11 +1384,42 @@ pub fn fault(addr: u64, write: bool) {
     match find(addr) {
         Some(surface) => surface.fault(page, write),
         None => {
+            count(Fallback::OrphanFault);
             if let Some(mark) = pages() {
                 mark.untrack(addr);
             }
         }
     }
+}
+
+/// A host outside any command buffer is about to read the bytes `bytes` of the library's mapping
+/// of a surface (Reims' video encoder, scaler, JPEG and the like read them so): each trapping
+/// surface over them brings them up to date first. Call it before the read, with no lock a GPU
+/// completion needs.
+pub fn host_reads(bytes: Range<u64>) {
+    count(Fallback::HostRead);
+    for surface in over(&bytes) {
+        surface.host_reads();
+    }
+}
+
+/// A host outside any command buffer is about to write the bytes `bytes` (Reims' video decoder,
+/// scaler, JPEG): each trapping surface over them takes it as a CPU write of the whole surface, so
+/// the next command that uses its image copies the bytes in. Call it before the write.
+pub fn host_writes(bytes: Range<u64>) {
+    count(Fallback::HostWrite);
+    for surface in over(&bytes) {
+        surface.host_writes();
+    }
+}
+
+/// The tracked surfaces whose pages meet `bytes`.
+fn over(bytes: &Range<u64>) -> Vec<Arc<Coherent>> {
+    if !surfaces_tracked() {
+        return Vec::new();
+    }
+    let meets = |s: &&Arc<Coherent>| s.range().start < bytes.end && bytes.start < s.range().end;
+    all().read().unwrap().iter().filter(meets).cloned().collect()
 }
 
 /// From a stop at `addr` to the access's rerun.

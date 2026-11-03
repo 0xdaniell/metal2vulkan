@@ -1193,6 +1193,9 @@ struct Part<K> {
     /// resources have one, held inline ([`Few`]), so a command's first use of a resource
     /// allocates nothing of its own.
     tracked: KeyMap<K, Few<Use<K>>>,
+    /// LOCAL (Atlas): the untracked uses, one per resource, its ranges' hull, kept only while a
+    /// lazy surface is registered (`shadow_lazy::met_by`): nothing orders by them.
+    untracked: Vec<Use<K>>,
     stages: vk::PipelineStageFlags2,
 }
 
@@ -1200,9 +1203,24 @@ impl<K> Part<K> {
     fn new() -> Part<K> {
         Part {
             tracked: KeyMap::default(),
+            untracked: Vec::new(),
             stages: vk::PipelineStageFlags2::NONE,
         }
     }
+}
+
+/// LOCAL (Atlas): `used` among `untracked`, one per resource, its range the hull of all of them.
+fn add_untracked<K: Copy + Ord>(untracked: &mut Vec<Use<K>>, used: &Use<K>) {
+    let found = untracked.iter_mut().find(|known| known.key == used.key);
+    if let Some(known) = found {
+        if let Some(range) = known.range.hull(&used.range) {
+            known.range = range;
+            known.read = known.read.union(used.read);
+            known.write = known.write.union(used.write);
+            return;
+        }
+    }
+    untracked.push(used.clone());
 }
 
 impl<K: Copy + Ord + Hash> EncoderUses<K> {
@@ -1303,6 +1321,11 @@ impl<K: Copy + Ord + Hash> EncoderUses<K> {
             }
             if ranges.len() > ENTRIES_PER_KEY {
                 ranges.change_all(coalesce_uses);
+            }
+        }
+        if crate::shadow_lazy::active() {
+            for used in uses.iter().filter(|used| !used.tracked && !used.is_nothing()) {
+                add_untracked(&mut part.untracked, used);
             }
         }
     }
@@ -1457,6 +1480,7 @@ impl<K: Copy + Ord + Hash> EncoderUses<K> {
                 uses.sort_by_key(|used| used.key);
                 Summary {
                     uses,
+                    untracked: part.untracked,
                     stages: part.stages,
                     waits: Vec::new(),
                     updates: Vec::new(),
@@ -1766,6 +1790,8 @@ fn inside_uses<K: Copy + Ord + Hash>(
 pub(super) struct Summary<K> {
     /// The tracked uses, one per resource and range, sorted by resource.
     uses: Vec<Use<K>>,
+    /// LOCAL (Atlas): the untracked uses, for `shadow_lazy::met_by` alone ([`Part`]'s).
+    untracked: Vec<Use<K>>,
     /// Every stage the encoder's commands ran in.
     stages: vk::PipelineStageFlags2,
     /// The fences waited for before the encoder.
@@ -1792,6 +1818,7 @@ impl<K: Copy + Ord> Summary<K> {
         uses.sort_by_key(|used| used.key);
         Summary {
             uses,
+            untracked: Vec::new(),
             stages: vk::PipelineStageFlags2::ALL_COMMANDS,
             waits: Vec::new(),
             updates: Vec::new(),
@@ -1805,6 +1832,7 @@ impl<K: Copy + Ord> Summary<K> {
         let every = |fence| FenceUse { fence, draws: None };
         Summary {
             uses: Vec::new(),
+            untracked: Vec::new(),
             stages: vk::PipelineStageFlags2::ALL_COMMANDS,
             waits: waits.into_iter().map(every).collect(),
             updates: updates.into_iter().map(every).collect(),
@@ -1830,6 +1858,9 @@ impl<K: Copy + Ord> Summary<K> {
     /// range into one of the same kind, which claims more and stays exact.
     pub(super) fn join(&mut self, other: Summary<K>) {
         self.stages |= other.stages;
+        for used in &other.untracked {
+            add_untracked(&mut self.untracked, used);
+        }
         for used in other.uses {
             if let Some(known) = self
                 .uses
@@ -1887,6 +1918,11 @@ impl<K> Summary<K> {
     /// LOCAL (Atlas): the tracked uses (`shadow_lazy.rs`).
     pub(super) fn all_uses(&self) -> &[Use<K>] {
         &self.uses
+    }
+
+    /// LOCAL (Atlas): the tracked uses and the untracked ones (`shadow_lazy::met_by`).
+    pub(super) fn lazy_uses(&self) -> impl Iterator<Item = &Use<K>> {
+        self.uses.iter().chain(&self.untracked)
     }
 
     /// The tracked uses.

@@ -19,9 +19,10 @@ use metal2vulkan::pipeline::{ColorAttachmentDescriptor, RenderPipelineDescriptor
 use metal2vulkan_runtime::shadow_coherent::{self, Pages};
 use metal2vulkan_runtime::shadow_lazy;
 use metal2vulkan_runtime::{
-    live, Buffer, CommandBuffer, CommandQueue, Device, IoSurfacePlane, LoadAction, PipelineOptions,
-    RenderPassDescriptor, RenderPipelineState, ResourceOptions, ScissorRect, StoreAction,
-    Texture, TextureDescriptor,
+    live, Buffer, CommandBuffer, CommandQueue, CpuCacheMode, Device, HazardTrackingMode,
+    HostMemory, IoSurfacePlane, LoadAction, PipelineOptions, RenderPassDescriptor,
+    RenderPipelineState, ResourceOptions, ScissorRect, StorageMode, StoreAction, Texture,
+    TextureDescriptor,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -46,10 +47,12 @@ enum Mark {
     Frozen,
 }
 
-/// QEMU's page states, without the guest.
+/// QEMU's page states, without the guest: each track a range of its own, as the census holds them.
 #[derive(Default)]
 struct Fake {
     pages: Mutex<BTreeMap<u64, Mark>>,
+    /// The ranges tracked: a page outside them has no mark.
+    ranges: Mutex<Vec<std::ops::Range<u64>>>,
     /// Pages to answer as reached while their markers moved.
     came: Mutex<Vec<u64>>,
     /// Pages the next `arm` answers as reached, and leaves held.
@@ -60,16 +63,29 @@ struct Fake {
 
 impl Pages for Fake {
     fn track(&self, start: u64, len: u64) -> bool {
+        let mut ranges = self.ranges.lock().unwrap();
+        let range = start..start + len;
+        if ranges.contains(&range) {
+            return true;
+        }
+        if ranges.iter().any(|other| other.start < range.end && range.start < other.end) {
+            return false;
+        }
         let mut pages = self.pages.lock().unwrap();
-        for page in (start..start + len).step_by(PAGE as usize) {
+        for page in range.clone().step_by(PAGE as usize) {
             pages.entry(page).or_insert(Mark::Held);
         }
+        ranges.push(range);
         true
     }
 
     fn untrack(&self, start: u64) {
-        let _ = start;
-        self.pages.lock().unwrap().clear();
+        let mut ranges = self.ranges.lock().unwrap();
+        let Some(at) = ranges.iter().position(|range| range.contains(&start)) else {
+            return;
+        };
+        let range = ranges.swap_remove(at);
+        self.pages.lock().unwrap().retain(|page, _| !range.contains(page));
     }
 
     fn arm(&self, list: &[u64]) -> Vec<u64> {
@@ -134,6 +150,12 @@ impl Fake {
 
     fn armed_pages(&self) -> usize {
         (self.pages.lock().unwrap().values()).filter(|mark| **mark == Mark::Armed).count()
+    }
+
+    /// QEMU's unmap of the surface: every mark goes (`census_surface_unmapped`).
+    fn unmapped(&self) {
+        self.pages.lock().unwrap().clear();
+        self.ranges.lock().unwrap().clear();
     }
 }
 
@@ -1303,4 +1325,243 @@ impl Case<'_> {
         encoder.end_encoding().unwrap();
         run(&command_buffer);
     }
+}
+
+/// Audit B1, the library's side: QEMU holds a texture's rows alone, and a touch of a page past them
+/// names no surface. The marks it lets go of are that page's range's, none: the surface still traps.
+#[test]
+fn surface_coherent_a_touch_past_the_rows_leaves_the_surface_trapping() {
+    on_surface_of([WIDTH, 250, ROW], true, true, |case| {
+        case.draw(RED, None);
+        let past = case.base() + 250 * ROW;
+        assert!(past + PAGE <= case.base() + case.len as u64, "the mapping has pages past the rows");
+        assert_eq!(case.fake.mark(past), None, "the marks hold the rows' pages alone");
+        let armed = case.fake.armed_pages();
+        assert!(armed > 0);
+        let orphans = shadow_coherent::fallback_counts().orphan_faults;
+        shadow_coherent::fault(past, true);
+        assert_eq!(shadow_coherent::fallback_counts().orphan_faults, orphans + 1);
+        assert_eq!(case.fake.armed_pages(), armed, "the surface's pages stay armed");
+        assert_eq!(case.read(5, 5), RED_TEXEL);
+        assert_eq!(case.count("traps"), 1);
+    });
+}
+
+/// Audit P1: a host reader outside any command buffer (Reims' video encoder, scaler, JPEG) reads
+/// the pages. Unasked, they are stale; asked first ([`shadow_coherent::host_reads`]), current.
+#[test]
+fn surface_coherent_a_host_reader_reads_the_writes() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        assert_eq!(case.behind(5, 5), [BEFORE; 4], "the pages lack the write until asked");
+        let before = shadow_coherent::fallback_counts();
+        shadow_coherent::host_reads(case.range());
+        assert_eq!(case.behind(5, 5), RED_TEXEL);
+        assert_eq!(case.behind(WIDTH - 1, HEIGHT - 1), RED_TEXEL);
+        let after = shadow_coherent::fallback_counts();
+        assert_eq!(after.host_reads, before.host_reads + 1);
+        assert_eq!(after.host_reads_synced, before.host_reads_synced + 1);
+        assert_eq!(case.count("host_read"), 1);
+        assert_eq!(case.fake.armed_pages(), 0, "held after the sync");
+        case.draw(GREEN, None);
+        assert_eq!(case.read(5, 5), GREEN_TEXEL, "and a later write traps as ever");
+    });
+}
+
+/// A host read over pages no surface traps changes nothing, and counts.
+#[test]
+fn surface_coherent_a_host_reader_elsewhere_costs_nothing() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        let before = shadow_coherent::fallback_counts();
+        let end = case.range().end;
+        shadow_coherent::host_reads(end..end + PAGE);
+        let after = shadow_coherent::fallback_counts();
+        assert_eq!(after.host_reads, before.host_reads + 1);
+        assert_eq!(after.host_reads_synced, before.host_reads_synced);
+        assert_eq!(case.behind(5, 5), [BEFORE; 4]);
+    });
+}
+
+/// A host read while a write runs, which the guest may have heard of through a shared event: the
+/// read waits for it, a bounded time.
+#[test]
+fn surface_coherent_a_host_read_waits_for_a_write_in_flight() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        case.read(0, 0);
+        let hold = case.device.new_shared_event().unwrap();
+        let command_buffer = case.queue.command_buffer().unwrap();
+        command_buffer.encode_wait_for_event((&hold).into(), 1).unwrap();
+        case.pass(&command_buffer, GREEN, None);
+        command_buffer.commit().unwrap();
+        let release = {
+            let hold = hold.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(10));
+                hold.set_signaled_value(1);
+            })
+        };
+        shadow_coherent::host_reads(case.range());
+        assert_eq!(case.behind(5, 5), GREEN_TEXEL);
+        release.join().unwrap();
+        command_buffer.wait_until_completed_for(SOON).unwrap();
+    });
+}
+
+/// Audit P1, the other way: a host writer (Reims' video decoder) writes the pages through its own
+/// mapping, no trap. Told first ([`shadow_coherent::host_writes`]), the next command takes it.
+#[test]
+fn surface_coherent_a_host_writer_reaches_the_image() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        let before = shadow_coherent::fallback_counts();
+        shadow_coherent::host_writes(case.range());
+        assert_eq!(shadow_coherent::fallback_counts().host_writes_opened, before.host_writes_opened + 1);
+        case.mapping.write((7 * ROW + 7 * 4) as usize, &[1, 2, 3, 4]);
+        assert_eq!(case.through_image(7, 7), [1, 2, 3, 0], "the next command took it");
+        assert_eq!(case.through_image(8, 7), [0, 0, 255, 0], "and the GPU's texels around it");
+    });
+}
+
+/// Audit P2: a texture over the pages with untracked hazards, made apart from the image, reads them
+/// in place: its command buffer must bring what lies ahead first.
+#[test]
+fn surface_coherent_an_untracked_reader_reads_the_writes() {
+    on_surface(true, |case| {
+        let untracked = ResourceOptions::new(
+            StorageMode::Managed,
+            CpuCacheMode::DefaultCache,
+            HazardTrackingMode::Untracked,
+        );
+        // SAFETY: the mapping outlives the buffer (the case drops it first).
+        let memory = unsafe { HostMemory::new(case.mapping.pointer()) };
+        // SAFETY: as above.
+        let bytes = unsafe {
+            case.device.new_buffer_with_bytes_no_copy(memory, case.len as u64, untracked, None)
+        }
+        .unwrap();
+        let mut d = case.reader_descriptor(PixelFormat::BGRA8Unorm);
+        d.resource_options = untracked;
+        let plane = IoSurfacePlane::new(0, ROW, false);
+        let reader = bytes.new_texture_with_iosurface_plane(&d, plane).unwrap();
+        let before = shadow_coherent::fallback_counts().met_untracked;
+        case.draw(RED, None);
+        assert_eq!(sampled_bgra8(&case.queue, &reader, WIDTH, HEIGHT)[..4], RED_TEXEL);
+        assert_eq!(shadow_coherent::fallback_counts().met_untracked, before + 1);
+        case.draw(GREEN, None);
+        assert_eq!(sampled_bgra8(&case.queue, &reader, WIDTH, HEIGHT)[..4], GREEN_TEXEL);
+    });
+}
+
+/// A CPU read after the GPU signalled a shared event past the write, before its command buffer
+/// completes: the signal promises the write (audit Q4).
+#[test]
+fn surface_coherent_a_cpu_read_after_a_signal_reads_the_writes() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        case.read(0, 0);
+        let signal = case.device.new_shared_event().unwrap();
+        let hold = case.device.new_shared_event().unwrap();
+        let command_buffer = case.queue.command_buffer().unwrap();
+        case.pass(&command_buffer, GREEN, None);
+        command_buffer.encode_signal_event((&signal).into(), 1).unwrap();
+        command_buffer.encode_wait_for_event((&hold).into(), 1).unwrap();
+        command_buffer.commit().unwrap();
+        assert!(signal.wait_until_signaled_value(1, SOON), "the GPU reached the signal");
+        let read = case.read(5, 5);
+        hold.set_signaled_value(1);
+        command_buffer.wait_until_completed_for(SOON).unwrap();
+        assert_eq!(read, GREEN_TEXEL, "what the signal promised");
+    });
+}
+
+/// A texture made over the pages after the first one went with writes ahead: what holds those
+/// writes holds the first's image, which the new one binds (`surface_twin.rs`), and it reads them.
+#[test]
+fn surface_coherent_a_texture_made_after_the_first_went_reads_its_writes() {
+    on_surface(true, |mut case| {
+        case.draw(RED, None);
+        case.texture = None;
+        case.texture = Some(case.second_texture());
+        case.draw(GREEN, scissor(0, 0, 8, 8));
+        assert_eq!(case.read(100, 100), RED_TEXEL, "what the first left");
+        assert_eq!(case.read(1, 1), GREEN_TEXEL, "what the second drew");
+        case.draw(RED, scissor(0, 0, 4, 4));
+        assert_eq!(case.read(1, 1), RED_TEXEL);
+        assert_eq!(case.read(5, 5), GREEN_TEXEL);
+    });
+}
+
+/// A texture made over the pages after the first one went with nothing ahead, so that nothing holds
+/// its image: the first's surface stays tracked until the unmap, and the new one found it there and
+/// never trapped, copying back per encoder for good, and its image missed the guest's writes. Now
+/// the old one lets go of the pages, and the new one traps.
+#[test]
+fn surface_coherent_a_texture_made_after_the_first_went_traps() {
+    on_surface(true, |mut case| {
+        case.draw(RED, None);
+        assert_eq!(case.read(0, 0), RED_TEXEL);
+        case.texture = None;
+        case.texture = Some(case.second_texture());
+        let before = shadow_coherent::fallback_counts();
+        case.draw(GREEN, scissor(0, 0, 8, 8));
+        let after = shadow_coherent::fallback_counts();
+        assert_eq!(after.closed_by_overlap, before.closed_by_overlap, "the new one traps");
+        assert_eq!(after.retired_dead, before.retired_dead + 1, "the old one went");
+        assert!(case.fake.armed_pages() > 0, "and leaves its writes ahead");
+        assert_eq!(case.read(1, 1), GREEN_TEXEL);
+        assert_eq!(case.read(100, 100), RED_TEXEL);
+        case.write(9, 9, [1, 2, 3, 4]);
+        assert_eq!(case.through_image(9, 9), [1, 2, 3, 0], "its image takes the guest's writes");
+    });
+}
+
+/// Pages unmapped, then mapped again for a new surface: it traps, with no claim of the old.
+#[test]
+fn surface_coherent_pages_mapped_again_trap_for_the_new_surface() {
+    on_surface(true, |mut case| {
+        case.draw(RED, None);
+        assert!(shadow_coherent::unmapping(case.range()));
+        shadow_coherent::unmapped(case.range());
+        case.fake.unmapped();
+        case.texture = None;
+        case.mapping.fill(BEFORE);
+        let bytes = case.other_import();
+        let mut d = TextureDescriptor::texture_2d(PixelFormat::BGRA8Unorm, WIDTH, HEIGHT, false);
+        d.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+        d.resource_options = bytes.resource_options();
+        let plane = IoSurfacePlane::new(0, ROW, false);
+        case.texture = Some(bytes.new_texture_with_iosurface_plane(&d, plane).unwrap());
+        let before = shadow_coherent::fallback_counts();
+        case.draw(GREEN, scissor(0, 0, 8, 8));
+        let after = shadow_coherent::fallback_counts();
+        assert_eq!(after.closed_by_overlap, before.closed_by_overlap, "the old one left no claim");
+        assert!(case.fake.armed_pages() > 0, "the new surface traps");
+        assert_eq!(case.read(1, 1), GREEN_TEXEL);
+        assert_eq!(case.read(100, 100), [BEFORE; 4], "and none of the old one's writes came back");
+    });
+}
+
+/// A reader of the pages on another device (another task's, as `device_lend` makes): its commit
+/// must bring what lies ahead, as one on the writer's device does.
+#[test]
+fn surface_coherent_a_reader_on_another_device_reads_the_writes() {
+    on_surface(true, |case| {
+        let cache = ScratchCache::new().unwrap();
+        let messages = Messages::default();
+        let other = validated_device_with(TEST_DEVICE, &messages, cache.path(), |o| {
+            o.policy.host_page_textures = HostPageTexturePolicy::InPlace;
+        })
+        .unwrap();
+        case.draw(RED, None);
+        let bytes = surface_buffer(&other, &case.mapping, case.len);
+        let queue = other.new_command_queue().unwrap();
+        assert_eq!(gpu_read(&queue, &bytes, 0..4), RED_TEXEL);
+        drop(bytes);
+        drop(queue);
+        drop(other);
+        let reported = messages.take();
+        assert!(reported.is_empty(), "the layer reported: {reported:#?}");
+    });
 }

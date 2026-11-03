@@ -425,6 +425,17 @@ impl<I> HostAliases<I> {
         self.changed();
     }
 
+    /// LOCAL (Atlas): the host bytes the buffer of `key` lies over now, where it lies over any
+    /// (`shadow_lazy::met_by`).
+    pub(super) fn bytes_of(&self, key: ResourceKey) -> Option<std::ops::Range<usize>> {
+        if self.placed.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let inner = lock(&self.inner);
+        let &((start, len), _) = inner.placements.at.get(&key)?;
+        Some(start as usize..(start + len) as usize)
+    }
+
     /// The buffer of `key` lies over no host bytes from now on (its bytes detached).
     pub(super) fn unplace(&self, key: ResourceKey) {
         let mut inner = lock(&self.inner);

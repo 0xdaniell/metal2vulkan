@@ -2762,6 +2762,9 @@ pub struct WorkCounts {
     /// names the copy behind a recorder's time on a driver that records each region as an
     /// operation of its own (`row_copies.rs`).
     pub copy_sites: [CopySite; 32],
+    /// LOCAL (Atlas): the trap-coherent surfaces' silent fallbacks and host accesses so far, the
+    /// process's (`shadow_coherent::fallback_counts`): the same on every device.
+    pub coherent: super::shadow_coherent::CoherentFallbackCounts,
     /// The `vkCmdCopyBuffer` regions over 16 KiB whose size is no multiple of 4 KiB that the
     /// device's functions recorded as two, the bytes up to the last whole multiple of 4 KiB and
     /// the rest (`device/functions.rs`), as a driver may record such a region slowly (ANV).
@@ -4722,6 +4725,7 @@ impl Device {
             object_churn: churn.0,
             shadow_keeps: churn.1,
             copy_sites: self.shared().vk().copy_sites(),
+            coherent: super::shadow_coherent::fallback_counts(),
             copy_regions_split: self.shared().vk().copy_regions_split(),
             spare_command_pools_taken: counters.spare_command_pools_taken.load(Ordering::Relaxed),
             spare_command_pools_reset: counters.spare_command_pools_reset.load(Ordering::Relaxed),

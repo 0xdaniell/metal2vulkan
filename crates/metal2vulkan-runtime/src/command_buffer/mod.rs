@@ -2181,6 +2181,12 @@ impl CommandBuffer {
     /// becomes at least `value`. Refused while an encoder is open (Metal asserts), after commit,
     /// after an abandoned encoder, and for another device's event.
     pub fn encode_signal_event(&self, event: EventRef<'_>, value: u64) -> Result<(), Error> {
+        // LOCAL (Atlas): a CPU waiter on a shared event reads the pages once it is signalled,
+        // before the command buffer completes: what its encoders left ahead in a surface's image
+        // goes back first, in the command buffer (`shadow_lazy::signalled_by`).
+        if matches!(event, EventRef::Shared(_)) && crate::shadow_lazy::ahead() {
+            self.copy_back_before_signal();
+        }
         self.event_command("encode_signal_event", event, |batches, event| {
             batches.signal(event, value);
         })
@@ -2313,6 +2319,26 @@ impl CommandBuffer {
     }
 
     /// Add an event wait or signal to the batches, after the checks Metal makes.
+    /// LOCAL (Atlas): a blit encoder of the copies back of what this command buffer's encoders
+    /// left ahead (`shadow_lazy::signalled_by`), where any did; one it may not open now is left
+    /// to the signal's own refusal.
+    fn copy_back_before_signal(&self) {
+        let Some(id) = self.state().shadow_carry.as_ref().map(ShadowCarry::id) else {
+            return;
+        };
+        let Some(copies) = crate::shadow_lazy::signalled_by(id) else {
+            return;
+        };
+        let Ok(mut blit) = self.blit_command_encoder() else {
+            return;
+        };
+        for (lazy, copy, holds) in copies {
+            let _own = lazy.own();
+            blit.surface_copy_back(&copy, holds);
+        }
+        let _ = blit.end_encoding();
+    }
+
     fn event_command(
         &self,
         call: &'static str,
@@ -2523,7 +2549,15 @@ impl CommandBuffer {
                                 .chain(segments.map(|recording| &recording.summary))
                         })
                         .collect();
-                    crate::shadow_lazy::met_by(&summaries)
+                    // A reader on another device names its own keys: the bytes they lie over meet.
+                    let aliases = &self.0.device.shared().aliases;
+                    let bytes: Vec<std::ops::Range<usize>> = (summaries.iter())
+                        .flat_map(|summary| summary.lazy_uses().map(|used| used.key))
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .filter_map(|key| aliases.bytes_of(key))
+                        .collect();
+                    crate::shadow_lazy::met_by(&summaries, &bytes)
                 };
                 for surface in met {
                     surface.flush(crate::shadow_coherent::SyncBy::GpuReader);
