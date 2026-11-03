@@ -411,6 +411,16 @@ fn finish(watch: &Watch, lists: &mut FenceLists, mut finished: Vec<(usize, Submi
             batch.holds.clear();
         }
     }
+    // LOCAL (Atlas): the writes in surfaces' images of the command buffers they end trap before
+    // anything, their signals among them, can tell the guest the work ended
+    // (`shadow_coherent.rs`); the command buffer's own completion finds them armed.
+    if crate::shadow_lazy::ahead() {
+        for (_, batch) in finished.iter().filter(|(_, batch)| batch.last) {
+            if let Some(id) = batch.buffer.shadow_carry_id() {
+                crate::shadow_lazy::completing(id);
+            }
+        }
+    }
     // Their event signals are seen before the scheduler looks again: a batch whose submission
     // checks wait for a GPU signal to land may now go.
     for (_, batch) in &finished {

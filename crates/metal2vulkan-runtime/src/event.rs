@@ -213,8 +213,10 @@ impl EventShared {
     }
 
     /// The batch of a kept signal was submitted.
-    pub(super) fn keep(&self, index: u64, value: u64, queue: usize) {
-        lock(&self.state).timeline.keep(index, value, queue);
+    pub(super) fn keep(&self, index: u64, value: u64, queue: usize, behind_merge: bool) {
+        lock(&self.state)
+            .timeline
+            .keep(index, value, queue, behind_merge);
     }
 
     /// The semaphore reached `index`: wake the host's waits and post the notifications that came

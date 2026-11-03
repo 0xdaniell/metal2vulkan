@@ -1062,8 +1062,16 @@ impl CommandBufferShared {
                 shared.interop.wrapped.forget(image);
             }
         }
+        // LOCAL (Atlas): its signals are seen at its completion turn alone where a trapping
+        // surface holds writes its pages show only once their command buffer's completion turn
+        // arms them (`event_timeline.rs`, `shadow_coherent::unarmed`).
+        let behind_merge =
+            !kept.is_empty() && crate::shadow_lazy::ahead() && crate::shadow_coherent::unarmed();
+        if behind_merge {
+            crate::shadow_coherent::count_signals_behind_arm(kept.len());
+        }
         for (event, signal, value) in &kept {
-            event.keep(*signal, *value, queue);
+            event.keep(*signal, *value, queue, behind_merge);
         }
         // Its commands may reach every texture through its resource ID where one bound a heap
         // set: the stale-reach degrade's trigger decides (`detach.rs`).

@@ -186,13 +186,21 @@ pub(crate) enum Fallback {
     FlushNothingLeft,
     /// A command buffer met a surface's bytes through an untracked use alone (`met_by`).
     MetUntracked,
+    /// An event signal kept while a surface held writes its pages did not show yet: seen at its
+    /// completion turn alone (`event_timeline.rs`).
+    SignalBehindArm,
 }
 
-const FALLBACKS: usize = Fallback::MetUntracked as usize + 1;
+const FALLBACKS: usize = Fallback::SignalBehindArm as usize + 1;
 static FALLBACK: [AtomicU64; FALLBACKS] = [const { AtomicU64::new(0) }; FALLBACKS];
 
 pub(crate) fn count(what: Fallback) {
     FALLBACK[what as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `signals` kept event signals of a batch go behind the arm ([`unarmed`]).
+pub(crate) fn count_signals_behind_arm(signals: usize) {
+    FALLBACK[Fallback::SignalBehindArm as usize].fetch_add(signals as u64, Ordering::Relaxed);
 }
 
 /// The process's counts of what [`Fallback`] names, in `WorkCounts::coherent`: every device's
@@ -235,6 +243,9 @@ pub struct CoherentFallbackCounts {
     pub flush_nothing_left: u64,
     /// Command buffers that met a surface through an untracked use alone.
     pub met_untracked: u64,
+    /// Event signals seen at their completion turn alone, as a surface held writes its pages did
+    /// not show yet when they were submitted (`event_timeline.rs`).
+    pub signals_behind_arm: u64,
 }
 
 /// The counts of [`CoherentFallbackCounts`] so far.
@@ -259,6 +270,7 @@ pub fn fallback_counts() -> CoherentFallbackCounts {
         host_writes_opened: read(Fallback::HostWriteOpened),
         flush_nothing_left: read(Fallback::FlushNothingLeft),
         met_untracked: read(Fallback::MetUntracked),
+        signals_behind_arm: read(Fallback::SignalBehindArm),
     }
 }
 
@@ -1472,6 +1484,24 @@ pub fn unmapped(bytes: Range<u64>) {
 /// Whether any surface is tracked, one lock: while none is, a completion does nothing here.
 pub(crate) fn surfaces_tracked() -> bool {
     !all().read().unwrap().is_empty()
+}
+
+/// Whether a tracked surface holds writes of a command buffer not completed yet, open or running,
+/// which its pages show only once that completion arms them: a signal submitted now is seen at
+/// its completion turn alone (`event_timeline.rs`). Called by a submission, under the scheduler's
+/// lock: it waits for no lock, and a lock another thread holds answers yes.
+pub(crate) fn unarmed() -> bool {
+    let Ok(all) = all().try_read() else {
+        return true;
+    };
+    let holds = |state: &State| {
+        state.tracked && !state.closed && !(state.open.is_empty() && state.running.is_empty())
+    };
+    all.iter().any(|surface| match surface.state.try_lock() {
+        Ok(state) => holds(&state),
+        Err(std::sync::TryLockError::Poisoned(state)) => holds(&state.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => true,
+    })
 }
 
 /// One line a surface: what [`Coherent::line`] says, under `label`. A surface that went comes once.

@@ -2182,9 +2182,11 @@ impl CommandBuffer {
     /// after an abandoned encoder, and for another device's event.
     pub fn encode_signal_event(&self, event: EventRef<'_>, value: u64) -> Result<(), Error> {
         // LOCAL (Atlas): a CPU waiter on a shared event reads the pages once it is signalled,
-        // before the command buffer completes: what its encoders left ahead in a surface's image
-        // goes back first, in the command buffer (`shadow_lazy::signalled_by`).
-        if matches!(event, EventRef::Shared(_)) && crate::shadow_lazy::ahead() {
+        // before the command buffer completes, and so does one on a shared event that a command
+        // buffer waiting for a plain one signals, or that completion: what its encoders left
+        // ahead in a surface's image goes back first, in the command buffer
+        // (`shadow_lazy::signalled_by`).
+        if crate::shadow_lazy::ahead() {
             self.copy_back_before_signal();
         }
         self.event_command("encode_signal_event", event, |batches, event| {
@@ -4350,6 +4352,12 @@ impl CommandBufferShared {
     /// versions, what it retained and its encoders' logs, then open its gate, which releases its
     /// waiters once the transition's [`Hold`] (and every other) is gone, and they wait for the
     /// trails below the mark. Waits from inside these steps answer as [`own`] says.
+    /// LOCAL (Atlas): the identity of what its encoders carry of shadows (`shadow::ShadowCarry`),
+    /// the key of its writes in surfaces' images (`shadow_lazy.rs`).
+    pub(crate) fn shadow_carry_id(&self) -> Option<u64> {
+        lock(&self.state).shadow_carry.as_ref().map(ShadowCarry::id)
+    }
+
     fn complete(self: &Arc<Self>, result: Result<(), CommandBufferError>) {
         // A capture replay found a primitive whose reach was not measured: its pass rewrote
         // every tile, announced once the lock is let go (below).
@@ -4369,8 +4377,7 @@ impl CommandBufferShared {
         // LOCAL (Atlas): its writes in surfaces' images trap before anything can tell the guest it
         // completed (`shadow_coherent.rs`).
         if crate::shadow_lazy::ahead() {
-            let id = lock(&self.state).shadow_carry.as_ref().map(ShadowCarry::id);
-            if let Some(id) = id {
+            if let Some(id) = self.shadow_carry_id() {
                 crate::shadow_lazy::completing(id);
             }
         }
