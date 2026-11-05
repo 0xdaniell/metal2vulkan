@@ -498,6 +498,13 @@ impl Group {
             }
             return None;
         }
+        // LOCAL (Atlas, DEEP-GPU): live `group_deadline_us` (0 or unset: none): a group whose
+        // first batch was held longer than that goes at the scheduler's next pass, so no batch
+        // waits past the deadline for a group to fill (the guest sees its completion later).
+        let deadline_us = crate::live::get("group_deadline_us").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        if deadline_us != 0 && gpu_time::host_nanos().saturating_sub(first.held_at) >= deadline_us * 1000 {
+            return None;
+        }
         let value = device.shared().queues[self.queue].pending_beyond_one()?;
         if !self.kept {
             self.kept = true;
