@@ -5,7 +5,7 @@
 //! it (Linux). Each test uses a guard of its own; only the fork tests use the process's, which
 //! nothing here closes.
 
-use crate::exit_guard::{self, hook, Busy, Call, Guard, InProcess, InProcessDevices};
+use crate::exit_guard::{self, hook, Busy, Call, CallBits, Guard, InProcess, InProcessDevices};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Barrier, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -639,11 +639,11 @@ fn a_forked_child_s_exit_does_not_wait_for_its_parent_s_sections() {
 /// Each entry point has a bit of its own.
 #[test]
 fn every_entry_point_has_a_bit_of_its_own() {
-    let mut bits = 0_u128;
+    let mut bits = CallBits::EMPTY;
     for &call in Call::ALL {
         let bit = call.bit();
         assert_eq!(bit.count_ones(), 1, "{call:?} has no bit of the word");
-        assert_eq!(bits & bit, 0, "{call:?} shares a bit");
+        assert_eq!(bits & bit, CallBits::EMPTY, "{call:?} shares a bit");
         bits |= bit;
     }
 }
@@ -2090,6 +2090,7 @@ fn the_priming_check_names_what_was_not_made() {
         SIZED_INDEX_BIND_CALLS, SPARSE_CALLS, TIMESTAMP_CALLS, UNPRIMED, YCBCR_CONVERSION_CALLS,
     };
     let has = |timestamps, device_addresses| Has {
+        host_image_copy: true,
         timestamps,
         host_query_reset: true,
         device_addresses,
@@ -2105,15 +2106,15 @@ fn the_priming_check_names_what_was_not_made() {
         sized_index_bind: true,
         ycbcr_conversion: true,
     };
-    let all = Call::ALL.iter().fold(0, |bits, call| bits | call.bit());
+    let all = Call::ALL.iter().fold(CallBits::EMPTY, |bits, call| bits | call.bit());
     assert!(missing(all, has(true, true)).is_empty());
     let made = Call::ALL
         .iter()
         .filter(|call| !UNPRIMED.contains(call))
-        .fold(0, |bits, call| bits | call.bit());
+        .fold(CallBits::EMPTY, |bits, call| bits | call.bit());
     assert!(missing(made, has(true, true)).is_empty());
     assert_eq!(
-        missing(0, has(true, true)).len(),
+        missing(CallBits::EMPTY, has(true, true)).len(),
         Call::ALL.len() - UNPRIMED.len()
     );
     for &call in Call::ALL {

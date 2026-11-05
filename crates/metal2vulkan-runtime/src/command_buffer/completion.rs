@@ -216,6 +216,8 @@ pub(crate) struct Submitted {
     pub(crate) buffer: Hold<CommandBufferShared>,
     /// It ends its command buffer: finishing it completes the command buffer.
     pub(crate) last: bool,
+    /// Exact parts attributed to this submission; absent on synthetic failure completions.
+    pub(crate) parts: Option<std::ops::Range<usize>>,
     /// The fence its submission signals after the work, when it ends its command buffer where
     /// the driver needs one, or its queue's failures are relayed: the command buffer finishes
     /// once it is signaled ([`fences`](super::fences)).
@@ -404,6 +406,14 @@ fn finish(watch: &Watch, lists: &mut FenceLists, mut finished: Vec<(usize, Submi
     else {
         return true;
     };
+    // Publish each completed batch before its signals are made visible to the guest.
+    if crate::shadow_lazy::ahead() {
+        for (_, batch) in &finished {
+            if let (Some(id), Some(parts)) = (batch.buffer.shadow_carry_id(), batch.parts.clone()) {
+                crate::shadow_lazy::completing_parts(id, parts);
+            }
+        }
+    }
     // The holds of the batches that end no command buffer go first, their work completed: a
     // detach that sees one of their signals detaches what only they held (`detach.rs`).
     for (_, batch) in &mut finished {
@@ -415,7 +425,7 @@ fn finish(watch: &Watch, lists: &mut FenceLists, mut finished: Vec<(usize, Submi
     // anything, their signals among them, can tell the guest the work ended
     // (`shadow_coherent.rs`); the command buffer's own completion finds them armed.
     if crate::shadow_lazy::ahead() {
-        for (_, batch) in finished.iter().filter(|(_, batch)| batch.last) {
+        for (_, batch) in finished.iter().filter(|(_, batch)| batch.last && batch.parts.is_some()) {
             if let Some(id) = batch.buffer.shadow_carry_id() {
                 crate::shadow_lazy::completing(id);
             }

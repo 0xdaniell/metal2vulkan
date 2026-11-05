@@ -460,7 +460,8 @@ impl CommandBufferShared {
             .map_err(|error| recording_error(device, error))?;
         // LOCAL (Atlas): what trapping surfaces' records left in their images since the commit's
         // copy back, then what the CPU wrote of them before the signal it waited for.
-        let waited = (state.shadow_carry.as_ref()).is_some_and(|carry| carry.waited_before(range.end));
+        let waited =
+            (state.shadow_carry.as_ref()).is_some_and(|carry| carry.plans_copy_back(range.end));
         if waited {
             self.record_copies_back_before(&mut state, range.clone())?;
         }
@@ -1110,6 +1111,7 @@ impl CommandBufferShared {
                 value: at.value,
                 buffer: self.hold(),
                 last,
+                parts: Some(range.clone()),
                 fence,
                 signals: kept
                     .into_iter()
@@ -1225,6 +1227,9 @@ impl CommandBufferShared {
         };
         if copies.is_empty() {
             return Ok(());
+        }
+        if let Some(carry) = state.shadow_carry.as_mut() {
+            carry.copied_back_at_plan();
         }
         let device = &self.device;
         let mut uses = Vec::new();

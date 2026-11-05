@@ -267,33 +267,48 @@ static SECTIONS: AtomicU64 = AtomicU64::new(0);
 /// The entry points ([`Call`]) called in sections that ended since the hook was last registered
 /// at a device after a load of a shared object ([`register_device`], they were the process's), one
 /// bit each.
-static CALLED: CalledWord = CalledWord([AtomicU64::new(0), AtomicU64::new(0)]);
+static CALLED: CalledWord = CalledWord([const { AtomicU64::new(0) }; 4]);
 
-/// One bit per entry point of the table ([`Call::bit`]), as two atomic halves: the table
-/// outgrew 64 bits with the render host step's entry points.
-struct CalledWord([AtomicU64; 2]);
-
-impl CalledWord {
-    /// Set `calls`; the bits set before.
-    fn fetch_or(&self, calls: u128) -> u128 {
-        let low = self.0[0].fetch_or(calls as u64, Ordering::Relaxed);
-        let high = self.0[1].fetch_or((calls >> 64) as u64, Ordering::Relaxed);
-        u128::from(low) | (u128::from(high) << 64)
-    }
-
-    /// Clear every bit: a load of a shared object since (a driver or layer loaded again makes
-    /// its statics again at each entry point's first call).
-    fn clear(&self) {
-        self.0[0].store(0, Ordering::Relaxed);
-        self.0[1].store(0, Ordering::Relaxed);
-    }
-
-    /// The bits set.
+/// A bit per entry point. Kept in two halves so the table may grow beyond 128 calls.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct CallBits(pub(crate) [u128; 2]);
+impl CallBits {
+    pub(crate) const EMPTY: Self = Self([0, 0]);
+    pub(crate) fn is_empty(self) -> bool { self == Self::EMPTY }
     #[cfg(test)]
-    fn load(&self) -> u128 {
-        let low = self.0[0].load(Ordering::Relaxed);
-        let high = self.0[1].load(Ordering::Relaxed);
-        u128::from(low) | (u128::from(high) << 64)
+    pub(crate) fn count_ones(self) -> u32 { self.0[0].count_ones() + self.0[1].count_ones() }
+}
+impl std::ops::BitOr for CallBits {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self { Self([self.0[0] | rhs.0[0], self.0[1] | rhs.0[1]]) }
+}
+impl std::ops::BitOrAssign for CallBits {
+    fn bitor_assign(&mut self, rhs: Self) { *self = *self | rhs; }
+}
+impl std::ops::BitAnd for CallBits {
+    type Output = Self;
+    fn bitand(self, rhs: Self) -> Self { Self([self.0[0] & rhs.0[0], self.0[1] & rhs.0[1]]) }
+}
+impl std::ops::Not for CallBits {
+    type Output = Self;
+    fn not(self) -> Self { Self([!self.0[0], !self.0[1]]) }
+}
+
+struct CalledWord([AtomicU64; 4]);
+impl CalledWord {
+    fn fetch_or(&self, calls: CallBits) -> CallBits {
+        let halves = [calls.0[0] as u64, (calls.0[0] >> 64) as u64,
+                      calls.0[1] as u64, (calls.0[1] >> 64) as u64];
+        let old = std::array::from_fn::<_, 4, _>(|i| self.0[i].fetch_or(halves[i], Ordering::Relaxed));
+        CallBits([u128::from(old[0]) | (u128::from(old[1]) << 64),
+                  u128::from(old[2]) | (u128::from(old[3]) << 64)])
+    }
+    fn clear(&self) { for word in &self.0 { word.store(0, Ordering::Relaxed); } }
+    #[cfg(test)]
+    fn load(&self) -> CallBits {
+        let old = std::array::from_fn::<_, 4, _>(|i| self.0[i].load(Ordering::Relaxed));
+        CallBits([u128::from(old[0]) | (u128::from(old[1]) << 64),
+                  u128::from(old[2]) | (u128::from(old[3]) << 64)])
     }
 }
 
@@ -513,6 +528,10 @@ calls! {
     CmdDrawMeshTasksIndirectCount => c"vkCmdDrawMeshTasksIndirectCountEXT",
     CmdExecuteGeneratedCommands => c"vkCmdExecuteGeneratedCommandsEXT",
     CmdPreprocessGeneratedCommands => c"vkCmdPreprocessGeneratedCommandsEXT",
+    InvalidateMappedMemoryRanges => c"vkInvalidateMappedMemoryRanges",
+    TransitionImageLayout => c"vkTransitionImageLayoutEXT",
+    CopyMemoryToImage => c"vkCopyMemoryToImageEXT",
+    CopyImageToMemory => c"vkCopyImageToMemoryEXT",
 }
 
 /// The entry points a host step may call (`CommandBufferShared::host_step`): what a dispatch
@@ -610,11 +629,12 @@ pub(crate) const HOST_STEP: &[Call] = &[
 ];
 
 impl Call {
-    /// Its bit. The table fills 113 of the word's 128 (widened from 64): when it next outgrows the
-    /// word, widen the word (here, [`CALLED`], `PENDING` and the priming's calls); do not add a
-    /// second table.
-    pub(crate) fn bit(self) -> u128 {
-        1 << self as u32
+    /// The unique bit for this entry point.
+    pub(crate) fn bit(self) -> CallBits {
+        let n = self as usize;
+        let mut bits = CallBits::EMPTY;
+        bits.0[n / 128] = 1_u128 << (n % 128);
+        bits
     }
 }
 
@@ -622,7 +642,7 @@ thread_local! {
     /// The sections in progress on this thread (of every guard).
     static OWN: Cell<usize> = const { Cell::new(0) };
     /// The entry points ([`Call`]) this thread called since its last section ended.
-    static PENDING: Cell<u128> = const { Cell::new(0) };
+    static PENDING: Cell<CallBits> = const { Cell::new(CallBits::EMPTY) };
     /// This thread is one of the runtime's own ([`spawn`]).
     static RUNTIME: Cell<bool> = const { Cell::new(false) };
     /// The program's code this thread is running ([`program`]).
@@ -793,10 +813,10 @@ impl Drop for Busy<'_> {
             // After the section's Vulkan calls, which may have registered a destructor.
             let calls = PENDING.with(|pending| {
                 let calls = pending.get();
-                pending.set(0);
+                pending.set(CallBits::EMPTY);
                 calls
             });
-            let first = calls & !CALLED.fetch_or(calls) != 0;
+            let first = !(calls & !CALLED.fetch_or(calls)).is_empty();
             let ended = SECTIONS.fetch_add(1, Ordering::Relaxed) + 1;
             if (first || ended.is_power_of_two()) && !self.guard.is_closed() {
                 register_again();
@@ -1523,5 +1543,5 @@ pub(crate) fn sections() -> u64 {
 /// Whether a section that ended called `call`.
 #[cfg(test)]
 pub(crate) fn was_called(call: Call) -> bool {
-    CALLED.load() & call.bit() != 0
+    !(CALLED.load() & call.bit()).is_empty()
 }

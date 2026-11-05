@@ -2255,6 +2255,7 @@ impl<M> ShadowSync<M> {
             left: self.carry.left,
             late: std::mem::take(&mut self.carry.late),
             noted: std::mem::take(&mut self.carry.noted),
+            copy_back_at_plan: self.carry.copy_back_at_plan,
         };
         carry.entries.append(&mut self.carry.entries);
         for entry in &self.entries {
@@ -2336,6 +2337,11 @@ pub(super) struct ShadowCarry {
     /// LOCAL (Atlas): its writes through other imports of trapping surfaces whose parts are not
     /// all recorded yet ([`parts_recorded`](Self::parts_recorded)).
     noted: super::shadow_lazy::Noted,
+    /// LOCAL (Atlas): its commit's copy back of a trapping surface it reads through another
+    /// import (`shadow_lazy::met_by`) was not made, every record running then not planned yet
+    /// (`shadow_coherent::Coherent::before_flush`): its first batch that meets the bytes copies
+    /// back as it is planned, as a late batch does ([`plans_copy_back`](Self::plans_copy_back)).
+    copy_back_at_plan: bool,
 }
 
 /// LOCAL (Atlas): the trapping surfaces (`shadow_coherent.rs`) whose standing an encoder took
@@ -2360,7 +2366,7 @@ pub(super) struct LateCopies {
     waited_from: Option<usize>,
     /// Each surface noted, with the part of the wait it was noted after, whether an earlier
     /// encoder of the command buffer had left writes ahead in its image then, and the count of
-    /// writes of its bytes its standing was taken at (`shadow_lazy::Lazy::taken_written`).
+    /// writes of its bytes its standing was taken at (`shadow_lazy::Lazy::take`).
     shadows: Vec<(usize, bool, u64, Arc<ShadowCopies>)>,
 }
 
@@ -2374,6 +2380,7 @@ impl Default for ShadowCarry {
             left: false,
             late: LateCopies::default(),
             noted: Vec::new(),
+            copy_back_at_plan: false,
         }
     }
 }
@@ -2420,6 +2427,7 @@ impl ShadowCarry {
     /// LOCAL (Atlas): its encoders so far recorded all their parts before `end`
     /// (`command_buffer::State::recorded`): their writes through other imports lie before it.
     pub(super) fn parts_recorded(&mut self, end: usize) {
+        super::shadow_lazy::coherent_parts_recorded(self.id, end);
         if !self.noted.is_empty() {
             super::shadow_lazy::parts_recorded(&mut self.noted, self.id, end);
         }
@@ -2429,6 +2437,29 @@ impl ShadowCarry {
     /// next use, and a first copy in of one this command buffer stood behind still reads as that.
     pub(super) fn clear(&mut self) {
         self.entries.clear();
+    }
+
+    /// LOCAL (Atlas): its commit's copy back was left to the scheduler's planning
+    /// ([`ShadowCarry::copy_back_at_plan`]).
+    pub(super) fn copy_back_at_plan(&mut self) {
+        self.copy_back_at_plan = true;
+    }
+
+    /// LOCAL (Atlas): whether its next batch that meets a trapping surface's bytes copies back
+    /// what runs as it is planned (`shadow_lazy::before_late_batch`): its work waits for a shared
+    /// event before the batch's end, or its commit left the copy back to it. A commit's copy back
+    /// is planned when the scheduler takes it, after every command buffer committed before it,
+    /// so a record whose command buffer the scheduler had not taken in yet is left out though
+    /// nothing holds it; as this batch is planned, under the scheduler's lock, each such record
+    /// is planned or held for an event, which it keeps (lane
+    /// `surface_coherent_an_import_read_past_a_held_batch_sees_a_planned_write`).
+    pub(super) fn plans_copy_back(&self, end: usize) -> bool {
+        self.copy_back_at_plan || self.waited_before(end)
+    }
+
+    /// LOCAL (Atlas): a batch of it recorded the copy back its commit left to it.
+    pub(super) fn copied_back_at_plan(&mut self) {
+        self.copy_back_at_plan = false;
     }
 
     /// LOCAL (Atlas): whether work before part `end` waits for a shared event: a batch ending there
@@ -2508,22 +2539,25 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
                 // earlier encoder left is taken after the wait too (`Lazy::take`): its copy in is
                 // the batch's alone, which takes the texels the CPU changed where any write the
                 // pages lack meets them (`shadow_coherent::Coherent::taking_late`).
-                if let (Some(_), Some(lazy), Some(since)) = (&lazily, &copies.lazy, self.carry.late.since) {
+                let ordered_take = lazily.as_ref().is_some_and(|(_, _, deferred, _)| *deferred);
+                if let (Some((_, _, _, written)), Some(lazy)) = (&lazily, &copies.lazy) {
+                    let since = self.carry.late.since.unwrap_or(0);
                     let late = &mut self.carry.late.shadows;
                     if lazy.whole_image()
+                        && (self.carry.late.since.is_some() || ordered_take)
                         && !(late.iter()).any(|(from, _, _, known)| {
                             *from == since && known.shadow_key == copies.shadow_key
                         })
                     {
                         let left = lazy.left_open_by(self.carry.id);
-                        late.push((since, left, lazy.taken_written(), Arc::clone(copies)));
+                        late.push((since, left, *written, Arc::clone(copies)));
                     }
                 }
                 let only_read = lazily.is_some() && (copies.lazy.as_ref())
                     .is_some_and(|lazy| lazy.whole_image());
                 let (standing, held, stale) = match (&carried, lazily) {
                     (Some(carried), _) => (Standing::Current, carried.held, carried.stale),
-                    (None, Some((held, stale))) => (Standing::Current, held, stale),
+                    (None, Some((held, stale, _, _))) => (Standing::Current, held, stale),
                     (None, None) => (Standing::Unread, None, None),
                 };
                 self.entries.push(Entry {

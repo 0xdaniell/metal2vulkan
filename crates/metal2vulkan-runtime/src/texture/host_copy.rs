@@ -62,7 +62,7 @@
 use super::{Image, Owner};
 use crate::device::lock;
 use crate::error::{vulkan, Error};
-use crate::exit_guard;
+use crate::exit_guard::{self, Call};
 use ash::ext::host_image_copy::DeviceFn;
 use ash::vk;
 use metal2vulkan::error::RuntimeDriverDefect;
@@ -166,6 +166,7 @@ pub(super) unsafe fn transition(
             layer_count: vk::REMAINING_ARRAY_LAYERS,
         });
     // SAFETY: the caller's contract; the image is in `UNDEFINED`, which the move leaves.
+    if exit_guard::in_section() { exit_guard::called(Call::TransitionImageLayout); }
     unsafe { (functions.transition_image_layout_ext)(device, 1, &transition) }
         .result()
         .map_err(vulkan)
@@ -200,6 +201,7 @@ unsafe fn write(
         .dst_image_layout(vk::ImageLayout::GENERAL)
         .regions(&regions);
     // SAFETY: the caller's contract.
+    if exit_guard::in_section() { exit_guard::called(Call::CopyMemoryToImage); }
     unsafe { (functions.copy_memory_to_image_ext)(device, &info) }
         .result()
         .map_err(vulkan)
@@ -307,6 +309,7 @@ impl Image {
         to: *mut u8,
         row: u32,
     ) -> Result<bool, Error> {
+        let Some(_busy) = exit_guard::enter() else { return Ok(false); };
         let shared = self.device.shared();
         let Some(functions) = shared.host_copies.as_ref() else {
             return Ok(false);
@@ -346,6 +349,7 @@ impl Image {
             .regions(std::slice::from_ref(&region));
         // SAFETY: the caller's contract; the image is live and in `GENERAL` since it was made, and
         // the lock keeps its own `VkImage` presented.
+        if exit_guard::in_section() { exit_guard::called(Call::CopyImageToMemory); }
         unsafe { (functions.copy_image_to_memory_ext)(device, &info) }
             .result()
             .map_err(vulkan)?;
@@ -412,6 +416,7 @@ impl Image {
             .offset(start)
             .size((end - start).next_multiple_of(atom));
         // SAFETY: the memory is mapped whole for its life, and the range lies in the image's.
+        exit_guard::called(Call::InvalidateMappedMemoryRanges);
         unsafe { shared.vk().invalidate_mapped_memory_ranges(&[range]) }.map_err(vulkan)
     }
 
@@ -447,6 +452,7 @@ impl Image {
             .regions(std::slice::from_ref(&region));
         // SAFETY: as `host_write`'s; the copy writes within `bytes`, which the caller sized to
         // its layout.
+        if exit_guard::in_section() { exit_guard::called(Call::CopyImageToMemory); }
         unsafe { (functions.copy_image_to_memory_ext)(device, &info) }
             .result()
             .map_err(vulkan)?;

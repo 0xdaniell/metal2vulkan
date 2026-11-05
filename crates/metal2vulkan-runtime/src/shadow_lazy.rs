@@ -326,6 +326,7 @@ pub(crate) fn remapped(bytes: Range<usize>) {
             if let Some(coherent) = lazy.coherent() {
                 coherent.abandon();
             }
+            lazy.plain.fetch_add(1, Ordering::Relaxed);
             lazy.written.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -347,6 +348,7 @@ pub(crate) fn cpu_wrote(bytes: impl Fn() -> Option<Range<usize>>) {
     };
     for lazy in surfaces() {
         if lazy.over(&bytes) {
+            lazy.plain.fetch_add(1, Ordering::Relaxed);
             lazy.written.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -360,6 +362,7 @@ pub(crate) fn guest_wrote(lazy: &Lazy) {
     };
     for other in surfaces() {
         if !std::ptr::eq(Arc::as_ptr(&other), lazy) && other.over(pages) {
+            other.plain.fetch_add(1, Ordering::Relaxed);
             other.written.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -435,6 +438,40 @@ pub(crate) fn completing(id: u64) {
     }
 }
 
+/// Associate the records left by the ended encoder with its last recorded part.
+pub(crate) fn coherent_parts_recorded(id: u64, end: usize) {
+    if crate::shadow_coherent::surfaces_tracked() {
+        for lazy in surfaces() {
+            if let Some(coherent) = lazy.coherent() {
+                coherent.parts_recorded(id, end);
+            }
+        }
+    }
+}
+
+/// A batch's parts are complete; later parts of its command buffer may still be waiting.
+pub(crate) fn completing_parts(id: u64, parts: std::ops::Range<usize>) {
+    if crate::shadow_coherent::surfaces_tracked() {
+        for lazy in surfaces() {
+            if let Some(coherent) = lazy.coherent() {
+                coherent.completing_parts(id, parts.clone());
+            }
+        }
+    }
+}
+
+pub(crate) fn failed(id: u64) {
+    // Its batches will never be planned: it must not stay in `unplanned` (whose bound clears all).
+    planned(id);
+    if crate::shadow_coherent::surfaces_tracked() {
+        for lazy in surfaces() {
+            if let Some(coherent) = lazy.coherent() {
+                coherent.failed(id);
+            }
+        }
+    }
+}
+
 /// Whether any surface is lazy, one atomic read: while none is, a commit does nothing here.
 pub(crate) fn active() -> bool {
     ANY.load(Ordering::Relaxed)
@@ -475,6 +512,8 @@ pub(super) fn note_writes(uses: &[Use<ResourceKey>], id: u64, noted: &mut Noted)
                 let count = lazy.written.fetch_add(1, Ordering::Relaxed) + 1;
                 if lazy.note_beside(count, id, used) {
                     noted.push((Arc::downgrade(&lazy), count));
+                } else {
+                    lazy.plain.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -926,6 +965,8 @@ struct Stood {
     held: Option<[u32; 4]>,
     stale: Option<[u32; 4]>,
     written: u64,
+    /// [`Lazy::plain`] as the encoder left it.
+    plain: u64,
     epoch: u64,
 }
 
@@ -1031,6 +1072,7 @@ struct BesideWrite {
     /// open ([`parts_recorded`]).
     part: usize,
     area: Option<[u32; 4]>,
+    copied: bool,
 }
 
 const BESIDE_KEPT: usize = 256;
@@ -1039,10 +1081,11 @@ const BESIDE_KEPT: usize = 256;
 pub(crate) struct Lazy {
     truth: OnceLock<(ResourceKey, Option<ResourceKey>, UseRange)>,
     written: AtomicU64,
+    /// LOCAL (Atlas): the writes counted in [`Lazy::written`] that left no [`Beside`] entry
+    /// (CPU writes, remaps, writes it did not keep): an ordered take may not pass over them.
+    plain: AtomicU64,
     /// LOCAL (Atlas): [`Beside`], of a trapping surface.
     beside: Mutex<Beside>,
-    /// LOCAL (Atlas): [`Lazy::written`] as the last standing taken found it.
-    taken_written: AtomicU64,
     stood: Mutex<Option<Stood>>,
     resynced: Mutex<Instant>,
     /// The [`Device`] its queue comes from.
@@ -1087,8 +1130,8 @@ impl Lazy {
             Arc::new(Lazy {
                 truth: OnceLock::new(),
                 written: AtomicU64::new(0),
+                plain: AtomicU64::new(0),
                 beside: Mutex::default(),
-                taken_written: AtomicU64::new(0),
                 stood: Mutex::new(None),
                 resynced: Mutex::new(Instant::now()),
                 device: Arc::new(device.clone()),
@@ -1426,6 +1469,7 @@ impl Lazy {
             held,
             stale,
             written: self.written.load(Ordering::Relaxed),
+            plain: self.plain.load(Ordering::Relaxed),
             epoch: EPOCH.load(Ordering::Relaxed),
         });
     }
@@ -1443,7 +1487,8 @@ impl Lazy {
     }
 
     /// Where the image stands for an encoder that met `touched`, of a command buffer of identity
-    /// `id`: `Some((held, stale))` where it needs no copy in (the module docs).
+    /// `id`: `Some((held, stale, deferred, written))` where it can reuse the standing (the
+    /// module docs). `written` belongs to this particular take, not to a shared last-take slot.
     ///
     /// LOCAL (Atlas): with `waited` (the command buffer waits for a shared event before this
     /// encoder, `shadow::LateCopies`), a trapping surface's standing its own earlier encoder left
@@ -1456,21 +1501,26 @@ impl Lazy {
         id: u64,
         touched: u64,
         waited: bool,
-    ) -> Option<(Option<[u32; 4]>, Option<[u32; 4]>)> {
+    ) -> Option<(Option<[u32; 4]>, Option<[u32; 4]>, bool, u64)> {
         // Tracked from here: nothing its copy in reads can change unseen.
         let coherent = self.coherent().filter(|coherent| coherent.tracks());
         if coherent.is_none() {
             self.seal_beside();
         }
+        if let Some(coherent) = coherent.filter(|_| waited) {
+            coherent.late_noted(id);
+        }
         let own = waited && coherent.is_some() && self.stood_by(id);
-        let taken = self.take_standing(id, touched, coherent.is_some(), own);
+        let ordered = coherent.is_some_and(|coherent| coherent.needs_ordered_take(id));
+        let taken = self.take_standing(id, touched, coherent.is_some(), own, ordered);
+        let deferred = taken.is_some() && ordered;
         match coherent {
-            Some(_) if own => taken,
+            Some(_) if own || deferred => taken.map(|(held, stale, written)| (held, stale, deferred, written)),
             Some(coherent) => {
-                let stale = coherent.taking(taken.is_none());
-                taken.map(|(held, was)| (held, bounding_stale(was, stale)))
+                let stale = coherent.taking(id, taken.is_none());
+                taken.map(|(held, was, written)| (held, bounding_stale(was, stale), false, written))
             }
-            None => taken,
+            None => taken.map(|(held, stale, written)| (held, stale, false, written)),
         }
     }
 
@@ -1519,7 +1569,7 @@ impl Lazy {
                 beside.lost = beside.lost.max(gone.count);
             }
         }
-        beside.writes.push_back(BesideWrite { count, id, part: usize::MAX, area });
+        beside.writes.push_back(BesideWrite { count, id, part: usize::MAX, area, copied: false });
         true
     }
 
@@ -1565,12 +1615,12 @@ impl Lazy {
         if self.written.load(Ordering::Relaxed) == written {
             return Vec::new();
         }
-        let beside = self.beside.lock().unwrap();
+        let mut beside = self.beside.lock().unwrap();
         let mut unknown = beside.lost > written;
         let (mut held, mut uncommitted) = (false, false);
         let mut areas: Vec<[u32; 4]> = Vec::new();
-        for write in beside.writes.iter().copied() {
-            if write.count <= written || write.id == id {
+        for write in beside.writes.iter_mut() {
+            if write.count <= written || write.id == id || write.copied {
                 continue;
             }
             match ordered(write.id, write.part) {
@@ -1589,6 +1639,7 @@ impl Lazy {
                 }
             }
             let area = write.area.unwrap_or_else(|| coherent.whole());
+            write.copied = true;
             if !areas.contains(&area) {
                 areas.push(area);
             }
@@ -1606,10 +1657,11 @@ impl Lazy {
         areas
     }
 
-    /// LOCAL (Atlas): [`Lazy::written`] as the last standing taken found it, for its note
-    /// (`shadow::LateCopies`).
-    pub(super) fn taken_written(&self) -> u64 {
-        self.taken_written.load(Ordering::Relaxed)
+    /// LOCAL (Atlas): every write of its bytes since `stood` was taken is kept in [`Beside`], for
+    /// a held batch's late copy in to take: none is a plain one, and none fell out of the list.
+    fn beside_covers(&self, stood: &Stood) -> bool {
+        stood.plain == self.plain.load(Ordering::Relaxed)
+            && self.beside.lock().unwrap().lost <= stood.written
     }
 
     /// Whether its standing is one an encoder of the command buffer `id` left.
@@ -1623,7 +1675,8 @@ impl Lazy {
         touched: u64,
         tracked: bool,
         own: bool,
-    ) -> Option<(Option<[u32; 4]>, Option<[u32; 4]>)> {
+        ordered: bool,
+    ) -> Option<(Option<[u32; 4]>, Option<[u32; 4]>, u64)> {
         report();
         let Some(stood) = *self.stood.lock().unwrap() else {
             REFUSED_BY[Refused::NoStanding as usize].fetch_add(1, Ordering::Relaxed);
@@ -1631,7 +1684,9 @@ impl Lazy {
         };
         let refused = if stood.touched != touched {
             Some(Refused::Touched)
-        } else if stood.written != self.written.load(Ordering::Relaxed) {
+        } else if stood.written != self.written.load(Ordering::Relaxed)
+            && !(ordered && self.beside_covers(&stood))
+        {
             Some(Refused::Written)
         } else if stood.epoch != EPOCH.load(Ordering::Relaxed) {
             Some(Refused::Epoch)
@@ -1667,9 +1722,8 @@ impl Lazy {
                 return None;
             }
         }
-        self.taken_written.store(stood.written, Ordering::Relaxed);
         TAKEN.fetch_add(1, Ordering::Relaxed);
         self.taken.fetch_add(1, Ordering::Relaxed);
-        Some((stood.held, stood.stale))
+        Some((stood.held, stood.stale, stood.written))
     }
 }

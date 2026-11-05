@@ -72,7 +72,7 @@
 use crate::draw_source::SizedIndexBind;
 use crate::dynamic_state::{ColorWriteMasks, ExtendedDynamicState};
 use crate::error::{vulkan, Error};
-use crate::exit_guard::Call;
+use crate::exit_guard::{Call, CallBits};
 use crate::generated_commands::{
     Commands, ExecutionSetCreateInfo, ExecutionSetPipelineInfo, ExecutionSetToken,
     LayoutCreateInfo, LayoutToken, EXECUTION_SET_PIPELINES, INDIRECT_BINDABLE, TOKEN_DISPATCH,
@@ -108,6 +108,11 @@ pub(crate) const UNPRIMED: [Call; 9] = [
     Call::CmdExecuteGeneratedCommands,
     Call::CmdPreprocessGeneratedCommands,
     Call::GetImageSubresourceLayout,
+];
+
+/// Host copies on an image format the primer can make.
+pub(crate) const HOST_IMAGE_COPY_CALLS: [Call; 3] = [
+    Call::TransitionImageLayout, Call::CopyMemoryToImage, Call::CopyImageToMemory,
 ];
 
 /// The table's entry points a queue family that writes no timestamps (`timestampValidBits` 0)
@@ -368,6 +373,7 @@ fn specialization() -> vk::SpecializationInfo<'static> {
 /// calibrated timestamps, and the render encoder's commands of [`PrimedDraws`].
 #[derive(Clone, Copy)]
 pub(crate) struct Has {
+    pub(crate) host_image_copy: bool,
     pub(crate) timestamps: bool,
     pub(crate) host_query_reset: bool,
     pub(crate) device_addresses: bool,
@@ -438,6 +444,7 @@ pub(super) unsafe fn prime(
     calibration: Option<Calibration>,
     drawn: PrimedDraws,
     ycbcr: Option<vk::SamplerYcbcrConversionCreateInfo<'static>>,
+    host_copies: Option<&ash::ext::host_image_copy::DeviceFn>,
 ) -> Result<(), Error> {
     let mut primer = Primer {
         device,
@@ -448,7 +455,7 @@ pub(super) unsafe fn prime(
         drawn,
         // SAFETY: the caller's.
         memory: unsafe { instance.get_physical_device_memory_properties(physical) },
-        calls: 0,
+        calls: CallBits::EMPTY,
         held: Vec::new(),
     };
     // SAFETY: the caller's.
@@ -462,6 +469,10 @@ pub(super) unsafe fn prime(
             })
             .and_then(|()| primer.sparse(queues, has.sparse_binding))
             .and_then(|()| primer.ycbcr(ycbcr))
+            .and_then(|()| match host_copies {
+                Some(functions) => primer.host_image_copy(instance, physical, functions),
+                None => Ok(()),
+            })
     };
     // SAFETY: the submission completed, or was never made, or the device is lost; nothing else
     // uses the objects held.
@@ -494,13 +505,14 @@ pub(super) unsafe fn prime(
 /// [`COLOR_WRITE_MASK_CALLS`], [`DEPTH_BIAS_CALLS`] and [`SIZED_INDEX_BIND_CALLS`] where it has
 /// not their commands, and those of [`YCBCR_CONVERSION_CALLS`] where it converts no YCbCr format,
 /// that `calls` (one bit each) does not hold.
-pub(crate) fn missing(calls: u128, has: Has) -> Vec<Call> {
+pub(crate) fn missing(calls: CallBits, has: Has) -> Vec<Call> {
     Call::ALL
         .iter()
         .copied()
         .filter(|&call| {
-            calls & call.bit() == 0
+            (calls & call.bit()).is_empty()
                 && !UNPRIMED.contains(&call)
+                && (has.host_image_copy || !HOST_IMAGE_COPY_CALLS.contains(&call))
                 && (has.timestamps || !TIMESTAMP_CALLS.contains(&call))
                 && ((has.timestamps && has.host_query_reset)
                     || !HOST_QUERY_RESET_CALLS.contains(&call))
@@ -553,12 +565,81 @@ struct Primer<'a> {
     drawn: PrimedDraws,
     memory: vk::PhysicalDeviceMemoryProperties,
     /// The table's entry points called, one bit each.
-    calls: u128,
+    calls: CallBits,
     /// What was made, released last first.
     held: Vec<Release>,
 }
 
 impl Primer<'_> {
+    /// Prime host image copy where an RGBA host-transfer image can be made. If the format is
+    /// unsupported, the calls stay unprimed and their first section registers the hook again.
+    unsafe fn host_image_copy(
+        &mut self,
+        instance: &ash::Instance,
+        physical: vk::PhysicalDevice,
+        functions: &ash::ext::host_image_copy::DeviceFn,
+    ) -> Result<(), Error> {
+        let format = vk::Format::R8G8B8A8_UNORM;
+        let usage = vk::ImageUsageFlags::HOST_TRANSFER_EXT;
+        if unsafe {
+            instance.get_physical_device_image_format_properties(
+                physical, format, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL,
+                usage, vk::ImageCreateFlags::empty(),
+            )
+        }.is_err() {
+            return Ok(());
+        }
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D { width: 2, height: 1, depth: 1 })
+            .mip_levels(1).array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL).usage(usage)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let device = self.device;
+        let image = unsafe { device.create_image(&info, None) }.map_err(vulkan)?;
+        let requirements = unsafe { device.get_image_memory_requirements(image) };
+        let memory = match unsafe { self.allocate(requirements, vk::MemoryPropertyFlags::empty(), false) } {
+            Ok(memory) => memory,
+            Err(error) => {
+                unsafe { release::object(device, image) };
+                return Err(error);
+            }
+        };
+        self.hold(image);
+        unsafe { device.bind_image_memory(image, memory, 0) }.map_err(vulkan)?;
+        let subresource = vk::ImageSubresourceLayers::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+        let transition = vk::HostImageLayoutTransitionInfoEXT::default()
+            .image(image).old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .subresource_range(vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1));
+        unsafe { (functions.transition_image_layout_ext)(device.handle(), 1, &transition) }
+            .result().map_err(vulkan)?;
+        self.made(Call::TransitionImageLayout);
+        let input = [0u32; 2];
+        let region = vk::MemoryToImageCopyEXT::default()
+            .host_pointer(input.as_ptr().cast()).image_subresource(subresource)
+            .image_extent(vk::Extent3D { width: 2, height: 1, depth: 1 });
+        let write = vk::CopyMemoryToImageInfoEXT::default().dst_image(image)
+            .dst_image_layout(vk::ImageLayout::GENERAL).regions(std::slice::from_ref(&region));
+        unsafe { (functions.copy_memory_to_image_ext)(device.handle(), &write) }
+            .result().map_err(vulkan)?;
+        self.made(Call::CopyMemoryToImage);
+        let mut output = [0u32; 2];
+        let region = vk::ImageToMemoryCopyEXT::default()
+            .host_pointer(output.as_mut_ptr().cast()).image_subresource(subresource)
+            .image_extent(vk::Extent3D { width: 2, height: 1, depth: 1 });
+        let read = vk::CopyImageToMemoryInfoEXT::default().src_image(image)
+            .src_image_layout(vk::ImageLayout::GENERAL).regions(std::slice::from_ref(&region));
+        unsafe { (functions.copy_image_to_memory_ext)(device.handle(), &read) }
+            .result().map_err(vulkan)?;
+        self.made(Call::CopyImageToMemory);
+        Ok(())
+    }
+
     /// `call` was made.
     fn made(&mut self, call: Call) {
         self.calls |= call.bit();
@@ -962,6 +1043,9 @@ impl Primer<'_> {
                 .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
                 .map_err(vulkan)?;
             self.made(Call::MapMemory);
+            let range = vk::MappedMemoryRange::default().memory(memory).offset(0).size(vk::WHOLE_SIZE);
+            device.invalidate_mapped_memory_ranges(&[range]).map_err(vulkan)?;
+            self.made(Call::InvalidateMappedMemoryRanges);
             if device_addresses {
                 let info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
                 device.get_buffer_device_address(&info);

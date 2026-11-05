@@ -2579,8 +2579,17 @@ impl CommandBuffer {
                         .collect();
                     crate::shadow_lazy::met_by(&summaries, &bytes)
                 };
+                // LOCAL (Atlas): a trapping surface whose records all ran unplanned leaves the
+                // copy back to this command buffer's planning (`ShadowCarry::plans_copy_back`).
+                let mut at_plan = false;
                 for surface in met {
-                    surface.flush(crate::shadow_coherent::SyncBy::GpuReader);
+                    let flushed = surface.flush(crate::shadow_coherent::SyncBy::GpuReader);
+                    at_plan |= flushed.is_none() && surface.coherent().is_some();
+                }
+                if at_plan {
+                    if let Some(carry) = self.state().shadow_carry.as_mut() {
+                        carry.copy_back_at_plan();
+                    }
                 }
             }
             {
@@ -4254,6 +4263,7 @@ impl CommandBufferShared {
                 value: values[vk_queue],
                 buffer: self.hold(),
                 last: true,
+                parts: None,
                 fence,
                 signals: Vec::new(),
                 holds: Vec::new(),
@@ -4404,7 +4414,11 @@ impl CommandBufferShared {
         // completed (`shadow_coherent.rs`).
         if crate::shadow_lazy::ahead() {
             if let Some(id) = self.shadow_carry_id() {
-                crate::shadow_lazy::completing(id);
+                if result.is_ok() && lock(&self.state).failure.is_none() {
+                    crate::shadow_lazy::completing(id);
+                } else {
+                    crate::shadow_lazy::failed(id);
+                }
             }
         }
         {

@@ -2969,6 +2969,18 @@ impl Device {
         // SAFETY: `raw` is a live image of this device.
         let requirements = unsafe { raw_device.get_image_memory_requirements(raw) };
         let mut requirements = shared.textures.placement().place(requirements);
+        // A trapping image may be invalidated by the host while other images occupy the same
+        // memory block. Reserve whole non-coherent atoms for it so that invalidating its entire
+        // placement never includes another placement's bytes. Vulkan limits the atom size to 256.
+        if host_reads && plan.usage.contains(ImageUsageFlags::HOST_TRANSFER) {
+            let Some(size) = requirements.size.checked_next_multiple_of(256) else {
+                // SAFETY: the image was just created and is not bound or in use.
+                unsafe { release::object(raw_device, raw) };
+                return Err(Error::OutOfMemory(MemoryKind::Device));
+            };
+            requirements.size = size;
+            requirements.alignment = requirements.alignment.max(256);
+        }
         // Its host copies read and write through the host's mapping of its memory, which the
         // host reads slowly where it does not cache it: such memory of the class where the
         // device has it, else `Shared` memory's with unified memory

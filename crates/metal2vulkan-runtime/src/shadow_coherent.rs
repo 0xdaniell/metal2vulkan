@@ -87,7 +87,7 @@ impl Rehearsal {
             std::thread::sleep(running);
             self.0.completing(id);
         }
-        if let Some(stale) = take.then(|| self.0.taking(false)).flatten() {
+        if let Some(stale) = take.then(|| self.0.taking(0, false)).flatten() {
             self.0.copied_in(texels(stale));
         }
         self.0.presented();
@@ -101,7 +101,7 @@ const SWITCH: &str = "surface_coherent";
 const DISPLAY: &str = "surface_coherent_display";
 pub(crate) const PAGE: u64 = 4096;
 const HOLD_MAX_S: u64 = 30;
-/// Records apart at most: past it the done ones join, as the image holds every texel between.
+/// Armed rectangles kept separately before the arm cache is cleared.
 const RECORDS: usize = 8;
 const PROBE_GIVEN_UP: Duration = Duration::from_millis(1);
 const DEFAULT_WAIT_MS: u64 = 50;
@@ -476,6 +476,15 @@ impl Layout {
     }
 }
 
+/// The rectangle bounding both, where either may be none (`bounding` wants both).
+fn joined(a: Option<[u32; 4]>, b: Option<[u32; 4]>) -> Option<[u32; 4]> {
+    match (a, b) {
+        (Some(_), Some(_)) => bounding(a, b),
+        (a, None) => a,
+        (None, b) => b,
+    }
+}
+
 fn meet(a: [u32; 4], b: [u32; 4]) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
@@ -491,10 +500,16 @@ fn texels(area: [u32; 4]) -> u64 {
 /// One write left in the image.
 #[derive(Clone, Copy, Debug)]
 struct Record {
-    /// The command buffer's identity (`shadow::ShadowCarry::id`), 0 once several joined.
+    /// The command buffer's identity (`shadow::ShadowCarry::id`).
     id: u64,
+    /// Experimental: stable identity of this encoder's write group, unique within the surface.
+    /// Tickets must use this identity rather than the legacy commit-order sequence.
+    #[allow(dead_code)]
+    write_id: u64,
     /// Its place among records committed: what a GPU copy back moved it by.
     seq: u64,
+    /// Encoder parts through which this write was recorded; MAX until the encoder ends.
+    part_end: usize,
     area: [u32; 4],
 }
 
@@ -596,6 +611,8 @@ struct State {
     /// A GPU copy back in flight, up to this sequence: 0 for none.
     flushing: u64,
     seq: u64,
+    /// Last identity allocated; never reused while this surface exists.
+    next_write_id: u64,
     /// Rectangles whose pages are armed: nothing to do for what one holds.
     armed: Vec<[u32; 4]>,
     /// A probe armed every held page: the next fault holds them again.
@@ -607,6 +624,16 @@ struct State {
     guest: Option<[u32; 4]>,
     /// Each open page, as it was before the guest's write.
     snapshots: BTreeMap<u64, Box<[u8]>>,
+    /// LOCAL (Atlas): a copy of `guest`/`snapshots` kept for a held batch that is pending
+    /// (an entry in `owed`), so its `taking_late` still finds them after a later command
+    /// buffer's encoder took the image's standing (`Coherent::taking`).
+    held_guest: Option<[u32; 4]>,
+    /// LOCAL (Atlas): command buffers whose encoder took this surface after a wait for a shared
+    /// event (a late note, `shadow::LateCopies`), until their late copy in is made: a held
+    /// batch may leave no record (it only reads, or its defer was refused), and a later
+    /// command buffer's `taking` must still keep the guest area for it.
+    late_waiters: Vec<u64>,
+    held_snapshots: BTreeMap<u64, Box<[u8]>>,
     /// The pages of `snapshots` are open: a write reaches them with no trap.
     opened: bool,
     frozen: Vec<u64>,
@@ -784,12 +811,17 @@ impl Coherent {
         }
         let whole = self.layout.whole();
         let area = area.unwrap_or(whole);
-        match state.open.iter_mut().find(|record| record.id == id) {
+        match state.open.iter_mut().find(|record| record.id == id && record.part_end == usize::MAX) {
             Some(record) => {
                 let joined = bounding(Some(record.area), Some(area));
                 record.area = joined.unwrap_or(whole);
             }
-            None => state.open.push(Record { id, seq: 0, area }),
+            None => {
+                state.next_write_id = state.next_write_id.checked_add(1)
+                    .expect("coherent write identity exhausted");
+                let write_id = state.next_write_id;
+                state.open.push(Record { id, write_id, seq: 0, part_end: usize::MAX, area });
+            }
         }
         self.counts.defers.fetch_add(1, Ordering::Relaxed);
         let bytes = texels(area) * self.layout.texel;
@@ -852,8 +884,8 @@ impl Coherent {
     /// The commit of `id` returned: its record may go back by a copy ordered after it.
     pub(crate) fn committed(&self, id: u64) {
         let mut state = self.lock();
-        if let Some(at) = state.open.iter().position(|record| record.id == id) {
-            let mut record = state.open.swap_remove(at);
+        while let Some(at) = state.open.iter().position(|record| record.id == id) {
+            let mut record = state.open.remove(at);
             state.seq += 1;
             record.seq = state.seq;
             state.running.push(record);
@@ -861,9 +893,60 @@ impl Coherent {
         self.settle_pending(&state);
     }
 
+    /// Attach the completed encoder's parts to the records it left during encoding.
+    pub(crate) fn parts_recorded(&self, id: u64, end: usize) {
+        let mut state = self.lock();
+        for record in &mut state.open {
+            if record.id == id && record.part_end == usize::MAX {
+                record.part_end = end;
+            }
+        }
+    }
+
+    /// Publish only writes from submitted parts whose batch has completed.
+    pub(crate) fn completing_parts(&self, id: u64, parts: std::ops::Range<usize>) {
+        let mut state = self.lock();
+        let belongs = |record: &Record| record.id == id
+            && record.part_end > parts.start && record.part_end <= parts.end;
+        while let Some(at) = state.running.iter().position(&belongs) {
+            let record = state.running.remove(at);
+            if record.seq > state.flushed_to || state.kept.contains(&record.seq) {
+                self.finish_record(&mut state, record);
+            }
+            self.moved.notify_all();
+        }
+        // Completion can beat the post-commit bookkeeping.
+        while let Some(at) = state.open.iter().position(&belongs) {
+            let mut record = state.open.remove(at);
+            state.seq += 1;
+            record.seq = state.seq;
+            self.finish_record(&mut state, record);
+            self.moved.notify_all();
+        }
+        self.settle_pending(&state);
+    }
+
+    /// Drop uncompleted records after a failed command buffer; never publish future writes.
+    pub(crate) fn failed(&self, id: u64) {
+        let mut state = self.lock();
+        state.late_waiters.retain(|&waiter| waiter != id);
+        let lost: Vec<u64> = state.running.iter().filter(|record| record.id == id)
+            .map(|record| record.seq).collect();
+        state.open.retain(|record| record.id != id);
+        state.running.retain(|record| record.id != id);
+        state.kept.retain(|seq| !lost.contains(seq));
+        state.owed.retain(|owed| owed.0 != id);
+        let owed_before = state.owed_in.len();
+        state.owed_in.retain(|owed| owed.0 != id);
+        OWED_IN.fetch_sub((owed_before - state.owed_in.len()) as u64, Ordering::Relaxed);
+        self.moved.notify_all();
+        self.settle_pending(&state);
+    }
+
     /// The command buffer `id` is done, before anything tells the guest: its pages trap from here.
     pub(crate) fn completing(&self, id: u64) {
         let mut state = self.lock();
+        state.late_waiters.retain(|&waiter| waiter != id);
         // LOCAL (Atlas): a copy back its batch carried landed with it.
         if state.owed.iter().any(|owed| owed.0 == id) {
             let (mine, kept): (Vec<_>, Vec<_>) = state.owed.iter().partition(|owed| owed.0 == id);
@@ -875,7 +958,7 @@ impl Coherent {
             }
             state = self.lock();
         }
-        let found = match state.running.iter().position(|record| record.id == id) {
+        while let Some(found) = match state.running.iter().position(|record| record.id == id) {
             Some(at) => Some(state.running.swap_remove(at)),
             // Its commit has not returned yet.
             None => (state.open.iter().position(|record| record.id == id)).map(|at| {
@@ -884,8 +967,8 @@ impl Coherent {
                 record.seq = state.seq;
                 record
             }),
-        };
-        if let Some(record) = found {
+        } {
+            let record = found;
             if record.seq > state.flushed_to || state.kept.contains(&record.seq) {
                 self.finish_record(&mut state, record);
             }
@@ -898,16 +981,27 @@ impl Coherent {
         if state.closed || !state.tracked {
             return;
         }
-        if state.done.len() >= RECORDS {
-            let mut joined = record;
-            for other in state.done.drain(..) {
-                joined.area = bounding(Some(joined.area), Some(other.area)).unwrap_or(joined.area);
-                joined.seq = joined.seq.max(other.seq);
-                joined.id = 0;
+        // Experimental: retain each identity until its write is actually settled. Bounding
+        // rectangles here discarded identities needed for exact copy-back accounting.
+        state.done.push(record);
+        if state.done.len() > RECORDS {
+            // Join the records no copy back left behind: the join's seq is the latest, so a
+            // copy back drops it only once it covered all of them (`flushed`).
+            let kept = std::mem::take(&mut state.kept);
+            let (keep, join): (Vec<Record>, Vec<Record>) =
+                std::mem::take(&mut state.done).into_iter().partition(|r| kept.contains(&r.seq));
+            state.kept = kept;
+            state.done = keep;
+            if let Some(first) = join.first().copied() {
+                let joined = join.iter().skip(1).fold(first, |mut joined, other| {
+                    joined.area = bounding(Some(joined.area), Some(other.area)).unwrap_or(joined.area);
+                    joined.seq = joined.seq.max(other.seq);
+                    joined.part_end = joined.part_end.max(other.part_end);
+                    joined.id = 0;
+                    joined
+                });
+                state.done.push(joined);
             }
-            state.done.push(joined);
-        } else {
-            state.done.push(record);
         }
         let Some(pages_mark) = pages() else {
             return;
@@ -961,9 +1055,21 @@ impl Coherent {
         let start = Instant::now();
         let done = std::mem::take(&mut state.done);
         state.kept.retain(|seq| !done.iter().any(|record| record.seq == *seq));
-        let mut list = Vec::new();
+        // Collapse only the copy operation, after taking the complete set of identities. A
+        // pending ticket still needs individual records until this point.
+        let mut areas = Vec::new();
         for record in &done {
-            let area = record.area;
+            if areas.len() >= RECORDS {
+                let joined = areas.drain(..).fold(Some(record.area), |area, other| {
+                    bounding(area, Some(other))
+                });
+                areas.push(joined.unwrap_or(record.area));
+            } else {
+                areas.push(record.area);
+            }
+        }
+        let mut list = Vec::new();
+        for area in areas {
             let copying = Instant::now();
             let moved = match state.snapshots.is_empty() {
                 true => self.detile(area),
@@ -1095,10 +1201,17 @@ impl Coherent {
         &'a self,
         mut state: MutexGuard<'a, State>,
         area: Option<[u32; 4]>,
+        skip_held: bool,
     ) -> (MutexGuard<'a, State>, bool) {
         let until = Instant::now() + Duration::from_millis(knob("surface_coherent_wait_ms", DEFAULT_WAIT_MS));
         loop {
-            let overlaps = |area| state.running.iter().any(|record| meet(record.area, area));
+            // With `skip_held`, a record held for an event is not waited for: on the command
+            // thread (an encoder's take, a reader's copy back) its signal comes from the guest
+            // later, so a wait only stalls. A host reader on another thread waits (the signal may
+            // be on its way). Callers that copy over a held record's area count the risk.
+            let overlaps = |area| (state.running.iter()).any(|record| {
+                meet(record.area, area) && !(skip_held && Self::held_for_event(&state, record.id))
+            });
             let busy = state.flushing != 0 || !state.owed.is_empty() || area.is_some_and(overlaps);
             if !busy {
                 return (state, true);
@@ -1154,7 +1267,7 @@ impl Coherent {
     fn wrote(&self, state: MutexGuard<'_, State>, mark: Option<Arc<dyn Pages>>) {
         // A running write needs no wait: the merge at its completion keeps this one. A GPU copy
         // back already on its way cannot merge.
-        let (settled, clear) = self.wait_settled(state, None);
+        let (settled, clear) = self.wait_settled(state, None, false);
         let mut state = settled;
         self.sync_done(&mut state, SyncBy::Trap);
         if !clear {
@@ -1197,7 +1310,7 @@ impl Coherent {
         let mut state = state;
         self.sync_done(&mut state, SyncBy::HostRead);
         if !state.running.is_empty() {
-            let (settled, _) = self.wait_settled(state, Some(self.layout.whole()));
+            let (settled, _) = self.wait_settled(state, Some(self.layout.whole()), false);
             state = settled;
             self.sync_done(&mut state, SyncBy::HostRead);
         }
@@ -1225,7 +1338,7 @@ impl Coherent {
         }
         self.sync_done(&mut state, SyncBy::Unmap);
         if !state.running.is_empty() {
-            let (settled, _) = self.wait_settled(state, Some(self.layout.whole()));
+            let (settled, _) = self.wait_settled(state, Some(self.layout.whole()), false);
             state = settled;
             self.sync_done(&mut state, SyncBy::Unmap);
         }
@@ -1248,10 +1361,38 @@ impl Coherent {
         true
     }
 
+    pub(crate) fn needs_ordered_take(&self, id: u64) -> bool {
+        let state = self.lock();
+        Self::other_held(&state, id)
+    }
+
+    /// Another command buffer than `id` is held for an event with work on this surface: a
+    /// running record, or a late note still to be made.
+    fn other_held(state: &State, id: u64) -> bool {
+        (state.running.iter().map(|record| record.id).chain(state.late_waiters.iter().copied()))
+            .any(|other| other != id && super::shadow_lazy::unplanned(other))
+    }
+
+    /// The command buffer `id` waits for a shared event before work on this surface, its batch
+    /// not planned: it completes only after the guest signals. (`unplanned` alone also holds a
+    /// command buffer just committed that the scheduler has not reached yet.)
+    fn held_for_event(state: &State, id: u64) -> bool {
+        state.late_waiters.contains(&id) && super::shadow_lazy::unplanned(id)
+    }
+
+    /// LOCAL (Atlas): an encoder of the command buffer `id` took this surface after a wait for
+    /// a shared event: its batch makes a late copy in ([`taking_late`](Self::taking_late)).
+    pub(crate) fn late_noted(&self, id: u64) {
+        let mut state = self.lock();
+        if !state.late_waiters.contains(&id) {
+            state.late_waiters.push(id);
+        }
+    }
+
     /// An encoder is about to use the image: where the guest wrote is stale in it, and comes back
     /// for this command's copy in. With no standing (`whole`) the copy in reads every texel. The
     /// pages hold everything done first, and are held before the copy in can read them.
-    pub(crate) fn taking(&self, whole: bool) -> Option<[u32; 4]> {
+    pub(crate) fn taking(&self, id: u64, whole: bool) -> Option<[u32; 4]> {
         let mut state = self.lock();
         if !state.tracked {
             return None;
@@ -1268,13 +1409,50 @@ impl Coherent {
             // write's texels must reach the pages first. Over no CPU write, a refused standing's
             // copy back (`shadow_lazy::met_by`) does that without a wait.
             if !state.snapshots.is_empty() {
-                let (settled, clear) = self.wait_settled(state, Some(area));
+                let (settled, clear) = self.wait_settled(state, Some(area), true);
                 state = settled;
-                if !clear {
+                let held_over = (state.running.iter()).any(|record| {
+                    record.id != id && meet(record.area, area)
+                        && Self::held_for_event(&state, record.id)
+                });
+                if !clear || held_over {
                     self.counts.overwrite_risk.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            self.take_guest(&mut state);
+            // LOCAL (Atlas): if a held batch is still pending for this surface (an entry in
+            // `owed`, or a copy back in flight), keep a copy of the guest area and snapshots for
+            // its `taking_late`, which runs later, after this encoder took the standing. Without
+            // this the held batch finds `guest == None` and copies nothing in, and a CPU write
+            // that lands before its signal is lost from the image.
+            // A held batch is a command buffer that committed and still runs: its record is in
+            // `running` (another one's, since this encoder is not committed yet). Its late note
+            // needs the guest area and the snapshots this encoder is about to take.
+            let held_pending = !state.owed.is_empty()
+                || state.flushing != 0
+                || state.running.iter().any(|record| record.id != id)
+                || state.late_waiters.iter().any(|&other| other != id);
+            if held_pending {
+                // Move, not clone: `wrote` already copied every page into `snapshots`, and a
+                // surface can be many megabytes.
+                // Done records reach the pages first, merged against the snapshots, so a CPU
+                // write under a done record's rectangle survives (`take_guest` does the same).
+                self.sync_done(&mut state, SyncBy::CopyIn);
+                let list: Vec<u64> = state.snapshots.keys().copied().collect();
+                state.held_guest = joined(state.held_guest, state.guest);
+                for (page, snapshot) in std::mem::take(&mut state.snapshots) {
+                    state.held_snapshots.entry(page).or_insert(snapshot);
+                }
+                if let Some(mark) = pages() {
+                    let came = mark.hold(&list, true);
+                    state.guest = None;
+                    self.note_came(&mut state, came);
+                }
+                state.opened = false;
+            } else {
+                state.held_guest = None;
+                state.held_snapshots.clear();
+                self.take_guest(&mut state);
+            }
             if whole {
                 state.guest = None;
             }
@@ -1314,10 +1492,22 @@ impl Coherent {
     /// writes ahead before the wait (`left`): the rest of its writes run after the copy.
     pub(crate) fn taking_late(&self, id: u64, left: bool, cut: bool) -> Vec<[u32; 4]> {
         let mut state = self.lock();
+        state.late_waiters.retain(|&waiter| waiter != id);
         if !state.tracked || state.closed {
             return Vec::new();
         }
+        // LOCAL (Atlas): restore a stashed guest area/snapshots a later command buffer's
+        // `taking` kept for this held batch.
+        if state.held_guest.is_some() {
+            state.guest = joined(state.guest, state.held_guest.take());
+            // The oldest snapshot is the baseline for every write before this batch.
+            for (page, snapshot) in std::mem::take(&mut state.held_snapshots) {
+                state.snapshots.insert(page, snapshot);
+            }
+        }
         let Some(area) = state.guest else {
+            state.held_guest = None;
+            state.held_snapshots.clear();
             return Vec::new();
         };
         let ahead = |state: &State, rects: &[[u32; 4]]| {
@@ -1362,6 +1552,8 @@ impl Coherent {
             self.counts.late_copies.fetch_add(1, Ordering::Relaxed);
             count(Fallback::LateCopyIn);
         }
+        state.held_guest = None;
+        state.held_snapshots.clear();
         rects
     }
 
@@ -1547,9 +1739,16 @@ impl Coherent {
         if state.running.is_empty() {
             return None;
         }
+        // Nothing a copy back could cover: every running record is held for an event, or its
+        // command buffer is not taken in by the scheduler yet. A reader's commit then leaves the
+        // copy back to its own batch's planning (`shadow::ShadowCarry::plans_copy_back`).
+        if state.running.iter().all(|record| super::shadow_lazy::unplanned(record.id)) {
+            count(Fallback::FlushHeldBack);
+            return None;
+        }
         if !state.snapshots.is_empty() {
             let area = state.guest.unwrap_or(self.layout.whole());
-            let (settled, clear) = self.wait_settled(state, Some(area));
+            let (settled, clear) = self.wait_settled(state, Some(area), true);
             state = settled;
             self.sync_done(&mut state, by);
             if state.running.is_empty() {
@@ -1597,7 +1796,9 @@ impl Coherent {
         if !state.running.iter().any(|record| others(&record)) {
             return late;
         }
-        if !state.snapshots.is_empty() {
+        // Open snapshots, or ones kept for a held batch (`held_snapshots`): the pages hold CPU
+        // writes the image lacks, which a copy back would put the image's older texels over.
+        if !state.snapshots.is_empty() || !state.held_snapshots.is_empty() || state.held_guest.is_some() {
             count(match writes {
                 Writes::None => Fallback::PlanLeft,
                 _ => Fallback::PlanLeftPlanned,
@@ -1740,6 +1941,9 @@ impl Coherent {
         }
         state.done.clear();
         state.snapshots.clear();
+        state.held_snapshots.clear();
+        state.held_guest = None;
+        state.late_waiters.clear();
         state.frozen.clear();
         self.moved.notify_all();
         if self.counts.defers.load(Ordering::Relaxed) + self.counts.traps.load(Ordering::Relaxed) > 0 {

@@ -1448,6 +1448,32 @@ impl Device {
             depth_bias: depth_bias_command,
             sized_index_bind,
         };
+        // The host image copy functions, where the device enabled `hostImageCopy` and copies to
+        // and from `GENERAL` on the host: by their core names from Vulkan 1.4, else by the
+        // extension's, which the device then enabled.
+        // SAFETY: `physical` belongs to `instance`, created at Vulkan 1.2 or later.
+        let general = host_image_copy
+            && unsafe { crate::texture::host_copy::reaches_general(&instance.raw, physical) };
+        let host_copies = general.then(|| {
+            // SAFETY: as above; the loader serves `vkGetDeviceProcAddr` once the word is put
+            // back.
+            unsafe { loader_word.restore() };
+            let handle = raw.handle();
+            ash::ext::host_image_copy::DeviceFn::load(|name| {
+                let bytes = name.to_bytes();
+                let core = std::ffi::CString::new(bytes.strip_suffix(b"EXT").unwrap_or(bytes))
+                    .unwrap_or_default();
+                // SAFETY: the device is live; a name it does not serve answers null.
+                let function = unsafe {
+                    (instance.raw.get_device_proc_addr(handle, core.as_ptr()))
+                        .or_else(|| instance.raw.get_device_proc_addr(handle, name.as_ptr()))
+                };
+                function.map_or(std::ptr::null(), |function| {
+                    function as *const std::ffi::c_void
+                })
+            })
+        });
+
         // Before the exit hook is registered for this device (below): the first call of each
         // entry point of the exit guard's table (`prime.rs`).
         // SAFETY: the device is live, of `physical`, and enables timeline semaphores, and
@@ -1469,6 +1495,13 @@ impl Device {
                 &queues,
                 Sharing::new(&queue_families),
                 drawn.has(prime::Has {
+                    host_image_copy: host_copies.is_some() && unsafe {
+                        instance.raw.get_physical_device_image_format_properties(
+                            physical, vk::Format::R8G8B8A8_UNORM, vk::ImageType::TYPE_2D,
+                            vk::ImageTiling::OPTIMAL, vk::ImageUsageFlags::HOST_TRANSFER_EXT,
+                            vk::ImageCreateFlags::empty(),
+                        ).is_ok()
+                    },
                     timestamps: timestamp_bits > 0,
                     // A device the runtime created enables it (`enables.rs`).
                     host_query_reset: owned,
@@ -1490,6 +1523,7 @@ impl Device {
                 calibrated,
                 drawn,
                 ycbcr_formats.primer(),
+                host_copies.as_ref(),
             )
         } {
             scheduler.stop();
@@ -1556,31 +1590,6 @@ impl Device {
                 dma_buf_images,
             )
         };
-        // The host image copy functions, where the device enabled `hostImageCopy` and copies to
-        // and from `GENERAL` on the host: by their core names from Vulkan 1.4, else by the
-        // extension's, which the device then enabled.
-        // SAFETY: `physical` belongs to `instance`, created at Vulkan 1.2 or later.
-        let general = host_image_copy
-            && unsafe { crate::texture::host_copy::reaches_general(&instance.raw, physical) };
-        let host_copies = general.then(|| {
-            // SAFETY: as above; the loader serves `vkGetDeviceProcAddr` once the word is put
-            // back.
-            unsafe { loader_word.restore() };
-            let handle = raw.handle();
-            ash::ext::host_image_copy::DeviceFn::load(|name| {
-                let bytes = name.to_bytes();
-                let core = std::ffi::CString::new(bytes.strip_suffix(b"EXT").unwrap_or(bytes))
-                    .unwrap_or_default();
-                // SAFETY: the device is live; a name it does not serve answers null.
-                let function = unsafe {
-                    (instance.raw.get_device_proc_addr(handle, core.as_ptr()))
-                        .or_else(|| instance.raw.get_device_proc_addr(handle, name.as_ptr()))
-                };
-                function.map_or(std::ptr::null(), |function| {
-                    function as *const std::ffi::c_void
-                })
-            })
-        });
         // The mesh draw commands, which exist where `meshShader` is enabled (it needs
         // `VK_EXT_mesh_shader`).
         let mesh_draws = if enabled
@@ -1691,6 +1700,11 @@ impl Device {
             .flat_map(|uuid| uuid.chunks(8))
             .map(|half| u64::from_le_bytes(half.try_into().unwrap_or_default()))
             .chain(functions.entry_points().iter().copied())
+            .chain(host_copies.iter().flat_map(|f| [
+                f.transition_image_layout_ext as usize as u64,
+                f.copy_memory_to_image_ext as usize as u64,
+                f.copy_image_to_memory_ext as usize as u64,
+            ]))
             .collect();
         exit_guard::register_device(identity);
         let in_process = properties.kind == DeviceKind::Cpu;

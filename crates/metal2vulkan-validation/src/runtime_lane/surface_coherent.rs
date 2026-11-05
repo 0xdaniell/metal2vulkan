@@ -19,11 +19,10 @@ use metal2vulkan::pipeline::{ColorAttachmentDescriptor, RenderPipelineDescriptor
 use metal2vulkan_runtime::shadow_coherent::{self, Pages};
 use metal2vulkan_runtime::shadow_lazy;
 use metal2vulkan_runtime::{
-    live, Buffer, CommandBuffer, CommandQueue, CpuCacheMode, Device, HazardTrackingMode,
-    HostMemory, IoSurfacePlane, LoadAction, PipelineOptions, RenderPassDescriptor,
-    RenderPipelineState, ResourceOptions, ScissorRect, SharedEvent, SharedEventListener,
-    StorageMode, StoreAction, Texture,
-    TextureDescriptor,
+    live, BlitOption, Buffer, CommandBuffer, CommandQueue, CpuCacheMode, Device,
+    HazardTrackingMode, HostMemory, IoSurfacePlane, LoadAction, Origin, PipelineOptions, Region,
+    RenderPassDescriptor, RenderPipelineState, ResourceOptions, ScissorRect, SharedEvent,
+    SharedEventListener, Size, StorageMode, StoreAction, Texture, TextureDescriptor,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -2221,7 +2220,6 @@ fn surface_coherent_a_late_batch_keeps_its_write_past_a_reader_planned_in_part_e
 /// buffer of the same queue, over the surface, is committed after the write and before the
 /// signal.
 #[test]
-#[ignore = "fails on f17fa833: write lost, fix pending (lane A)"]
 fn surface_coherent_a_cpu_write_reaches_a_held_batch_past_a_later_command_buffer_of_its_queue() {
     on_surface(true, |case| {
         case.draw(RED, None);
@@ -2247,3 +2245,358 @@ fn surface_coherent_a_cpu_write_reaches_a_held_batch_past_a_later_command_buffer
     });
 }
 
+/// A GPU write through another import invalidates the standing before a later command buffer
+/// of the held batch's queue is encoded. Both writes precede the held batch's signal.
+#[test]
+fn surface_coherent_a_cpu_write_reaches_a_held_batch_when_the_later_standing_was_invalidated() {
+    on_surface(true, |case| {
+        let other_buffer = case.other_import();
+        case.draw(RED, None);
+        assert_eq!(case.read(0, 0), RED_TEXEL);
+        let hold = case.device.new_shared_event().unwrap();
+        let waiting = case.queue.command_buffer().unwrap();
+        blend_after(&case, &waiting, &hold, scissor(0, 64, WIDTH, HEIGHT - 64));
+        waiting.commit().unwrap();
+        case.write(9, 100, [1, 2, 3, 4]);
+        let other = case.device.new_command_queue().unwrap();
+        let writer = other.command_buffer().unwrap();
+        let source = staged(case.device, &[9u8, 8, 7, 6]);
+        let mut blit = writer.blit_command_encoder().unwrap();
+        blit.copy_from_buffer_to_buffer(&source, 0, &other_buffer, 200 * ROW + 9 * 4, 4).unwrap();
+        blit.end_encoding().unwrap();
+        writer.commit().unwrap();
+        writer.wait_until_completed_for(SOON).unwrap();
+        let after = case.queue.command_buffer().unwrap();
+        case.pass(&after, GREEN, scissor(0, 7, 64, 1));
+        after.commit().unwrap();
+        hold.set_signaled_value(1);
+        waiting.wait_until_completed_for(SOON).unwrap();
+        after.wait_until_completed_for(SOON).unwrap();
+        assert_eq!(case.read(9, 100), [1, 2, 3, 0], "CPU write under the blend");
+        assert_eq!(case.read(9, 200), [9, 8, 7, 0], "other import under the blend");
+        assert_eq!(case.read(8, 7), GREEN_TEXEL, "the later draw");
+    });
+}
+
+/// Another import must reach a held blend even when no guest CPU write opened the pages.
+#[test]
+fn surface_coherent_a_gpu_write_reaches_a_held_batch_past_a_later_command_buffer() {
+    on_surface(true, |case| {
+        let other_buffer = case.other_import();
+        case.draw(RED, None);
+        assert_eq!(case.read(0, 0), RED_TEXEL);
+        let hold = case.device.new_shared_event().unwrap();
+        let waiting = case.queue.command_buffer().unwrap();
+        blend_after(&case, &waiting, &hold, scissor(0, 64, WIDTH, HEIGHT - 64));
+        waiting.commit().unwrap();
+        let other = case.device.new_command_queue().unwrap();
+        let writer = other.command_buffer().unwrap();
+        let source = staged(case.device, &[9u8, 8, 7, 6]);
+        let mut blit = writer.blit_command_encoder().unwrap();
+        blit.copy_from_buffer_to_buffer(&source, 0, &other_buffer, 200 * ROW + 9 * 4, 4).unwrap();
+        blit.end_encoding().unwrap();
+        writer.commit().unwrap();
+        writer.wait_until_completed_for(SOON).unwrap();
+        let after = case.queue.command_buffer().unwrap();
+        case.pass(&after, GREEN, scissor(0, 7, 64, 1));
+        after.commit().unwrap();
+        hold.set_signaled_value(1);
+        waiting.wait_until_completed_for(SOON).unwrap();
+        after.wait_until_completed_for(SOON).unwrap();
+        assert_eq!(case.read(9, 200), [9, 8, 7, 0], "import write under the blend");
+        assert_eq!(case.read(0, 100), [0, 0, 255, 0], "untouched blend");
+        assert_eq!(case.read(8, 7), GREEN_TEXEL, "later draw");
+    });
+}
+
+/// Two CPU writes before the signal must both reach the held blend.
+#[test]
+fn surface_coherent_two_cpu_writes_reach_a_held_batch_past_a_later_command_buffer() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        assert_eq!(case.read(0, 0), RED_TEXEL);
+        let hold = case.device.new_shared_event().unwrap();
+        let waiting = case.queue.command_buffer().unwrap();
+        blend_after(&case, &waiting, &hold, scissor(0, 64, WIDTH, HEIGHT - 64));
+        waiting.commit().unwrap();
+        case.write(9, 100, [1, 2, 3, 4]);
+        let after = case.queue.command_buffer().unwrap();
+        case.pass(&after, GREEN, scissor(0, 7, 64, 1));
+        after.commit().unwrap();
+        case.write(10, 100, [5, 6, 7, 8]);
+        hold.set_signaled_value(1);
+        waiting.wait_until_completed_for(SOON).unwrap();
+        after.wait_until_completed_for(SOON).unwrap();
+        assert_eq!(case.read(9, 100), [1, 2, 3, 0], "first CPU write under the blend");
+        assert_eq!(case.read(10, 100), [5, 6, 7, 0], "second CPU write under the blend");
+        assert_eq!(case.read(8, 7), GREEN_TEXEL, "later draw");
+    });
+}
+
+/// The event separates the GPU write from a CPU write that restores its original value.
+#[test]
+fn surface_coherent_a_cpu_write_restoring_the_old_value_after_a_gpu_signal_is_visible() {
+    on_surface(true, |case| {
+        live::set("surface_coherent_hold_s", Some("0"));
+        live::set("surface_coherent_demote", Some("0"));
+        case.draw(RED, None);
+        assert_eq!(case.read(0, 0), RED_TEXEL);
+        let old = [1, 2, 3, 4];
+        case.write(9, 100, old);
+        let signal = case.device.new_shared_event().unwrap();
+        let hold = case.device.new_shared_event().unwrap();
+        let command = case.queue.command_buffer().unwrap();
+        let deferred = shadow_lazy::ahead_counts().deferred;
+        case.pass(&command, GREEN, scissor(9, 100, 1, 1));
+        assert!(shadow_lazy::ahead_counts().deferred > deferred, "GPU write must stay in the shadow");
+        command.encode_signal_event((&signal).into(), 1).unwrap();
+        blend_after(&case, &command, &hold, scissor(0, 64, WIDTH, HEIGHT - 64));
+        command.commit().unwrap();
+        assert!(signal.wait_until_signaled_value(1, SOON), "GPU write reached the signal");
+        case.write(9, 100, old);
+        hold.set_signaled_value(1);
+        command.wait_until_completed_for(SOON).unwrap();
+        assert_eq!(case.read(9, 100), [1, 2, 3, 0], "the later CPU write under the blend");
+    });
+}
+
+/// The bytes at `at` of a `Shared` buffer no command uses now.
+fn shared_texel(buffer: &Buffer, at: usize) -> [u8; 4] {
+    // SAFETY: a `Shared` buffer of at least `at + 4` bytes, no command using it.
+    let bytes = unsafe { std::slice::from_raw_parts(buffer.contents().unwrap().as_ptr(), at + 4) };
+    bytes[at..at + 4].try_into().unwrap()
+}
+
+/// A held batch whose encoder left no record: a CPU write just before it, within the hold, makes
+/// the surface keep and merge instead of deferring (`Coherent::wants_merge`; else
+/// `Fallback::DeferWrote`), so the blend copies back as it goes. A
+/// second CPU write made while the batch waits, then a later command buffer of its queue over
+/// another row, committed before the signal: the blend sees both writes, under it, not lost to
+/// the eager copy back or to the later command buffer's take.
+#[test]
+fn surface_coherent_a_cpu_write_reaches_a_held_batch_whose_blend_left_no_record() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        assert_eq!(case.read(0, 0), RED_TEXEL);
+        case.write(9, 100, [1, 2, 3, 4]);
+        let defers = case.count("defers");
+        let hold = case.device.new_shared_event().unwrap();
+        let waiting = case.queue.command_buffer().unwrap();
+        blend_after(&case, &waiting, &hold, scissor(0, 64, WIDTH, HEIGHT - 64));
+        waiting.commit().unwrap();
+        let records = case.count("defers") - defers;
+        case.write(9, 101, [5, 6, 7, 8]);
+        let after = case.queue.command_buffer().unwrap();
+        case.pass(&after, GREEN, scissor(8, 7, 1, 1));
+        after.commit().unwrap();
+        hold.set_signaled_value(1);
+        for command_buffer in [&waiting, &after] {
+            command_buffer.wait_until_completed_for(SOON).unwrap();
+        }
+        eprintln!(
+            "NO-RECORD records {records} (9,100)={:?} (9,101)={:?} (8,7)={:?}",
+            case.read(9, 100),
+            case.read(9, 101),
+            case.read(8, 7)
+        );
+        assert_eq!(records, 0, "the write within the hold left the blend no record");
+        assert_eq!(case.read(9, 101), [5, 6, 7, 0], "the write while held, under the blend");
+        assert_eq!(case.read(9, 100), [1, 2, 3, 0], "the write before, under the blend");
+        assert_eq!(case.read(0, 100), [0, 0, 255, 0], "the older texels, blended");
+        assert_eq!(case.read(8, 7), GREEN_TEXEL, "the later draw");
+    });
+}
+
+/// A done record whose rectangle bounds texels it never wrote: one encoder on another queue
+/// draws at (0,100) and (20,100), the CPU wrote (9,100) before. A held command buffer of that
+/// queue keeps a record of its own running, so the next take on the first queue (a draw at
+/// (8,7)) syncs the done record while another batch is held: its copy back of the rectangle must
+/// not put the image's older bytes over the CPU write between the two draws.
+#[test]
+fn surface_coherent_a_cpu_write_survives_a_done_record_synced_by_a_later_take() {
+    on_surface(true, |case| {
+        // Defer at once, a CPU write just before or not: the draws leave records.
+        live::set("surface_coherent_hold_s", Some("0"));
+        live::set("surface_coherent_demote", Some("0"));
+        case.draw(RED, None);
+        assert_eq!(case.read(0, 0), RED_TEXEL);
+        case.write(9, 100, [1, 2, 3, 4]);
+        let other = case.device.new_command_queue().unwrap();
+        let green = staged(case.device, &floats4(GREEN));
+        let two = other.command_buffer().unwrap();
+        let mut descriptor = RenderPassDescriptor::new();
+        let attachment = &mut descriptor.color_attachments[0];
+        attachment.texture = case.texture.clone();
+        attachment.load_action = LoadAction::Load;
+        attachment.store_action = StoreAction::Store;
+        let mut encoder = two.render_command_encoder(&descriptor).unwrap();
+        encoder.set_render_pipeline_state(&case.opaque).unwrap();
+        encoder.set_fragment_buffer(Some(&green), 0, 0).unwrap();
+        encoder.set_vertex_buffer(Some(&case.rect), 0, 0).unwrap();
+        for x in [0, 20] {
+            encoder.set_scissor_rect(ScissorRect { x, y: 100, width: 1, height: 1 }).unwrap();
+            encoder.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0).unwrap();
+        }
+        encoder.end_encoding().unwrap();
+        two.commit().unwrap();
+        two.wait_until_completed_for(SOON).unwrap();
+        let gate = case.device.new_shared_event().unwrap();
+        let held = other.command_buffer().unwrap();
+        held.encode_wait_for_event((&gate).into(), 1).unwrap();
+        case.pass(&held, GREEN, scissor(0, 200, 16, 1));
+        held.commit().unwrap();
+        let later = case.queue.command_buffer().unwrap();
+        case.pass(&later, GREEN, scissor(8, 7, 1, 1));
+        later.commit().unwrap();
+        gate.set_signaled_value(1);
+        for command_buffer in [&held, &later] {
+            command_buffer.wait_until_completed_for(SOON).unwrap();
+        }
+        eprintln!(
+            "DONE-RECORD (9,100)={:?} behind={:?} (0,100)={:?} (20,100)={:?}",
+            case.read(9, 100),
+            case.behind(9, 100),
+            case.read(0, 100),
+            case.read(20, 100)
+        );
+        assert_eq!(case.read(9, 100), [1, 2, 3, 4], "the CPU write between the two draws");
+        assert_eq!(case.read(0, 100), GREEN_TEXEL, "the first draw");
+        assert_eq!(case.read(20, 100), GREEN_TEXEL, "the second draw");
+        assert_eq!(case.read(8, 7), GREEN_TEXEL, "the later take's draw");
+        assert_eq!(case.read(9, 200), GREEN_TEXEL, "the held draw");
+    });
+}
+
+/// A read through another import, on another queue, of a texel a draw of that queue wrote just
+/// before, while a batch of the first queue is held for an event with a blend over the surface:
+/// nothing waits for the held batch, so the read completes before the signal and sees the draw.
+/// The planned write's copy back must not wait behind, or be lost to, the held record.
+#[test]
+fn surface_coherent_an_import_read_past_a_held_batch_sees_a_planned_write() {
+    on_surface(true, |case| {
+        let other_buffer = case.other_import();
+        case.draw(RED, None);
+        assert_eq!(case.read(0, 0), RED_TEXEL);
+        let hold = case.device.new_shared_event().unwrap();
+        let waiting = case.queue.command_buffer().unwrap();
+        blend_after(&case, &waiting, &hold, None);
+        waiting.commit().unwrap();
+        let other = case.device.new_command_queue().unwrap();
+        let drawn = other.command_buffer().unwrap();
+        case.pass(&drawn, GREEN, scissor(0, 7, 1, 1));
+        let staging = case.device.new_buffer(4, ResourceOptions::shared()).unwrap();
+        let reader = other.command_buffer().unwrap();
+        let mut blit = reader.blit_command_encoder().unwrap();
+        blit.copy_from_buffer_to_buffer(&other_buffer, 7 * ROW, &staging, 0, 4).unwrap();
+        blit.end_encoding().unwrap();
+        drawn.commit().unwrap();
+        reader.commit().unwrap();
+        let before_signal = reader.wait_until_completed_for(SOON).is_ok();
+        let read = shared_texel(&staging, 0);
+        hold.set_signaled_value(1);
+        for command_buffer in [&drawn, &reader, &waiting] {
+            command_buffer.wait_until_completed_for(SOON).unwrap();
+        }
+        eprintln!("IMPORT-READ before_signal={before_signal} staging={read:?}");
+        assert!(before_signal, "the read waits for nothing held");
+        assert_eq!(read, GREEN_TEXEL, "the read saw the draw before it on its queue");
+        assert_eq!(case.read(0, 7), [0, 255, 0, 0], "the blend after the signal, over the draw");
+        assert_eq!(case.read(1, 7), [0, 0, 255, 0], "the older texels, blended");
+    });
+}
+
+/// A held batch's blend has a record running; then the standing is refused for a reason other
+/// than a write (`shadow_lazy`'s `EPOCH` moved: a CPU upload into an unrelated texture, the
+/// switch `surface_lazy_scoped` off), with a CPU write open. The next encoder of the queue copies
+/// in the whole surface: it must neither wait out the held record (a bounded wait of ~50 ms)
+/// nor lose the blend or the CPU write (the guest area kept for the held batch, `held_guest`).
+#[test]
+fn surface_coherent_a_refused_standing_past_a_held_batch_keeps_its_blend() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        assert_eq!(case.read(0, 0), RED_TEXEL);
+        let hold = case.device.new_shared_event().unwrap();
+        let waiting = case.queue.command_buffer().unwrap();
+        blend_after(&case, &waiting, &hold, scissor(0, 64, WIDTH, HEIGHT - 64));
+        waiting.commit().unwrap();
+        case.write(9, 100, [1, 2, 3, 4]);
+        // Refuse the standing by the epoch: an upload into a texture over no surface, unscoped.
+        let unrelated = case
+            .device
+            .new_texture(&TextureDescriptor::texture_2d(PixelFormat::BGRA8Unorm, 4, 4, false))
+            .unwrap();
+        live::set("surface_lazy_scoped", None);
+        unrelated.replace_region(Region::new_2d(0, 0, 1, 1), 0, 0, &[7u8; 4], 4, 0).unwrap();
+        live::set("surface_lazy_scoped", Some("1"));
+        let green = staged(case.device, &floats4(GREEN));
+        let rects = std::slice::from_ref(&case.rect);
+        let after = case.queue.command_buffer().unwrap();
+        let start = Instant::now();
+        pass(&after, case.texture(), &case.opaque, rects, &green, scissor(0, 7, 64, 1));
+        after.commit().unwrap();
+        let spent = start.elapsed();
+        hold.set_signaled_value(1);
+        for command_buffer in [&waiting, &after] {
+            command_buffer.wait_until_completed_for(SOON).unwrap();
+        }
+        eprintln!(
+            "REFUSED-PAST-HELD spent={spent:?} (9,100)={:?} (0,100)={:?} (8,7)={:?} report {}",
+            case.read(9, 100),
+            case.read(0, 100),
+            case.read(8, 7),
+            shadow_coherent::report("refused")
+        );
+        assert_eq!(case.read(9, 100), [1, 2, 3, 0], "the CPU write, under the blend");
+        assert_eq!(case.read(0, 100), [0, 0, 255, 0], "the held blend");
+        assert_eq!(case.read(8, 7), GREEN_TEXEL, "the later draw");
+        assert!(spent < Duration::from_millis(25), "the later encoder waited {spent:?}");
+    });
+}
+
+/// A take is ordered (`Coherent::needs_ordered_take`) while a batch of another queue is held with
+/// a record over the surface: the standing is taken though a write came since, and its copy in
+/// is left to the batch. A CPU write made after that held batch was committed, then a command
+/// buffer of the first queue whose encoder (a blit of the texture) reuses the standing: what it
+/// reads holds the CPU write, which Metal shows to any command buffer committed after it.
+#[test]
+fn surface_coherent_a_cpu_write_after_a_standing_is_not_hidden_by_an_ordered_take() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        assert_eq!(case.read(0, 0), RED_TEXEL);
+        let hold = case.device.new_shared_event().unwrap();
+        let other = case.device.new_command_queue().unwrap();
+        let waiting = other.command_buffer().unwrap();
+        blend_after(&case, &waiting, &hold, scissor(0, 64, WIDTH, HEIGHT - 64));
+        waiting.commit().unwrap();
+        case.write(9, 7, [1, 2, 3, 4]);
+        let staging = case.device.new_buffer(4, ResourceOptions::shared()).unwrap();
+        let reader = case.queue.command_buffer().unwrap();
+        let mut blit = reader.blit_command_encoder().unwrap();
+        blit.copy_from_texture_to_buffer(
+            case.texture(),
+            0,
+            0,
+            Origin::new(9, 7, 0),
+            Size::new(1, 1, 1),
+            &staging,
+            0,
+            4,
+            4,
+            BlitOption::None,
+        )
+        .unwrap();
+        blit.end_encoding().unwrap();
+        reader.commit().unwrap();
+        let before_signal = reader.wait_until_completed_for(SOON).is_ok();
+        let read = shared_texel(&staging, 0);
+        hold.set_signaled_value(1);
+        for command_buffer in [&reader, &waiting] {
+            command_buffer.wait_until_completed_for(SOON).unwrap();
+        }
+        eprintln!("ORDERED-TAKE before_signal={before_signal} staging={read:?}");
+        assert!(before_signal, "the read waits for nothing held");
+        assert_eq!(read, [1, 2, 3, 4], "the CPU write, in what the blit read");
+        assert_eq!(case.read(9, 7), [1, 2, 3, 4], "the CPU write, in the pages");
+        assert_eq!(case.read(0, 100), [0, 0, 255, 0], "the held blend");
+    });
+}
