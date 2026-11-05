@@ -123,6 +123,10 @@ fn bytes_of(buffer: &Buffer) -> Vec<u8> {
 /// `vkQueueSubmit` calls that held several batches, the batches they held, the kernel submissions
 /// in all, the grouped-completion notices, and whether the driver merges.
 fn run(completion: CompletionPolicy, checked: bool) -> (u64, u64, u64, usize, bool, [u64; 7]) {
+    run_batches(completion, checked, BATCHES)
+}
+
+fn run_batches(completion: CompletionPolicy, checked: bool, batch_count: usize) -> (u64, u64, u64, usize, bool, [u64; 7]) {
     let messages = Messages::default();
     let cache = ScratchCache::new().unwrap();
     let (grouped, batches, submissions, merging, ends) = {
@@ -133,15 +137,20 @@ fn run(completion: CompletionPolicy, checked: bool) -> (u64, u64, u64, usize, bo
         let merging = merges(&device.properties().description);
         let queue = device.new_command_queue().unwrap();
         let event = device.new_shared_event().unwrap();
-        let buffers: Vec<Buffer> = (0..BATCHES)
+        let buffers: Vec<Buffer> = (0..batch_count)
             .map(|_| device.new_buffer(BYTES, ResourceOptions::shared()).unwrap())
             .collect();
         let before = device.work_counts();
         // The command buffers whose checks ran, in the order they ran.
         let checks = Arc::new(Mutex::new(Vec::new()));
+        let completed = Arc::new(Mutex::new(Vec::new()));
         let committed: Vec<CommandBuffer> = (buffers.iter().enumerate())
             .map(|(at, buffer)| {
                 let command_buffer = queue.command_buffer().unwrap();
+                let done = Arc::clone(&completed);
+                command_buffer.add_completed_handler(Box::new(move |_: &CommandBuffer| {
+                    done.lock().unwrap().push(at);
+                })).unwrap();
                 if checked {
                     let checks = Arc::clone(&checks);
                     command_buffer
@@ -179,8 +188,14 @@ fn run(completion: CompletionPolicy, checked: bool) -> (u64, u64, u64, usize, bo
             let wrong = bytes.iter().filter(|&&byte| byte != at as u8 + 1).count();
             assert_eq!(wrong, 0, "buffer {at}: bytes off its command buffer's fill");
         }
+        let deadline = std::time::Instant::now() + WAIT;
+        while completed.lock().unwrap().len() != batch_count {
+            assert!(std::time::Instant::now() < deadline, "completion handlers did not finish");
+            std::thread::yield_now();
+        }
+        assert_eq!(*completed.lock().unwrap(), (0..batch_count).collect::<Vec<_>>(), "completion handlers ran in commit order");
         let ran = checks.lock().unwrap().clone();
-        let expected: Vec<usize> = (0..BATCHES).filter(|_| checked).collect();
+        let expected: Vec<usize> = (0..batch_count).filter(|_| checked).collect();
         assert_eq!(ran, expected, "the checks that ran, in order");
         let after = device.work_counts();
         (
@@ -208,6 +223,24 @@ fn run(completion: CompletionPolicy, checked: bool) -> (u64, u64, u64, usize, bo
 #[test]
 fn ready_batches_go_in_one_kernel_submission_where_the_driver_merges() {
     grouped_where_merging(false);
+}
+
+/// A full 64-buffer group preserves each result, completion and submission check in order.
+#[test]
+fn a_group_of_64_keeps_completion_and_data_in_order() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { metal2vulkan_runtime::live::set("group_batches", None); }
+    }
+    let _reset = Reset;
+    metal2vulkan_runtime::live::set("group_batches", Some("64"));
+    let (grouped, batches, submissions, heard, merging, ends) = run_batches(CompletionPolicy::Grouped, true, 64);
+    if merging {
+        assert_eq!((grouped, batches, submissions, heard), (1, 64, 1, 1));
+        assert!(ends[0] >= 1, "the full 64-buffer group was submitted: {ends:?}");
+    } else {
+        assert_eq!((grouped, batches, submissions, heard), (0, 0, 64, 0));
+    }
 }
 
 /// The same with a submission check on each command buffer: each check runs once, in commit
