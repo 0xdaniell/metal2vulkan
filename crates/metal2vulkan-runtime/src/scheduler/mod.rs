@@ -144,7 +144,7 @@ use super::command_buffer::gate::Hold;
 use super::command_buffer::kept_barriers::KeptBarriers;
 use super::command_buffer::BatchLists;
 use super::command_buffer::CommandBufferShared;
-use super::command_buffer::{Group, GroupEnd, Submitting, GROUP_BATCHES};
+use super::command_buffer::{group_batches, Group, GroupEnd, Submitting};
 use super::device::functions::Functions;
 use super::device::lock;
 use super::error::{CommandBufferError, Error, MemoryKind};
@@ -1689,7 +1689,7 @@ type Work = (Hold<CommandBufferShared>, usize);
 /// Where the line's batches may go in one kernel submission (`command_buffer/group.rs`), the
 /// batches right behind a head that goes (its checks in `left` or none due, otherwise ready, its
 /// events' values reached on the device or by the host) are looked at too, at most
-/// [`GROUP_BATCHES`] less one and none committed after another line's batch
+/// [`group_batches`] less one and none committed after another line's batch
 /// ([`Order::leading_mut`]), each that goes taking its checks to `left` likewise: so the next pass
 /// finds them ready together. Each check still runs in commit order before its own batch's
 /// submission, within the pass before it, where a head's alone runs after the batch before it
@@ -1697,7 +1697,7 @@ type Work = (Hold<CommandBufferShared>, usize);
 fn check_heads(state: &mut State, behind: &[u64], left: &mut Left<Work>, awaits: &Awaits) -> bool {
     let State { order, binary, .. } = state;
     let mut landing = false;
-    order.leading_mut(behind, GROUP_BATCHES - 1, |held, head| {
+    order.leading_mut(behind, group_batches() - 1, |held, head| {
         let otherwise_ready = binary.ready(&held.binary_needs)
             && !(held.segments && held.buffer.needs_host_step(held.index));
         let due = held.checked

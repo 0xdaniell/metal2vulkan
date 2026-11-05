@@ -94,9 +94,21 @@ use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-/// The most batches one kernel submission holds: the first is seen complete late by the GPU time
-/// of at most this many less one.
-pub(crate) const GROUP_BATCHES: usize = 4;
+/// The most batches one kernel submission may hold, the bound of the arrays below: the first is
+/// seen complete late by the GPU time of at most this many less one. LOCAL (Atlas): a group holds
+/// [`group_batches`] of them, the live switch `group_batches` (default 4, the upstream bound).
+pub(crate) const GROUP_BATCHES: usize = 16;
+
+/// LOCAL (Atlas): the batches a group holds before it goes at once, the live switch
+/// `group_batches` (`live.rs`), 4 where unset, at least 1 and at most [`GROUP_BATCHES`]. Measured
+/// on the Arrow Lake iGPU (Mesa 26.2.4, i915): each kernel submission a merge saves is about 50 us
+/// of render-engine time in a Simulator frame's shape (DEEP-GPU lane, 2026-11-05).
+pub(crate) fn group_batches() -> usize {
+    crate::live::get("group_batches")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(4)
+        .clamp(1, GROUP_BATCHES)
+}
 
 /// The most `VkSubmitInfo`s a batch names: its work's and its finale's (`submit.rs`).
 const BATCH_INFOS: usize = 2;
@@ -255,6 +267,8 @@ struct Member {
 #[derive(Default)]
 pub(crate) struct Group {
     queue: usize,
+    /// LOCAL (Atlas): the batches it holds before it goes, [`group_batches`] as it opened.
+    cap: usize,
     members: Vec<Member>,
     /// It stayed held past a pass for the work its queue ran ([`keeps`](Group::keeps)).
     kept: bool,
@@ -305,7 +319,7 @@ impl Group {
     /// first: the group is empty, or the batch may wait in it (`joins`) on its queue with room.
     pub(crate) fn admits(&self, queue: usize, joins: bool) -> bool {
         self.members.is_empty()
-            || (joins && self.queue == queue && self.members.len() < GROUP_BATCHES)
+            || (joins && self.queue == queue && self.members.len() < self.cap)
     }
 
     /// Whether a batch held signals the event of `semaphore` to `index` or above: only the group's
@@ -319,7 +333,7 @@ impl Group {
     /// may join, found with room, goes with at most a batch less held, so no submission holds
     /// more.
     pub(crate) fn full(&self) -> bool {
-        self.members.len() >= GROUP_BATCHES
+        self.members.len() >= self.cap.max(1)
     }
 
     /// A batch on `VkQueue` `queue` is held, before its submission changes the scheduler's
@@ -328,6 +342,7 @@ impl Group {
     pub(crate) fn open(&mut self, queue: usize, waited: &[u64]) {
         if self.members.is_empty() {
             self.queue = queue;
+            self.cap = group_batches();
             self.waited.clear();
             self.waited.extend_from_slice(waited);
         }

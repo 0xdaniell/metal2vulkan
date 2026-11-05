@@ -55,7 +55,7 @@ pub(super) use first_submission::{NotedTable, ReplayTable};
 /// (`tests::batches::only_drivers_measured_to_merge_their_submissions_group_their_batches`).
 #[cfg(test)]
 pub(crate) use group::merges_submissions;
-pub(super) use group::{Group, GroupEnd, GROUP_BATCHES};
+pub(super) use group::{group_batches, Group, GroupEnd};
 use rebound_use::{ReboundUse, Unlogged};
 pub(super) use submit::{BatchLists, Submitting};
 
