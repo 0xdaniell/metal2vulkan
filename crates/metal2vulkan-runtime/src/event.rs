@@ -302,6 +302,7 @@ impl EventShared {
     /// counter raises it any more (`exit_guard`).
     pub(super) fn wait_until(self: &Arc<Self>, value: u64, timeout: Duration) -> bool {
         let deadline = Instant::now().checked_add(timeout);
+        let mut host_wait = None;
         loop {
             if self.value() >= value {
                 return true;
@@ -315,6 +316,14 @@ impl EventShared {
             });
             if left.is_zero() || exit_guard::closed() {
                 return false;
+            }
+            // LOCAL (Atlas, DEEP-GPU): a host thread blocks on the value: no submission group
+            // is kept while it waits, so a held batch that signals it goes now
+            // (`command_buffer::HostWait`). Taken once, without the event's lock.
+            if host_wait.is_none() {
+                drop(state);
+                host_wait = Some(super::command_buffer::HostWait::begin(Some(&self.device)));
+                continue;
             }
             state.parked += 1;
             let mut state = self
