@@ -56,6 +56,7 @@ pub(super) use first_submission::{NotedTable, ReplayTable};
 #[cfg(test)]
 pub(crate) use group::merges_submissions;
 pub(super) use group::{group_batches, Group, GroupEnd};
+pub(crate) use group::HostWait; // LOCAL (Atlas, DEEP-GPU)
 use rebound_use::{ReboundUse, Unlogged};
 pub(super) use submit::{BatchLists, Submitting};
 

@@ -181,6 +181,34 @@ impl CommandBufferShared {
     }
 }
 
+/// LOCAL (Atlas, DEEP-GPU): how many host waiters outside a command buffer's own wait (Coherent's
+/// `wait_settled`, which waits for the GPU writes of running command buffers over a surface's
+/// pages within a bounded time) wait now. While any waits, no group is kept ([`Group::keeps`]),
+/// so a record held in a group never makes such a wait time out; [`HostWait`] wakes each
+/// scheduler it is given as it begins, which then sends a group kept before.
+static HOST_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// LOCAL (Atlas, DEEP-GPU): a host waiter of [`HOST_WAITERS`], counted until dropped.
+pub(crate) struct HostWait(());
+
+impl HostWait {
+    /// Begins a host wait: no group is kept until it ends, and `device`'s scheduler is woken to
+    /// send one kept now.
+    pub(crate) fn begin(device: Option<&Device>) -> HostWait {
+        HOST_WAITERS.fetch_add(1, Ordering::SeqCst);
+        if let Some(device) = device {
+            device.shared().scheduler.wake();
+        }
+        HostWait(())
+    }
+}
+
+impl Drop for HostWait {
+    fn drop(&mut self) {
+        HOST_WAITERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// A command buffer's `group_hold` bit: a batch of it is held in the scheduler's group.
 const IN_GROUP: u8 = 1;
 
@@ -401,7 +429,9 @@ impl Group {
             return None;
         }
         let counts = &device.shared().counts;
-        if (self.members.iter()).any(|member| member.submission.buffer().is_waited_for()) {
+        if HOST_WAITERS.load(Ordering::SeqCst) != 0
+            || (self.members.iter()).any(|member| member.submission.buffer().is_waited_for())
+        {
             if self.kept {
                 counts.group_sent_for_wait();
             }

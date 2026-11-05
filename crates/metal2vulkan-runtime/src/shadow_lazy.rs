@@ -1117,6 +1117,11 @@ pub(crate) struct Lazy {
 }
 
 impl Lazy {
+    /// LOCAL (Atlas, DEEP-GPU): the [`Device`] its queue comes from.
+    pub(crate) fn device(&self) -> Option<&Device> {
+        self.device.downcast_ref::<Device>()
+    }
+
     /// The state of a new shadow of `size` and `texels` texels of `device` with `surface` as its
     /// backing over the host addresses `pages`, where the switch takes it.
     pub(super) fn of(
