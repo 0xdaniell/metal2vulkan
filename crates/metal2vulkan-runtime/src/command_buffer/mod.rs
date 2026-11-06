@@ -2231,9 +2231,25 @@ impl CommandBuffer {
         if !event.device().same(&self.0.device) {
             return Err(invalid(CALL, Problem::ForeignObject));
         }
-        self.settle_end();
+        // LOCAL (Atlas, DEEP-CPU): a scheduled signal is the command buffer's, set as it is
+        // scheduled whatever its place among the encoders, so it does not settle a render
+        // encoder's end left to the device's lowering thread (`render/deferral.rs`): the commit
+        // after it, as Reims's exec makes one, is then left to wait for the end
+        // (`render/queued_commits.rs`) instead of the program's thread lowering it. The encoder
+        // open is then the one whose end is in flight, which ended, as `queue_commit` reads it.
+        let end_in_flight = {
+            let state = self.state();
+            state.ending.is_some() && !state.end_lowered
+        };
+        if !end_in_flight {
+            self.settle_end();
+        }
         let mut state = self.state();
-        match state.refusal() {
+        let refusal = match state.refusal() {
+            Some(Problem::EncoderOpen) if end_in_flight => None,
+            refusal => refusal,
+        };
+        match refusal {
             None => state.scheduled_signals.push((Arc::clone(event), value)),
             Some(Problem::AlreadyCommitted)
                 if matches!(

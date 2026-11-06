@@ -53,6 +53,13 @@ impl Runtime {
         options.gpu_times_from_host = true;
         options.policy.completion = CompletionPolicy::Exact;
         options.policy.heap_compression = HeapCompressionPolicy::Uncompressed;
+        // LOCAL (Atlas) DEEP-CPU: `HOST_AB_RENDER_LOWERING=worker` lowers render calls on the
+        // device's lowering thread (`RenderLoweringPolicy::Worker`), for the A/B of what moves
+        // off the encoding thread; the default (unset) is `AtCall`, as reims-vgpu's production.
+        if std::env::var_os("HOST_AB_RENDER_LOWERING").is_some_and(|v| v == "worker") {
+            options.policy.render_lowering = metal2vulkan::device::RenderLoweringPolicy::Worker;
+            eprintln!("host_ab: render lowering on the worker");
+        }
         options.shader_cache = rt::ShaderCacheOptions::in_directory(cache);
         let device = rt::Device::system_default_with(&options).expect("open the runtime's device");
         let queue = device.new_command_queue().expect("new_command_queue");
