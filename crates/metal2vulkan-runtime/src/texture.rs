@@ -3292,7 +3292,9 @@ impl Device {
             let zeros = vec![0; *length as usize];
             let copies: Vec<vk::BufferImageCopy> = copies.iter().map(buffer_image_copy).collect();
             // SAFETY: the image is live, made with host-transfer usage and bound to memory of its
-            // own, which nothing used yet; every copy lies within it and reads within `zeros`.
+            // own. It is new or recycled after its last holder released it, with earlier device
+            // uses completed and writes made available to the host (`recycle.rs`). Every copy
+            // lies within it and reads within `zeros`.
             unsafe {
                 host_copy::start(
                     functions,
@@ -3312,7 +3314,8 @@ impl Device {
             (moved, host_copies, self.shared().host_copies.as_ref())
         {
             // SAFETY: the image is live, made with host-transfer usage and bound to memory of its
-            // own, which nothing used yet.
+            // own. It is new or recycled after its last holder released it, with earlier device
+            // uses completed and writes made available to the host (`recycle.rs`).
             unsafe { host_copy::transition(functions, self.shared().vk().handle(), raw, aspects) }?;
             self.shared().counts.image_started_on_the_host();
             return Ok(image);

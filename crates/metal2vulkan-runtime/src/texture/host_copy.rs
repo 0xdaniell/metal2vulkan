@@ -119,14 +119,16 @@ pub(crate) unsafe fn reaches_general(
         && destinations[..written.1.min(destinations.len())].contains(&general)
 }
 
-/// Move the new `image` (no command or host copy used it yet) of `aspects` from `UNDEFINED` to
-/// `GENERAL` on the host, then copy `zeros` over every texel `copies` reach (`zero_copies`, each
-/// within `zeros` from its start).
+/// Initialize a new or recycled `image` of `aspects` on the host: discard its previous contents
+/// with a transition from `UNDEFINED` to `GENERAL`, then copy `zeros` over every texel `copies`
+/// reach (`zero_copies`, each within `zeros` from its start).
 ///
 /// # Safety
 ///
 /// `functions` are `device`'s, `image` is a live image of it with host-transfer usage, bound to
-/// memory, which nothing else uses.
+/// its own memory range, with no outstanding use. Any earlier device use has completed and its
+/// writes have been made available to the host (`HOST` / `HOST_READ`). A recycled image meets
+/// these conditions when its last holder releases it (`recycle.rs`, `Barrier::to_host`).
 pub(super) unsafe fn start(
     functions: &DeviceFn,
     device: vk::Device,
@@ -142,8 +144,8 @@ pub(super) unsafe fn start(
     unsafe { write(functions, device, image, zeros, copies) }
 }
 
-/// Move the new `image` (no command or host copy used it yet) of `aspects` from `UNDEFINED` to
-/// `GENERAL` on the host, writing no texel (a decoded twin's, `Start::Moved`).
+/// Discard a new or recycled `image`'s previous contents by moving `aspects` from `UNDEFINED`
+/// to `GENERAL` on the host, writing no texel (a decoded twin's, `Start::Moved`).
 ///
 /// # Safety
 ///
@@ -165,7 +167,7 @@ pub(super) unsafe fn transition(
             base_array_layer: 0,
             layer_count: vk::REMAINING_ARRAY_LAYERS,
         });
-    // SAFETY: the caller's contract; the image is in `UNDEFINED`, which the move leaves.
+    // SAFETY: the caller's contract; `UNDEFINED` discards contents from any previous layout.
     if exit_guard::in_section() { exit_guard::called(Call::TransitionImageLayout); }
     unsafe { (functions.transition_image_layout_ext)(device, 1, &transition) }
         .result()

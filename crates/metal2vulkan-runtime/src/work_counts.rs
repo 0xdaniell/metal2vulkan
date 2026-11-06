@@ -3816,8 +3816,8 @@ pub struct WorkCounts {
     /// waits for: a `Shared` or `Managed` texture's first move, `replace_region` or `get_bytes`
     /// on a device that copies none on the host from memory the host caches.
     pub staging_submissions: u64,
-    /// New `Shared` and `Managed` textures' images with host-transfer usage placed in memory the
-    /// host does not cache, where the device has none the image may take
+    /// Host-transfer image placements in memory the host does not cache, where the device has
+    /// none the image may take; taking an existing recycled placement adds nothing here
     /// (`texture/host_copy.rs`): their host copies read at uncached memory's speed (a 1080p
     /// `get_bytes` 108 ms on a Radeon 780M), and none elsewhere.
     pub uncached_host_images: u64,
