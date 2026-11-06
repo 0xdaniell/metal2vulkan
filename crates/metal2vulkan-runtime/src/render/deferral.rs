@@ -78,6 +78,7 @@ use crate::replay::CallLog;
 use metal2vulkan::device::RenderLoweringPolicy;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 /// The calls of a batch (the module docs): few enough that the lowering thread starts on a pass's
@@ -230,6 +231,9 @@ struct SlotState {
     /// Batches lowered, their calls still held until the program's thread empties them as it
     /// takes them to fill (the module docs).
     lowered: Vec<Batch>,
+    /// LOCAL (Atlas, DEEP-CPU): the lane of its encoder's queue, which alone it is
+    /// handed to, and whose ends in flight its end counts among (`render/lowering_worker.rs`).
+    lane: usize,
 }
 
 /// What the lowering thread takes of a slot: a batch handed, or, once none is, the encoder's end
@@ -295,13 +299,18 @@ impl SlotState {
 /// command buffer, which the lowering held: for the caller to let go of once it holds none of the
 /// slot's locks, since its drop may give the slot back (an end in flight the command buffer
 /// held, `CommandBuffer::hold_end`).
-fn end_lowering(lowerer: &mut Lowerer, at: u32, by_thread: bool) -> Option<CommandBuffer> {
+fn end_lowering(
+    lowerer: &mut Lowerer,
+    at: u32,
+    lane: usize,
+    by_thread: bool,
+) -> Option<CommandBuffer> {
     let mut lowering = lowerer.lowering.take()?;
     let command_buffer = lowering.core.command_buffer().clone();
     let shared = lowering.core.device().shared();
     shared.counts.render_log_end_lowered(by_thread);
     if let Some(worker) = shared.deferred.started() {
-        worker.end_done();
+        worker.end_done(lane);
     }
     // Judged as of its call, when no buffer of the device was detached.
     lowering.core.judges_unattached(true);
@@ -330,14 +339,14 @@ impl LoweringSlot {
                     self.left_by_thread();
                     return;
                 };
-                let turn = {
+                let (turn, lane) = {
                     let mut state = lock(&self.state);
                     let Some(turn) = state.next_turn() else {
                         state.queued = false;
                         return;
                     };
                     state.busy = true;
-                    turn
+                    (turn, state.lane)
                 };
                 // A program that waits for room has it (`wait_for_room`).
                 self.handed_back.notify_all();
@@ -346,7 +355,7 @@ impl LoweringSlot {
                     if let Some(batch) = &turn.batch {
                         batch.lower(&mut lowerer, true);
                     }
-                    (turn.end).and_then(|at| end_lowering(&mut lowerer, at, true))
+                    (turn.end).and_then(|at| end_lowering(&mut lowerer, at, lane, true))
                 });
                 (turn, ended)
             };
@@ -417,7 +426,9 @@ impl LoweringSlot {
         for batch in state.handed.iter().chain([&state.filling]) {
             batch.lower(&mut lowerer, false);
         }
-        let ended = (state.ending.take()).and_then(|at| end_lowering(&mut lowerer, at, false));
+        let lane = state.lane;
+        let ended =
+            (state.ending.take()).and_then(|at| end_lowering(&mut lowerer, at, lane, false));
         let then = then(&mut lowerer, &state.filling);
         drop(lowerer);
         let next = state.filling.next() + past;
@@ -461,7 +472,7 @@ impl LoweringSlot {
                 .as_ref()
                 .map(|lowering| lowering.core.device().shared());
             if let Some(worker) = shared.and_then(|shared| shared.deferred.started()) {
-                worker.end_done();
+                worker.end_done(guard.lane);
             }
         }
         let state = &mut *guard;
@@ -491,14 +502,35 @@ impl LoweringSlot {
 pub(crate) struct DeferredEncoders {
     slots: Mutex<Vec<Arc<LoweringSlot>>>,
     worker: OnceLock<Option<LoweringWorker>>,
+    /// LOCAL (Atlas, DEEP-CPU): the device's command queues made, which take the lowering lanes
+    /// in turn (`render/lowering_worker.rs`).
+    queues: AtomicUsize,
 }
 
 impl DeferredEncoders {
+    /// LOCAL (Atlas, DEEP-CPU): the lanes' turn of a command queue made now, which its
+    /// encoders' slots are handed to for the queue's life (`render/lowering_worker.rs`).
+    pub(crate) fn next_queue_lane(&self) -> usize {
+        self.queues.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// A slot for `lowering`'s encoder, which logs its calls, with its checks at the call: one
     /// kept, its checks' room reused, else a new one.
     fn take(&self, lowering: Box<RenderLowering>) -> Arc<LoweringSlot> {
+        let turn = lowering
+            .core
+            .command_buffer()
+            .command_queue()
+            .lowering_lane();
+        let lane = turn % super::lowering_worker::lanes();
         let mut slots = lock(&self.slots);
-        let kept = slots.iter().find(|slot| !lock(&slot.state).taken).cloned();
+        // LOCAL (Atlas, DEEP-CPU): not one still in another lane's queue, whose thread would
+        // lower this encoder's batches out of its queue's lane (`render/lowering_worker.rs`).
+        let free = |slot: &&Arc<LoweringSlot>| {
+            let state = lock(&slot.state);
+            !state.taken && (!state.queued || state.lane == lane)
+        };
+        let kept = slots.iter().find(free).cloned();
         let slot = match kept {
             Some(slot) => slot,
             None => {
@@ -515,6 +547,7 @@ impl DeferredEncoders {
                         panicked: false,
                         ending: None,
                         lowered: Vec::new(),
+                        lane: 0,
                     }),
                     lowerer: Mutex::new(Lowerer {
                         lowering: None,
@@ -529,6 +562,7 @@ impl DeferredEncoders {
         let mut state = lock(&slot.state);
         state.taken = true;
         drop(slots);
+        state.lane = lane;
         state.checking = true;
         match &mut state.checks {
             Some(checks) => checks.reset(&lowering),
@@ -588,6 +622,11 @@ impl DeferredEncoders {
 /// validation crate's GPU safety cfgs alone).
 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
 impl DeferredEncoders {
+    /// LOCAL (Atlas, DEEP-CPU): the device's lowering threads, where they started.
+    pub(crate) fn started_for_test(&self) -> Option<&LoweringWorker> {
+        self.started()
+    }
+
     /// The slots open encoders hold now.
     pub(crate) fn taken(&self) -> Vec<Arc<LoweringSlot>> {
         let slots = lock(&self.slots);
@@ -609,6 +648,13 @@ impl LoweringSlot {
     /// The batches of the slot handed to the lowering thread and not taken.
     pub(crate) fn handed(&self) -> usize {
         lock(&self.state).handed.len()
+    }
+
+    /// LOCAL (Atlas, DEEP-CPU): everything handed of the slot was lowered, its end included: no
+    /// batch handed or being lowered, and no end left to lower.
+    pub(crate) fn lowered_all(&self) -> bool {
+        let state = lock(&self.state);
+        !state.busy && state.handed.is_empty() && state.ending.is_none()
     }
 }
 
@@ -789,9 +835,10 @@ impl RenderCommandEncoder {
                 }
                 let unqueued = state.hand_off();
                 let full = state.handed.len() >= HANDED_BATCHES;
+                let lane = state.lane;
                 drop(state);
                 let worker = logged.device.shared().deferred.worker();
-                if unqueued && !worker.is_some_and(|worker| worker.hand(slot)) {
+                if unqueued && !worker.is_some_and(|worker| worker.hand(slot, lane)) {
                     lock(&slot.state).queued = false;
                 }
                 if full {
@@ -855,9 +902,11 @@ impl RenderCommandEncoder {
             let shared = command_buffer.device().shared();
             shared.deferred.worker().filter(|worker| worker.runs())
         });
-        let checked = {
+        let (checked, lane) = {
             let state = lock(&slot.state);
-            state.checking && state.checks.as_ref().is_some_and(|c| !c.ends_at_call())
+            let checked =
+                state.checking && state.checks.as_ref().is_some_and(|c| !c.ends_at_call());
+            (checked, state.lane)
         };
         let shared = logged.device.shared();
         let hands = checked && !shared.rebinds.any_detached_now() && !exit_guard::closed();
@@ -865,7 +914,7 @@ impl RenderCommandEncoder {
         if let Some((command_buffer, worker)) = handing {
             // Room for the end among those in flight, without the slot's lock, which the thread
             // takes to lower them (`render/lowering_worker.rs`).
-            if worker.reserve_end() {
+            if worker.reserve_end(lane) {
                 shared.counts.render_log_waited();
             }
             let mut state = lock(&slot.state);
@@ -876,7 +925,7 @@ impl RenderCommandEncoder {
             // finds it held (`CommandBuffer::end_lowered`).
             command_buffer.hold_end(EndInFlight(logged));
             drop(state);
-            if unqueued && !worker.hand(&slot) {
+            if unqueued && !worker.hand(&slot, lane) {
                 lock(&slot.state).queued = false;
             }
             return Ok(());

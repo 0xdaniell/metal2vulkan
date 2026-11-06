@@ -85,6 +85,9 @@ struct QueueShared {
     id: u64,
     /// The index of the device's `VkQueue` the queue submits to.
     vk_queue: usize,
+    /// LOCAL (Atlas, DEEP-CPU): the lanes' turn its encoders' calls are lowered on under
+    /// `RenderLoweringPolicy::Worker` (`render/lowering_worker.rs`).
+    lowering_lane: usize,
     label: Mutex<Option<String>>,
     /// The slots its uncompleted command buffers hold.
     slots: Arc<Slots>,
@@ -275,6 +278,7 @@ impl Device {
             device: self.clone(),
             id,
             vk_queue,
+            lowering_lane: self.shared().deferred.next_queue_lane(),
             label: Mutex::new(None),
             slots: Slots::new(count, Arc::clone(&self.shared().uncommitted)),
             latest_gpu_end: Mutex::new(0),
@@ -376,6 +380,12 @@ impl CommandQueue {
     /// The queue's identity among the device's logical queues.
     pub(super) fn id(&self) -> u64 {
         self.0.id
+    }
+
+    /// LOCAL (Atlas, DEEP-CPU): the lanes' turn its encoders' calls are lowered on
+    /// (`render/lowering_worker.rs`).
+    pub(crate) fn lowering_lane(&self) -> usize {
+        self.0.lowering_lane
     }
 
     /// The index of the device's `VkQueue` the queue submits to.
