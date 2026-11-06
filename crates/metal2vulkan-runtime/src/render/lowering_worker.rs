@@ -2,8 +2,9 @@
 //! device's render encoders hand them, while the program goes on.
 //!
 //! - **Lanes.** LOCAL (Atlas, DEEP-CPU): the device lowers on up to [`lanes`] threads, one per
-//!   lane. Each command queue keeps one lane for its life, the queues taking the lanes in turn as
-//!   they are made (`DeferredEncoders::next_queue_lane`), and its encoders' slots are handed to that
+//!   lane. A command queue takes a lane at its first render lowering and keeps it for its
+//!   life (`DeferredEncoders::next_queue_lane`); paging and AtCall-only queues take none.
+//!   Its encoders' slots are handed to that
 //!   lane alone. So one queue's slots are lowered one at a time, in the order they were handed, as
 //!   on the single thread before; only slots of queues on different lanes are lowered at once, as
 //!   the program's threads of different queues lower theirs at once under

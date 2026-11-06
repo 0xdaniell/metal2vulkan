@@ -60,7 +60,7 @@ use super::error::{Error, Invalid, Problem};
 use super::texture::copy_images::CopyImages;
 use super::texture::kept_image::KeptImages;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 /// The uncompleted command buffers a queue holds when made with `new_command_queue`: Metal's
@@ -85,9 +85,9 @@ struct QueueShared {
     id: u64,
     /// The index of the device's `VkQueue` the queue submits to.
     vk_queue: usize,
-    /// LOCAL (Atlas, DEEP-CPU): the lanes' turn its encoders' calls are lowered on under
-    /// `RenderLoweringPolicy::Worker` (`render/lowering_worker.rs`).
-    lowering_lane: usize,
+    /// LOCAL (Atlas, DEEP-CPU): assigned when the queue first hands render work to
+    /// Worker, then stable for its life. Paging and AtCall-only queues consume no lane.
+    lowering_lane: OnceLock<usize>,
     label: Mutex<Option<String>>,
     /// The slots its uncompleted command buffers hold.
     slots: Arc<Slots>,
@@ -278,7 +278,7 @@ impl Device {
             device: self.clone(),
             id,
             vk_queue,
-            lowering_lane: self.shared().deferred.next_queue_lane(),
+            lowering_lane: OnceLock::new(),
             label: Mutex::new(None),
             slots: Slots::new(count, Arc::clone(&self.shared().uncommitted)),
             latest_gpu_end: Mutex::new(0),
@@ -382,10 +382,13 @@ impl CommandQueue {
         self.0.id
     }
 
-    /// LOCAL (Atlas, DEEP-CPU): the lanes' turn its encoders' calls are lowered on
-    /// (`render/lowering_worker.rs`).
+    /// LOCAL (Atlas, DEEP-CPU): the lanes' turn this queue takes on its first render
+    /// lowering, unchanged thereafter (`render/lowering_worker.rs`).
     pub(crate) fn lowering_lane(&self) -> usize {
-        self.0.lowering_lane
+        *self
+            .0
+            .lowering_lane
+            .get_or_init(|| self.0.device.shared().deferred.next_queue_lane())
     }
 
     /// The index of the device's `VkQueue` the queue submits to.

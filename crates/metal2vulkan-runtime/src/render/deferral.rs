@@ -502,14 +502,14 @@ impl LoweringSlot {
 pub(crate) struct DeferredEncoders {
     slots: Mutex<Vec<Arc<LoweringSlot>>>,
     worker: OnceLock<Option<LoweringWorker>>,
-    /// LOCAL (Atlas, DEEP-CPU): the device's command queues made, which take the lowering lanes
-    /// in turn (`render/lowering_worker.rs`).
+    /// LOCAL (Atlas, DEEP-CPU): the device's queues that started render lowering, which
+    /// take the lowering lanes in turn (`render/lowering_worker.rs`).
     queues: AtomicUsize,
 }
 
 impl DeferredEncoders {
-    /// LOCAL (Atlas, DEEP-CPU): the lanes' turn of a command queue made now, which its
-    /// encoders' slots are handed to for the queue's life (`render/lowering_worker.rs`).
+    /// LOCAL (Atlas, DEEP-CPU): the lanes' turn of a queue starting render lowering,
+    /// kept for its life (`render/lowering_worker.rs`).
     pub(crate) fn next_queue_lane(&self) -> usize {
         self.queues.fetch_add(1, Ordering::Relaxed)
     }

@@ -1120,10 +1120,14 @@ fn two_queues(device: &Device, policy: RenderLoweringPolicy, refuse: bool) -> Tw
     let state = rectangle_state(device);
     let lanes = crate::render::lowering_lanes();
     let qa = device.new_command_queue().unwrap();
-    let mut qb = device.new_command_queue().unwrap();
-    while qb.lowering_lane() % lanes == qa.lowering_lane() % lanes {
-        qb = device.new_command_queue().unwrap();
-    }
+    // Paging and other non-rendering queues must not consume lowering lanes. With
+    // creation-time assignment these queues put B on A's lane, leaving the other
+    // lanes idle and preventing the overlap checked below. Keep them alive for
+    // the whole run, as Reims keeps each task's paging queue.
+    let _paging_queues: Vec<_> = (1..lanes)
+        .map(|_| device.new_command_queue().unwrap())
+        .collect();
+    let qb = device.new_command_queue().unwrap();
     let order = Arc::new(Mutex::new(Vec::new()));
     let handler = |name: &'static str| {
         let ran = Arc::clone(&order);
