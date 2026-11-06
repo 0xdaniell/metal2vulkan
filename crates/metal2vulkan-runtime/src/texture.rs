@@ -3102,13 +3102,20 @@ impl Device {
         }
         let mut hosted = plan.clone();
         hosted.usage |= ImageUsageFlags::HOST_TRANSFER;
-        let (raw, placement) = (self.placed_image_read(
-            &hosted,
-            texture_type,
-            class,
-            shared.sharing(),
-            host_reads,
-        ))
+        // An image the host writes too is a parked one of its making where one is parked
+        // (`recycle.rs`), its host-transfer usage in its plan: on a miss, `placed_image`'s, as
+        // before. One the host only reads (a trapping surface's) may lie in memory the host maps
+        // without coherence, which its making does not tell apart: never parked nor taken.
+        let (raw, placement) = match host_reads {
+            true => self.placed_image_read(
+                &hosted,
+                texture_type,
+                class,
+                shared.sharing(),
+                true,
+            ),
+            false => self.recycled_image(&hosted, texture_type, class, shared.sharing()),
+        }
         .ok()?;
         Some((hosted, raw, placement))
     }

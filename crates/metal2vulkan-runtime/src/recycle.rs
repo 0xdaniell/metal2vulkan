@@ -36,7 +36,10 @@
 //! - **When.** As the last holder goes: every command buffer that used the image or buffer
 //!   completed (they hold it), so no GPU work reaches it. Not an image of a shareable texture, one
 //!   that took its storage form, one presenting a stand-in, or one whose memory is not its
-//!   placement alone; not a heap's buffer, nor a buffer of the caller's or over host pages.
+//!   placement alone, nor one with host-transfer usage the host only reads (LOCAL (Atlas): a
+//!   trapping surface's, whose memory may be mapped without coherence; one the host copies into
+//!   too is recycled, its usage in its making's plan); not a heap's buffer, nor a buffer of the
+//!   caller's or over host pages.
 //! - **Which.** A take hands out the latest parked object of its making, found through a map of
 //!   each making's parked objects (a hash of the making, not a search of every parked one).
 //! - **Bounded.** At most [`IMAGES`]' and [`BUFFERS`]' count and bytes parked, and none parked
