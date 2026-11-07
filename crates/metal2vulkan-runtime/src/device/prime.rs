@@ -691,7 +691,7 @@ impl Primer<'_> {
         // SAFETY: the caller's; the bind binds nothing, waits for nothing and signals nothing,
         // and the queue is used under its lock.
         queues[0]
-            .with(|queue| unsafe { device.queue_bind_sparse(queue, &info, vk::Fence::null()) })
+            .with(|queue| unsafe { crate::wbs_audit::binds("prime_bind", &info); device.queue_bind_sparse(queue, &info, vk::Fence::null()) })
             .map_err(vulkan)?;
         self.made(Call::QueueBindSparse);
         Ok(())
@@ -806,7 +806,7 @@ impl Primer<'_> {
         // already; the signal raises the semaphore; the fence is new; the queue is used under its
         // lock.
         queues[0]
-            .with(|queue| unsafe { device.queue_submit(queue, &[submit], fence) })
+            .with(|queue| unsafe { crate::wbs_audit::submits("prime", &[submit]); device.queue_submit(queue, &[submit], fence) })
             .map_err(vulkan)?;
         self.made(Call::QueueSubmit);
         let start = Instant::now();
@@ -830,7 +830,7 @@ impl Primer<'_> {
             .semaphore(signal)
             .value(2);
         // SAFETY: the semaphore is live, its one submitted signal landed, and 2 is above it.
-        unsafe { device.signal_semaphore(&raised) }.map_err(vulkan)?;
+        unsafe { crate::wbs_audit::host_signal("prime_host", &raised); device.signal_semaphore(&raised) }.map_err(vulkan)?;
         self.made(Call::SignalSemaphore);
         for queue in queues {
             // SAFETY: the timeline is live.

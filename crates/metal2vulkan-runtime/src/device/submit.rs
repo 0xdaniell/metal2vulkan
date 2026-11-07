@@ -249,7 +249,7 @@ impl Device {
                 .iter()
                 .map(|info| info.command_buffer_count as usize);
             shared.counts.queue_submitted(submits.len(), buffers.sum());
-            raw.queue_submit(queue, &submits, objects.fence)
+            { crate::wbs_audit::submits("internal", &submits); raw.queue_submit(queue, &submits, objects.fence) }
         });
         // A `vkQueueSubmit` that fails leaves what its submissions reference as it was, or loses
         // the device: the work goes back as `taken` drops.
@@ -316,7 +316,7 @@ impl Device {
         // the timeline's value (the internal lock is held).
         shared.counts.queue_submitted(0, 0);
         let bound = shared.use_queue(0, By::Runtime, |queue| unsafe {
-            raw.queue_bind_sparse(queue, &[info], vk::Fence::null())
+            { crate::wbs_audit::binds("internal_bind", &[info]); raw.queue_bind_sparse(queue, &[info], vk::Fence::null()) }
         });
         exit_guard::called(Call::QueueBindSparse);
         bound.map_err(|error| self.failed(error))?;

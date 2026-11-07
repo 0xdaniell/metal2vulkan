@@ -365,6 +365,11 @@ impl CommandBufferShared {
                 && !met
                 && sync.binary_waits.is_empty()
                 && sync.binary_signals.is_empty()
+                // LOCAL (Atlas, port of strong d2da1714): with the live switch `group_events=0` a
+                // batch that signals an event joins no group, so no group holds a signal another
+                // submission may already wait for on the one `VkQueue`. Default: joins, as build A.
+                && (crate::live::get("group_events").as_deref() != Some("0")
+                    || sync.signals.is_empty())
                 && (state.recorded[state.batch_range(index)].iter())
                     .all(|recorded| recorded.sparse.is_empty())
         };

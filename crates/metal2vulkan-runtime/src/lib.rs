@@ -128,6 +128,8 @@ mod image_barrier;
 // LOCAL (Atlas) diagnostic: the image census and object registry (M2V_IMAGE_LOG).
 mod image_log;
 mod image_plan;
+// LOCAL (Atlas, diagnostic): M2V_WBS_AUDIT=1 reports timeline waits submitted before their signals.
+mod wbs_audit;
 mod in_place;
 mod in_place_check;
 mod index_bounds;

@@ -420,7 +420,7 @@ impl LoopCheck {
             (queue, None),
             Some(fence),
             &buffer.relayed,
-            |vk_queue| unsafe { raw.queue_submit(vk_queue, &submits, fence) },
+            |vk_queue| unsafe { crate::wbs_audit::submits("rerun", &submits); raw.queue_submit(vk_queue, &submits, fence) },
         );
         exit_guard::called(Call::QueueSubmit);
         if let Err(error) = submitted {

@@ -481,6 +481,13 @@ impl Group {
     /// the completion turns to wake the scheduler at. Counted once per group, and once more where
     /// a waiter sends a group kept before.
     pub(crate) fn keeps(&mut self) -> Option<u64> {
+        // LOCAL (Atlas, port of strong d2da1714): with the live switch `group_keep=0` a group is
+        // not kept past its pass. On Arrow Lake (one `VkQueue`) groups kept past a pass sat behind
+        // waits submitted ahead of them by paths that do not look at the group, until i915's
+        // fence timeout (strong A/B 2026-11-07). Default: kept, as build A.
+        if crate::live::get("group_keep").as_deref() == Some("0") {
+            return None;
+        }
         let first = self.members.first()?;
         let device = first.submission.buffer().device();
         if self.full()
@@ -612,7 +619,7 @@ impl Group {
         let submitted =
             shared.submit_logged((queue, Some(value)), fence, &relayed, |vk_queue| unsafe {
                 shared.counts.queue_submitted(submits.len(), buffers);
-                raw.queue_submit(vk_queue, submits, fence.unwrap_or(vk::Fence::null()))
+                { crate::wbs_audit::submits("group", submits); raw.queue_submit(vk_queue, submits, fence.unwrap_or(vk::Fence::null())) }
             });
         exit_guard::called(Call::QueueSubmit);
         self.events.clear();
@@ -687,7 +694,7 @@ fn submit_alone(device: &Device, after: After<'_>) -> Result<(), vk::Result> {
     // SAFETY: the batch's submission's own (`submit.rs`).
     let submitted = shared.submit_logged((queue, Some(value)), fence, relayed, |vk_queue| unsafe {
         shared.counts.queue_submitted(infos.len(), buffers);
-        raw.queue_submit(vk_queue, infos, fence.unwrap_or(vk::Fence::null()))
+        { crate::wbs_audit::submits("group_one", infos); raw.queue_submit(vk_queue, infos, fence.unwrap_or(vk::Fence::null())) }
     });
     exit_guard::called(Call::QueueSubmit);
     submitted
@@ -713,7 +720,7 @@ fn signal_alone(
     // value (no batch signalled them); the `VkQueue` is used under its lock.
     let submitted = shared.submit_logged((queue, value), None, relayed, |vk_queue| unsafe {
         shared.counts.queue_submitted(1, 0);
-        raw.queue_submit(vk_queue, &[info], vk::Fence::null())
+        { crate::wbs_audit::submits("group_end_signals", &[info]); raw.queue_submit(vk_queue, &[info], vk::Fence::null()) }
     });
     exit_guard::called(Call::QueueSubmit);
     submitted

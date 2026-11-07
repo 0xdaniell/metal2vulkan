@@ -246,7 +246,7 @@ impl Device {
         shared.counts.queue_submitted(1, buffers.len());
         let submitted = unsafe {
             staging.word.restore();
-            raw.queue_submit(queue, &[submit], made.fence)
+            { crate::wbs_audit::submits("staging", &[submit]); raw.queue_submit(queue, &[submit], made.fence) }
         };
         exit_guard::called(Call::QueueSubmit);
         submitted.map_err(|error| self.failed(error))?;

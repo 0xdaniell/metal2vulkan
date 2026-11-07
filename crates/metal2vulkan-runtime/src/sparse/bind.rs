@@ -336,6 +336,7 @@ pub(crate) fn bind_batch(
     // lock. Where the queue's failures are relayed, one of the bind's loses the device
     // (`device/relay.rs`).
     shared.counts.queue_submitted(0, 0);
+    crate::wbs_audit::binds("sparse_bind", &[info]);
     let bound = shared.use_queue(queue, By::Runtime, |vk_queue| unsafe {
         shared
             .vk()

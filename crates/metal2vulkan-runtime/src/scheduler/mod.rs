@@ -208,7 +208,7 @@ impl Nudge {
             .value(value);
         // SAFETY: the device's semaphore, live while its scheduler runs; `value` is above the
         // semaphore's (the values rise under the scheduler's lock).
-        let signalled = unsafe { self.functions.get().signal_semaphore(&info) };
+        let signalled = unsafe { crate::wbs_audit::host_signal("scheduler_host", &info); self.functions.get().signal_semaphore(&info) };
         exit_guard::called(exit_guard::Call::SignalSemaphore);
         signalled.is_ok()
     }
