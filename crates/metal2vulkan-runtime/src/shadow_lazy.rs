@@ -282,8 +282,15 @@ pub(crate) fn takes_surface(width: u32, texels: u64) -> bool {
     let wide = crate::live::get("surface_lazy_min_width")
         .and_then(|v| v.parse().ok())
         .is_none_or(|min: u32| width >= min);
+    // LOCAL (Atlas): `surface_lazy_max_texels` (default none) keeps a larger surface out, the
+    // desktop's among them: its encoders' scissors span the screen, so each copies back the whole
+    // surface, where a Simulator's display copies back what it drew (2026-11-07 loadlab).
+    let small = crate::live::get("surface_lazy_max_texels")
+        .and_then(|v| v.parse().ok())
+        .is_none_or(|max: u64| texels <= max);
     crate::live::on(SWITCH, false)
         && wide
+        && small
         && texels
             >= crate::live::get("surface_lazy_min_texels")
                 .and_then(|v| v.parse().ok())
