@@ -1233,6 +1233,25 @@ impl VariantObjects {
         shared.counts.driver_diagnostics_withheld(withheld);
         let (raw, linked) = created?;
         let created_in = started.elapsed();
+        // LOCAL (Atlas) diagnostic: the pipeline census (`pass_times.rs`).
+        if crate::pass_times::on() {
+            let stages: Vec<(&str, &str, &[u32])> = content
+                .stages
+                .iter()
+                .filter_map(|s| pipeline.stages.get(s.at))
+                .map(|m| {
+                    let stage = if m.stage == metal2vulkan::vk::ShaderStage::VERTEX {
+                        "vs"
+                    } else if m.stage == metal2vulkan::vk::ShaderStage::FRAGMENT {
+                        "fs"
+                    } else {
+                        "other"
+                    };
+                    (stage, m.entry_point.as_str(), &m.spirv[..])
+                })
+                .collect();
+            crate::pass_times::pipeline_made(raw, &content.blends, &key.pass, &key.topology, &stages);
+        }
         let kept_at = split.then(std::time::Instant::now);
         if content.blend_flags.contains(
             vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
