@@ -150,6 +150,8 @@ pub(crate) enum PassAt {
 }
 
 thread_local! {
+    /// A copy's description for the unit it opens (`hook!`'s copies), taken by [`work`].
+    static COPY_NOTE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static SCOPE: Cell<Option<Tag>> = const { Cell::new(None) };
     static SITE: Cell<Option<&'static Location<'static>>> = const { Cell::new(None) };
 }
@@ -821,6 +823,8 @@ pub(crate) unsafe fn end(st: Stamps, cb: vk::CommandBuffer) {
 /// As the command's: `cb` recording outside a render pass instance; `st` are its slot's.
 pub(crate) unsafe fn work(st: Stamps, cb: vk::CommandBuffer, class: Class, command: &'static str) {
     let site = SITE.with(Cell::take);
+    // A copy's description reaches only a unit this command opens.
+    let _drop_note = DropNote;
     if LIVE.load(Ordering::Relaxed) == 0 {
         return;
     }
@@ -865,7 +869,7 @@ pub(crate) unsafe fn work(st: Stamps, cb: vk::CommandBuffer, class: Class, comma
         count: 1,
         block: 0,
         offset: 0,
-        note: None,
+        note: COPY_NOTE.with(|n| n.borrow_mut().take()),
         raw: 0,
         parent: None,
     };
@@ -873,6 +877,15 @@ pub(crate) unsafe fn work(st: Stamps, cb: vk::CommandBuffer, class: Class, comma
     let opened = unsafe { open(st, cb, &capture, state, unit) };
     if let Some(raw) = state.raws.get_mut(&cb.as_raw()) {
         raw.open = opened;
+    }
+}
+
+/// Clears a copy's description that no unit took.
+struct DropNote;
+
+impl Drop for DropNote {
+    fn drop(&mut self) {
+        COPY_NOTE.with(|n| n.borrow_mut().take());
     }
 }
 
@@ -980,6 +993,21 @@ pub(crate) unsafe fn draw_at(st: Stamps, cb: vk::CommandBuffer, what: &'static s
     if let Some(raw) = state.raws.get_mut(&cb.as_raw()) {
         raw.draw_open = opened;
     }
+}
+
+/// Before a copy into `dst` (from `src`, an image or null) of `count` regions, the first of
+/// `extent`: its description, for the unit it opens, where any capture is live.
+pub(crate) fn copy_note(src: vk::Image, dst: vk::Image, count: u32, extent: Option<(u32, u32)>) {
+    if LIVE.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let (w, h) = extent.unwrap_or((0, 0));
+    let from = match src == vk::Image::null() {
+        true => "buffer".to_owned(),
+        false => image_log::image_note(src),
+    };
+    let note = format!("{count}r:{w}x{h}:{from}>{}", image_log::image_note(dst));
+    COPY_NOTE.with(|n| *n.borrow_mut() = Some(note));
 }
 
 /// Before a draw on `cb`: counted in its render pass instance, or the one that executes it.
@@ -1140,13 +1168,31 @@ macro_rules! hook {
     (before cmd_copy_buffer, $st:expr, $cb:ident $(, $a:ident)*) => {
         $crate::pass_times::hook!(@work $st, $cb, Transfer, "vkCmdCopyBuffer")
     };
-    (before cmd_copy_image, $st:expr, $cb:ident $(, $a:ident)*) => {
+    (before cmd_copy_image, $st:expr, $cb:ident, $src:ident, $sl:ident, $dst:ident, $dl:ident, $count:ident, $regions:ident) => {
+        if $crate::pass_times::on() {
+            $crate::pass_times::copy_note($src, $dst, $count, if $count > 0 && !$regions.is_null() {
+                // SAFETY: the command's: `count` regions.
+                let r = unsafe { *$regions };
+                Some((r.extent.width, r.extent.height))
+            } else {
+                None
+            });
+        }
         $crate::pass_times::hook!(@work $st, $cb, Transfer, "vkCmdCopyImage")
     };
     (before cmd_blit_image, $st:expr, $cb:ident $(, $a:ident)*) => {
         $crate::pass_times::hook!(@work $st, $cb, Transfer, "vkCmdBlitImage")
     };
-    (before cmd_copy_buffer_to_image, $st:expr, $cb:ident $(, $a:ident)*) => {
+    (before cmd_copy_buffer_to_image, $st:expr, $cb:ident, $src:ident, $dst:ident, $dl:ident, $count:ident, $regions:ident) => {
+        if $crate::pass_times::on() {
+            $crate::pass_times::copy_note(ash::vk::Image::null(), $dst, $count, if $count > 0 && !$regions.is_null() {
+                // SAFETY: the command's: `count` regions.
+                let r = unsafe { *$regions };
+                Some((r.image_extent.width, r.image_extent.height))
+            } else {
+                None
+            });
+        }
         $crate::pass_times::hook!(@work $st, $cb, Transfer, "vkCmdCopyBufferToImage")
     };
     (before cmd_copy_image_to_buffer, $st:expr, $cb:ident $(, $a:ident)*) => {
