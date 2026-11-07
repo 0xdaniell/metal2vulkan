@@ -2175,7 +2175,13 @@ impl Device {
             .facts(self.compile_device().profile());
         // The buffer's rows lay the texels out, whatever `allowGPUOptimizedContents` says: the
         // image is planned for the texture's own usage.
-        let usage = texture_usage(descriptor.usage, descriptor.swizzle);
+        let mut usage = texture_usage(descriptor.usage, descriptor.swizzle);
+        // LOCAL (Atlas): a lazy surface's reader made before its writer is the surface's first
+        // shadow, with the writer's usage, so the writer binds it (`surface_twin.rs`).
+        let reader_first = self.surface_reader_first(&texels, layout, usage);
+        if reader_first {
+            usage |= TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+        }
         let plan = plan_image(layout, usage, false, &facts)
             .map_err(|refusal| image_error(call, refusal))?;
         // Over host pages (a no-copy buffer's, or a no-copy heap's buffer's, imported by their
@@ -2206,6 +2212,8 @@ impl Device {
                          texture was made"
                             .to_owned(),
                     )
+                } else if reader_first {
+                    ShadowCause::RenderTarget
                 } else {
                     // The check's own textures measure the device whatever its policy.
                     let policy = match checking {

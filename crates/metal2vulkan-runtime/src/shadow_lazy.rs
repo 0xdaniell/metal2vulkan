@@ -144,6 +144,8 @@ static FLUSHED_TEXELS: AtomicU64 = AtomicU64::new(0);
 static DISCARDED: AtomicU64 = AtomicU64::new(0);
 /// Textures that bound a surface's image (`surface_twin.rs`).
 static TWINS: AtomicU64 = AtomicU64::new(0);
+/// Readers made first that became their surface's first shadow (`surface_twin.rs`).
+static READERS_FIRST: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 static PRESENTS_UNMATCHED: AtomicU64 = AtomicU64::new(0);
 /// Milliseconds since the first report's chance at the last report.
@@ -912,7 +914,7 @@ fn report() {
         "surface_lazy: taken {taken} refused {refused} resyncs {resyncs} | refused: touched {} \
          written {} epoch {} own {} uncommitted {} no-standing {} | in: first {} beyond-held {} \
          changed {} bounded {} | ahead: deferred {} shared {} flushes {} whole {} texels {} \
-         discarded {} presents {} unmatched {} twins {}",
+         discarded {} presents {} unmatched {} twins {} readers-first {}",
         by[Refused::Touched as usize],
         by[Refused::Written as usize],
         by[Refused::Epoch as usize],
@@ -932,6 +934,7 @@ fn report() {
         read(&PRESENTS),
         read(&PRESENTS_UNMATCHED),
         read(&TWINS),
+        read(&READERS_FIRST),
     );
     for lazy in surfaces().iter().take(16) {
         eprintln!(
@@ -951,6 +954,11 @@ fn report() {
 /// A texture bound a surface's image (`surface_twin.rs`).
 pub(crate) fn twin_bound() {
     TWINS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A lazy surface's reader made first became its first shadow (`surface_twin.rs`).
+pub(crate) fn reader_first() {
+    READERS_FIRST.fetch_add(1, Ordering::Relaxed);
 }
 
 /// The counts so far, for a lane or a stderr line: standings taken, refused, and resyncs.
