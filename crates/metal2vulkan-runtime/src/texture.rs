@@ -2149,6 +2149,11 @@ impl Device {
     ) -> Result<Texture, Error> {
         let record = ViewRecord::of_descriptor(layout, descriptor);
         let texels = Arc::new(texels);
+        // LOCAL (Atlas): live `surface_twin_make_once` (default off). Two textures of one lazy
+        // surface made at once both found no first shadow and made an image each, as the first is
+        // noted only once its image is made: two standings over one surface, whose traps race
+        // (`shadow_coherent::Coherent::tracks`). Made one at a time, the later binds the first.
+        let _making = surface_twin::making_one(&texels);
         // LOCAL (Atlas): one image for a surface's bytes (`surface_twin.rs`).
         if let Some(storage) = self.surface_twin(&texels, descriptor, layout) {
             return Ok(Texture::made(self, storage, record, None, id_use));
