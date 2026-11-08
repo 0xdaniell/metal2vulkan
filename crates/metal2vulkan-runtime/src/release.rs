@@ -180,6 +180,8 @@ impl Released for WholeDevice {
     const CALL: Call = Call::DestroyDevice;
 
     unsafe fn destroy(self, device: &ash::Device, _: Door) {
+        // LOCAL (Atlas) diagnostic: the pending audit (`pending_audit.rs`).
+        crate::pending_audit::device_destroyed(device);
         // SAFETY: the caller's: every object made from the device is released.
         unsafe { device.destroy_device(None) }
     }

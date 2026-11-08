@@ -82,6 +82,10 @@ fn line(text: String) {
 /// Why `sub` is still pending, or `None` where it completed (or nothing tells).
 fn pending(seen: &HashMap<u64, u64>, sub: &Sub) -> Option<String> {
     let devices = DEVICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dead = DEAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    if dead.contains(&sub.device) {
+        return None;
+    }
     let device = devices.get(sub.device)?;
     for &(semaphore, value) in &sub.signals {
         // Only a semaphore still live and long-lived: a destroyed one is out of `seen`
@@ -92,9 +96,25 @@ fn pending(seen: &HashMap<u64, u64>, sub: &Sub) -> Option<String> {
         // SAFETY: a semaphore of the device a submission signalled; read only.
         if let Ok(now) = unsafe { device.get_semaphore_counter_value(semaphore) } {
             if now < value {
+                // Each device's read of it, to tell a wrong device (another fd's syncobj) apart.
+                let others: Vec<String> = devices
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !dead.contains(i))
+                    .map(|(i, d)| {
+                        // SAFETY: as above; a read through another device only reads.
+                        match unsafe { d.get_semaphore_counter_value(semaphore) } {
+                            Ok(v) => format!("{i}:{v}"),
+                            Err(e) => format!("{i}:{e:?}"),
+                        }
+                    })
+                    .collect();
                 return Some(format!(
-                    "timeline {:#x} at {now} < {value}",
-                    vk::Handle::as_raw(semaphore)
+                    "timeline {:#x} at {now} < {value} (device {} of {}; reads {})",
+                    vk::Handle::as_raw(semaphore),
+                    sub.device,
+                    devices.len(),
+                    others.join(",")
                 ));
             }
         }
@@ -230,7 +250,10 @@ pub(crate) fn submits(
     }
     let device_index = {
         let mut devices = DEVICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match devices.iter().position(|d| d.handle() == device.handle()) {
+        let dead = DEAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        match (devices.iter().enumerate())
+            .position(|(i, d)| !dead.contains(&i) && d.handle() == device.handle())
+        {
             Some(at) => at,
             None => {
                 devices.push(device.clone());
@@ -338,6 +361,29 @@ pub(crate) fn submits(
         ));
     }
 }
+
+/// A `vkDestroyDevice` of `device`, before it: it is no longer read through, and what it
+/// submitted is forgotten.
+pub(crate) fn device_destroyed(device: &ash::Device) {
+    if !*ON {
+        return;
+    }
+    let mut state = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut devices = DEVICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut dead = DEAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let found = (devices.iter().enumerate())
+        .position(|(i, d)| !dead.contains(&i) && d.handle() == device.handle());
+    if let Some(at) = found {
+        // Keep the indices of the others: a destroyed device's slot reads nothing.
+        state.subs.retain(|_, sub| sub.device != at);
+        dead.push(at);
+    }
+    drop(dead);
+    drop(devices);
+}
+
+/// The indices in [`DEVICES`] of devices destroyed.
+static DEAD: LazyLock<Mutex<Vec<usize>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
 /// A `vkAllocateCommandBuffers` from `pool` that made `buffers`.
 pub(crate) fn allocated(pool: vk::CommandPool, buffers: &[vk::CommandBuffer]) {
