@@ -1012,6 +1012,19 @@ fn report() {
         read(&READERS_FIRST),
         read(&OWN_BACKS_SKIPPED),
     );
+    // LOCAL (Atlas, lab diagnostics): why the large shadows' copies back were recorded.
+    for (lazy, name) in [(1usize, "lazy"), (0, "plain")] {
+        let parts: Vec<String> = (0..12)
+            .filter_map(|w| {
+                let n = super::shadow::BACK_WHY[lazy][w].load(Ordering::Relaxed);
+                let t = super::shadow::BACK_WHY_TEXELS[lazy][w].load(Ordering::Relaxed);
+                (n > 0).then(|| format!("{} {n}/{}M", super::shadow::BACK_WHY_NAMES[w], t / 1_000_000))
+            })
+            .collect();
+        if !parts.is_empty() {
+            eprintln!("copy_back_why {name}: {}", parts.join(" "));
+        }
+    }
     for lazy in surfaces().iter().take(16) {
         eprintln!(
             "surface_lazy:   {:#x} {}x{} displayed {} taken {} refused {} in {} presents {}",
