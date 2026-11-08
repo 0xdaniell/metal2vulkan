@@ -1039,8 +1039,9 @@ fn report() {
     }
     for lazy in surfaces().iter().take(16) {
         eprintln!(
-            "surface_lazy:   {:#x} {}x{} displayed {} taken {} refused {} in {} presents {} \
+            "surface_lazy:   {:p} {:#x} {}x{} displayed {} taken {} refused {} in {} presents {} \
              coherent {}/{} defer-no {:?}",
+            Arc::as_ptr(lazy),
             lazy.pages.as_ref().map_or(0, |pages| pages.start),
             lazy.size[0],
             lazy.size[1],

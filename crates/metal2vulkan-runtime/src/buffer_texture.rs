@@ -1398,6 +1398,34 @@ impl Texels {
         // A copy back dispatches, and a merge fetches, over one region copied in place alone.
         let one_region = regions.len() == 1 && slices == 1 && staging.is_none();
         let (bytes, tracked) = self.buffer.tracked(layout.offset..layout.end());
+        // LOCAL (Atlas): `shadow_lazy.rs`.
+        let lazy = super::shadow_lazy::Lazy::of(
+            self.buffer.device(),
+            self.backing() == super::shadow::Backing::Surface,
+            || self.buffer.host_range(),
+            [
+                (self.layout.row_bytes / self.texel_bytes) as u32,
+                self.layout.rows as u32,
+            ],
+            self.layout.row_bytes / self.texel_bytes * u64::from(self.layout.rows),
+        );
+        // LOCAL (Atlas, lab diagnostics): who makes a large lazy surface's shadow (first 24).
+        if let Some(lazy) = lazy.as_ref().filter(|_| self.layout.rows >= 1400) {
+            static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
+                eprintln!(
+                    "m2v-lazy-made: {:p} {:?} texel {} row_bytes {} words {} unorm {} aspects {:#x}\n{}",
+                    Arc::as_ptr(lazy),
+                    lazy.size_and_taken().0,
+                    self.texel_bytes,
+                    self.layout.row_bytes,
+                    words.is_some(),
+                    unorm.is_some(),
+                    aspects.as_raw(),
+                    std::backtrace::Backtrace::force_capture()
+                );
+            }
+        }
         Ok(ShadowCopies {
             source: ShadowSource::Bytes {
                 buffer: ShadowBuffer::of(&self.buffer, buffer),
@@ -1426,17 +1454,7 @@ impl Texels {
             merge_scratch: ScratchSpares::default(),
             touched: AtomicU64::new(0),
             stood: AtomicU64::new(0),
-            // LOCAL (Atlas): `shadow_lazy.rs`.
-            lazy: super::shadow_lazy::Lazy::of(
-                self.buffer.device(),
-                self.backing() == super::shadow::Backing::Surface,
-                || self.buffer.host_range(),
-                [
-                    (self.layout.row_bytes / self.texel_bytes) as u32,
-                    self.layout.rows as u32,
-                ],
-                self.layout.row_bytes / self.texel_bytes * u64::from(self.layout.rows),
-            ),
+            lazy,
         })
     }
 

@@ -762,9 +762,9 @@ impl Coherent {
                 if SHOWN.fetch_add(1, Ordering::Relaxed) < 8 {
                     let other = list.iter().find(|one| meets(one)).map(|one| {
                         let lazy = one.lazy.upgrade();
-                        (one.range(), lazy.map(|l| l.size_and_taken()))
+                        (one.range(), lazy.map(|l| (Arc::as_ptr(&l), l.size_and_taken())))
                     });
-                    let me = self.lazy.upgrade().map(|l| l.size_and_taken());
+                    let me = self.lazy.upgrade().map(|l| (Arc::as_ptr(&l), l.size_and_taken()));
                     eprintln!(
                         "m2v-overlap-closed: me {:?} {:?} age {:?} other {:?}\n{}",
                         range, me, self.made.elapsed(), other,
