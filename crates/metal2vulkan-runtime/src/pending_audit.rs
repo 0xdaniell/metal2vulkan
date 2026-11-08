@@ -95,6 +95,11 @@ fn pending(seen: &HashMap<u64, u64>, sub: &Sub) -> Option<String> {
         }
         // SAFETY: a semaphore of the device a submission signalled; read only.
         if let Ok(now) = unsafe { device.get_semaphore_counter_value(semaphore) } {
+            // A read of 0 under a signal value seen 64 times or more is a binary semaphore in the
+            // signal list (its values are ignored, and its counter reads 0): not a timeline.
+            if now == 0 {
+                continue;
+            }
             if now < value {
                 // Each device's read of it, to tell a wrong device (another fd's syncobj) apart.
                 let others: Vec<String> = devices
