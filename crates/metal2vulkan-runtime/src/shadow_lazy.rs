@@ -1012,6 +1012,7 @@ fn report() {
         read(&READERS_FIRST),
         read(&OWN_BACKS_SKIPPED),
     );
+    eprintln!("coherent_writer_wins: yielded {}", super::shadow_coherent::YIELDED.load(Ordering::Relaxed));
     // LOCAL (Atlas, lab diagnostics): why the large shadows' copies back were recorded.
     for (lazy, name) in [(1usize, "lazy"), (0, "plain")] {
         let parts: Vec<String> = (0..12)
@@ -1206,6 +1207,10 @@ pub(crate) struct Lazy {
     /// LOCAL (Atlas, lab diagnostics): `defer`'s refusals by exit (not presented, beside
     /// another, keeps gone, no queue, the traps refused).
     defer_no: [AtomicU64; 5],
+    /// LOCAL (Atlas): its surface stopped trapping for another image over it
+    /// (`surface_coherent_writer_wins`): the standing it kept while the pages trapped is not
+    /// trusted, and its next take copies the whole image in.
+    yielded: std::sync::atomic::AtomicBool,
     truth: OnceLock<(ResourceKey, Option<ResourceKey>, UseRange)>,
     written: AtomicU64,
     /// LOCAL (Atlas): the writes counted in [`Lazy::written`] that left no [`Beside`] entry
@@ -1261,6 +1266,7 @@ impl Lazy {
         (surface && takes_surface(size[0], texels)).then(|| {
             Arc::new(Lazy {
                 defer_no: Default::default(),
+                yielded: Default::default(),
                 truth: OnceLock::new(),
                 written: AtomicU64::new(0),
                 plain: AtomicU64::new(0),
@@ -1301,6 +1307,11 @@ impl Lazy {
     /// Its trap coherence, while it holds: `None` where it never traps or no longer does.
     pub(crate) fn coherent(&self) -> Option<&Arc<Coherent>> {
         self.coherent.get().filter(|coherent| coherent.is_live())
+    }
+
+    /// LOCAL (Atlas): its surface gave its pages up to another image ([`Lazy::yielded`]).
+    pub(crate) fn forget_standing(&self) {
+        self.yielded.store(true, Ordering::Relaxed);
     }
 
     /// LOCAL (Atlas, lab diagnostics): the takes of its standing so far.
@@ -1845,6 +1856,9 @@ impl Lazy {
         ordered: bool,
     ) -> Option<(Option<[u32; 4]>, Option<[u32; 4]>, u64)> {
         report();
+        if self.yielded.swap(false, Ordering::Relaxed) {
+            *self.stood.lock().unwrap() = None;
+        }
         let Some(stood) = *self.stood.lock().unwrap() else {
             REFUSED_BY[Refused::NoStanding as usize].fetch_add(1, Ordering::Relaxed);
             return None;

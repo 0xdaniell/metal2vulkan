@@ -2801,7 +2801,7 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
         for shadow in shadows {
             // Made here, or for a keep's scratch above: not copied in yet, so its copy in is the
             // encoder's first.
-            let i = self.entry(&shadow.copies);
+            let i = crate::shadow_coherent::as_writer(shadow.writes, || self.entry(&shadow.copies));
             let two_ways = kept
                 .iter()
                 .any(|(copies, _)| copies.shadow_key == shadow.copies.shadow_key);

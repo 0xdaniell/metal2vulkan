@@ -253,6 +253,24 @@ static LATE_COMPARES: AtomicU64 = AtomicU64::new(0);
 static LATE_COMPARE_NS: AtomicU64 = AtomicU64::new(0);
 static LATE_COMPARE_NS_MAX: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    /// LOCAL (Atlas): whether the shadow use being planned on this thread writes its texture
+    /// ([`as_writer`]), read by [`Coherent::tracks`] under `surface_coherent_writer_wins`.
+    static WRITER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// LOCAL (Atlas): run `f` (a shadow entry's planning, which may track a surface) as a use that
+/// writes the texture or not.
+pub(crate) fn as_writer<R>(writes: bool, f: impl FnOnce() -> R) -> R {
+    let before = WRITER.with(|w| w.replace(writes));
+    let out = f();
+    WRITER.with(|w| w.set(before));
+    out
+}
+
+/// LOCAL (Atlas): owners that yielded their pages to a writer (`surface_coherent_writer_wins`).
+pub(crate) static YIELDED: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn count(what: Fallback) {
     FALLBACK[what as usize].fetch_add(1, Ordering::Relaxed);
 }
@@ -751,6 +769,22 @@ impl Coherent {
             .collect();
         for one in dead {
             one.retire();
+        }
+        // LOCAL (Atlas): live `surface_coherent_writer_wins` (default off). Two textures over one
+        // surface race to trap its pages at their first use; where the one that won never left a
+        // write ahead and has nothing running, and this use writes, it yields the pages to this
+        // one, as a dead surface's image retires above: the writer's copies back per encoder are
+        // what the trap saves. The yielding image goes on lazy alone, copying in when it is used.
+        if WRITER.with(std::cell::Cell::get) && crate::live::on("surface_coherent_writer_wins", false) {
+            let owners: Vec<Arc<Coherent>> = (all().read().unwrap().iter())
+                .filter(|one| meets(one) && one.lazy.strong_count() > 0)
+                .cloned()
+                .collect();
+            for one in owners {
+                if one.try_yield() {
+                    YIELDED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
         // One image traps per surface: a trap reaches one, and that one would untrack the pages
         // from under another. Any other stays lazy, its copies back keeping the pages.
@@ -1377,6 +1411,29 @@ impl Coherent {
         }
         count(Fallback::RetiredDead);
         self.close(&mut state, true);
+    }
+
+    /// LOCAL (Atlas): give its pages up to another image over them that writes
+    /// (`surface_coherent_writer_wins`): only where it never left a write ahead and has nothing
+    /// running, so its image holds nothing the pages lack; what it settled lands as `retire`'s.
+    fn try_yield(&self) -> bool {
+        let mut state = self.lock();
+        if !state.tracked || state.closed {
+            return false;
+        }
+        // Anything it holds that the pages lack, or the pages hold that its image lacks, keeps it.
+        let busy = !state.running.is_empty() || !state.open.is_empty() || state.flushing != 0
+            || !state.owed.is_empty() || !state.owed_in.is_empty();
+        if self.counts.defers.load(Ordering::Relaxed) > 0 || busy || state.guest.is_some() {
+            return false;
+        }
+        self.sync_done(&mut state, SyncBy::Unmap);
+        self.close(&mut state, true);
+        drop(state);
+        if let Some(lazy) = self.lazy.upgrade() {
+            lazy.forget_standing();
+        }
+        true
     }
 
     /// Another image over the surface is about to read it: open pages held, so it reads all the
