@@ -1302,6 +1302,11 @@ impl Lazy {
         self.coherent.get().filter(|coherent| coherent.is_live())
     }
 
+    /// LOCAL (Atlas, lab diagnostics): the takes of its standing so far.
+    pub(crate) fn size_and_taken(&self) -> ([u32; 2], u64) {
+        (self.size, self.taken.load(Ordering::Relaxed))
+    }
+
     /// Whether its image must stay whole: a trapping surface's copies back are any rectangle.
     pub(super) fn whole_image(&self) -> bool {
         self.coherent.get().is_some_and(|coherent| coherent.is_live())
