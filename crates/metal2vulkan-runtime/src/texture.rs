@@ -4430,6 +4430,18 @@ impl Texture {
         }
     }
 
+    /// LOCAL (Atlas), live `inline_lazy`: whether the texture is a lazy surface's image (a shadow
+    /// whose copies are lazy, `shadow_lazy.rs`) with its bytes attached, which a pass renders in
+    /// place as it renders an image over a buffer's bytes (`render/inline_first.rs`).
+    pub(crate) fn lazy_surface_attached(&self) -> bool {
+        match &self.0.storage {
+            Storage::Shadow { image, copies, .. } => {
+                copies.lazy.is_some() && lock(&image.detached).is_none()
+            }
+            _ => false,
+        }
+    }
+
     /// Whether the texture is a buffer's bytes: a texture buffer or a shadowed texture.
     pub(super) fn over_buffer(&self) -> bool {
         !matches!(self.0.storage, Storage::Image(_))

@@ -259,7 +259,9 @@ pub(super) fn opens_inline(
                 return Err(NotInline::Actions(refused));
             }
         }
-        if texture.over_buffer() && !texture.image_over_buffer() {
+        // LOCAL (Atlas), live `inline_lazy=1`: a lazy surface's image renders inline too.
+        let lazy = crate::live::on("inline_lazy", false) && texture.lazy_surface_attached();
+        if texture.over_buffer() && !texture.image_over_buffer() && !lazy {
             return Err(NotInline::BufferTextures);
         }
         let own = color.stand_in.is_none()
