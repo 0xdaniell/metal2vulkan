@@ -5466,7 +5466,20 @@ impl Texture {
             Storage::Image(image)
             | Storage::Alias { image, .. }
             | Storage::Shadow { image, .. } => {
-                !self.device().image_takes_view(image, record.pixel_format)
+                let apart = !self.device().image_takes_view(image, record.pixel_format);
+                // LOCAL (Atlas) diagnostic, `M2V_VIEW_LOG`: why a view is not a Vulkan view of its
+                // texture's image (the first 40).
+                if apart && std::env::var_os("M2V_VIEW_LOG").is_some() {
+                    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+                        let p = image.plan();
+                        eprintln!(
+                            "m2v-view-log: view {:?} usage {:?} of image {:?} {:?} flags {:?} usage {:?} views {:?}",
+                            record.pixel_format, record.usage, p.pixel_format, p.format, p.flags, p.usage, p.view_formats
+                        );
+                    }
+                }
+                apart
             }
         };
         let mut record = record;
