@@ -240,7 +240,14 @@ impl Texture {
         // copied from the bytes it would leave that image's writes to go back for it, each frame.
         if let Storage::Shadow { image, copies, .. } = &self.0.storage {
             let both = ImageUsageFlags::SAMPLED | ImageUsageFlags::STORAGE;
-            if copies.lazy.is_some() && image.plan().usage.contains(both) {
+            // LOCAL (Atlas): live `surface_usage_shadow_image` (default off) takes that image for
+            // one without the storage usage too (a Sim's sRGB surface, which no storage view
+            // takes): its shadow copies image to image both ways, where the bytes' way made a
+            // second lazy surface over the same pages whose copies back after each encoder wrote
+            // beside the first image (the coherent census's `taking_beside` risk, 2026-11-08).
+            let image_way = image.plan().usage.contains(both)
+                || crate::live::on("surface_usage_shadow_image", false);
+            if copies.lazy.is_some() && image_way {
                 let root = &self.root().0.record;
                 let over = Some(Arc::clone(copies));
                 match device.image_shadow(call, image, root, &wider, refused, over) {
