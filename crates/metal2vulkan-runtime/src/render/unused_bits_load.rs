@@ -536,6 +536,12 @@ fn record_taken(
     reach: TileReach<'_>,
     frames: bool,
 ) -> Result<(), Error> {
+    // LOCAL (Atlas, lab measurement only): live `xr_unused_bits_off` records no load pass, the
+    // attachments' unused bits kept as the device's pass keeps them (inexact: the ceiling of what
+    // skipping a canonical region's rewrite saves). Off by default; never in production.
+    if crate::live::on("xr_unused_bits_off", false) {
+        return Ok(());
+    }
     for color in layout.colors.iter().flatten() {
         let Some(taken) = takes(color, false) else {
             continue;
