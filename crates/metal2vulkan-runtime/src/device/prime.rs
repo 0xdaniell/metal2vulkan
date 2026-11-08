@@ -663,6 +663,9 @@ impl Primer<'_> {
             self.loader_word.restore();
             self.device.allocate_command_buffers(info)
         };
+        if let Ok(made) = &buffers {
+            crate::pending_audit::allocated(info.command_pool, made);
+        }
         Ok(buffers.map_err(vulkan)?[0])
     }
 

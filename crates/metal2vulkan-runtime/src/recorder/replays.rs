@@ -553,6 +553,7 @@ impl Replays {
             raw.allocate_command_buffers(&info)
         }?[0];
         exit_guard::called(Call::AllocateCommandBuffers);
+        crate::pending_audit::allocated(info.command_pool, &[buffer]);
         pool.made(level, buffer);
         Ok((buffer, false))
     }

@@ -612,6 +612,9 @@ impl DeviceShared {
             self.vk().allocate_command_buffers(info)
         };
         exit_guard::called(Call::AllocateCommandBuffers);
+        if let Ok(buffers) = &allocated {
+            crate::pending_audit::allocated(info.command_pool, buffers);
+        }
         allocated.map_err(super::error::vulkan)
     }
 

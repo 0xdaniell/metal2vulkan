@@ -63,6 +63,8 @@ struct State {
     executed_by: HashMap<u64, Vec<u64>>,
     /// A primary's last submission since its last begin.
     subs: HashMap<u64, Sub>,
+    /// Each command pool's command buffers, as allocated.
+    pools: HashMap<u64, Vec<u64>>,
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
@@ -78,10 +80,15 @@ fn line(text: String) {
 }
 
 /// Why `sub` is still pending, or `None` where it completed (or nothing tells).
-fn pending(sub: &Sub) -> Option<String> {
+fn pending(seen: &HashMap<u64, u64>, sub: &Sub) -> Option<String> {
     let devices = DEVICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let device = devices.get(sub.device)?;
     for &(semaphore, value) in &sub.signals {
+        // Only a semaphore still live and long-lived: a destroyed one is out of `seen`
+        // ([`released`]), and one made again at its handle starts its count over.
+        if seen.get(&vk::Handle::as_raw(semaphore)).copied().unwrap_or(0) < LONG_LIVED {
+            continue;
+        }
         // SAFETY: a semaphore of the device a submission signalled; read only.
         if let Ok(now) = unsafe { device.get_semaphore_counter_value(semaphore) } {
             if now < value {
@@ -102,7 +109,7 @@ fn pending(sub: &Sub) -> Option<String> {
 fn check_and_forget(state: &mut State, buffer: u64, site: &'static str) {
     CHECKED.fetch_add(1, Ordering::Relaxed);
     if let Some(sub) = state.subs.get(&buffer) {
-        if let Some(why) = pending(sub) {
+        if let Some(why) = pending(&state.seen, sub) {
             let n = FOUND.fetch_add(1, Ordering::Relaxed) + 1;
             line(format!(
                 "#{n} {site}: command buffer {buffer:#x} itself, submitted at {} {:.2} ms ago, is pending ({why})",
@@ -115,7 +122,7 @@ fn check_and_forget(state: &mut State, buffer: u64, site: &'static str) {
         for primary in primaries {
             match state.subs.get(primary) {
                 Some(sub) => {
-                    if let Some(why) = pending(sub) {
+                    if let Some(why) = pending(&state.seen, sub) {
                         let n = FOUND.fetch_add(1, Ordering::Relaxed) + 1;
                         line(format!(
                             "#{n} {site}: secondary {buffer:#x} executed by primary {primary:#x}, submitted at {} {:.2} ms ago, is pending ({why})",
@@ -221,7 +228,7 @@ pub(crate) fn submits(
     if !*ON {
         return;
     }
-    let index = {
+    let device_index = {
         let mut devices = DEVICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match devices.iter().position(|d| d.handle() == device.handle()) {
             Some(at) => at,
@@ -302,7 +309,7 @@ pub(crate) fn submits(
                 }
             }
             if let Some(previous) = state.subs.get(&p) {
-                if let Some(why) = pending(previous) {
+                if let Some(why) = pending(&state.seen, previous) {
                     let n = FOUND.fetch_add(1, Ordering::Relaxed) + 1;
                     line(format!(
                         "#{n} {site}: primary {p:#x} submitted again while its submission at {} {:.2} ms ago is pending ({why})",
@@ -314,7 +321,7 @@ pub(crate) fn submits(
             state.subs.insert(
                 p,
                 Sub {
-                    device: index,
+                    device: device_index,
                     site,
                     at,
                     signals: mine.clone(),
@@ -329,6 +336,45 @@ pub(crate) fn submits(
             "summary: {checked} begins/resets checked, {} found",
             FOUND.load(Ordering::Relaxed)
         ));
+    }
+}
+
+/// A `vkAllocateCommandBuffers` from `pool` that made `buffers`.
+pub(crate) fn allocated(pool: vk::CommandPool, buffers: &[vk::CommandBuffer]) {
+    if !*ON {
+        return;
+    }
+    let mut state = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let list = state.pools.entry(vk::Handle::as_raw(pool)).or_default();
+    list.extend(buffers.iter().map(|&b| key(b)));
+}
+
+/// A release (`release.rs`) of the object `raw` by `call`, before it: a command pool's command
+/// buffers are checked as by a reset and forgotten (their handles may be made again); a
+/// semaphore is no longer read.
+pub(crate) fn released(call: crate::exit_guard::Call, raw: u64) {
+    if !*ON {
+        return;
+    }
+    use crate::exit_guard::Call;
+    let mut state = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match call {
+        Call::DestroyCommandPool => {
+            let Some(buffers) = state.pools.remove(&raw) else {
+                return;
+            };
+            for buffer in buffers {
+                check_and_forget(&mut state, buffer, "pool destroy");
+                state.generation.remove(&buffer);
+                state.executed_by.remove(&buffer);
+                state.executes.remove(&buffer);
+                state.subs.remove(&buffer);
+            }
+        }
+        Call::DestroySemaphore => {
+            state.seen.remove(&raw);
+        }
+        _ => {}
     }
 }
 
