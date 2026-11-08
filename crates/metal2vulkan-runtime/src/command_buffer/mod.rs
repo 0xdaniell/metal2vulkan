@@ -1753,6 +1753,10 @@ impl Drop for CommandBufferShared {
         // state.
         let (pool, replays) = {
             let mut state = lock(&self.state);
+            // LOCAL (Atlas): a command buffer gone uncommitted leaves no standing open.
+            if let Some(id) = state.shadow_carry.as_ref().map(ShadowCarry::id) {
+                crate::shadow_lazy::dropped(id);
+            }
             (state.pool.take(), state.replays.take())
         };
         if let Some(pool) = pool {
