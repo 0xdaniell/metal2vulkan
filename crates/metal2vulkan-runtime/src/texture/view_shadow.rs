@@ -315,6 +315,34 @@ impl Device {
             || Error::Unsupported(self.apart_refusal(Some(base.as_ref()), view.pixel_format));
         let image = self.image_shadow(call, base, texture, view, apart, None)?;
         self.shared().counts.view_shadow_made();
+        // LOCAL (Atlas) diagnostic: which views take shadows, where `M2V_VIEW_SHADOW_LOG` is set.
+        if std::env::var_os("M2V_VIEW_SHADOW_LOG").is_some() {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
+                let b = base.plan();
+                eprintln!(
+                    "m2v-view-shadow: {call} view {:?} of {:?} texture (base {:?} {:?} {}x{} flags {:?} usage {:?} views {:?} purpose {}) rendered {rendered} reinterprets {} at {}",
+                    view.pixel_format,
+                    texture.pixel_format,
+                    b.pixel_format,
+                    b.format,
+                    b.extent[0],
+                    b.extent[1],
+                    b.flags,
+                    b.usage,
+                    b.view_formats,
+                    crate::image_log::image_note(base.own_raw()),
+                    self.reinterprets(base, view.pixel_format),
+                    std::backtrace::Backtrace::force_capture()
+                        .to_string()
+                        .lines()
+                        .filter(|l| l.contains("metal2vulkan_runtime::"))
+                        .take(8)
+                        .collect::<Vec<_>>()
+                        .join(" | "),
+                );
+            }
+        }
         let reinterpreting =
             !self.shared().view_reinterpretation && self.reinterprets(base, view.pixel_format);
         let formats = (base.plan().format, image.plan().format);
