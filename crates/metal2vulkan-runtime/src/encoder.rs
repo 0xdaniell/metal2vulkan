@@ -1640,6 +1640,9 @@ impl EncoderCore {
             }
             // A shadow takes the view a dispatch reads on a device that dispatches alone.
             let dispatched = copy.dispatched(&device);
+            if dispatched.is_some() {
+                crate::shadow::count_back_site(0, copy.texels_back()); // LOCAL (Atlas): diagnostics
+            }
             let rows = match dispatched {
                 Some(_) => None,
                 None => copy.staged_back(&device),

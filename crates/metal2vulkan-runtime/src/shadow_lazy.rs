@@ -1025,6 +1025,18 @@ fn report() {
             eprintln!("copy_back_why {name}: {}", parts.join(" "));
         }
     }
+    for (large, name) in [(1usize, ">=1M"), (0, "<1M")] {
+        let parts: Vec<String> = (0..4)
+            .filter_map(|w| {
+                let n = super::shadow::BACK_SITE[large][w].load(Ordering::Relaxed);
+                let t = super::shadow::BACK_SITE_TEXELS[large][w].load(Ordering::Relaxed);
+                (n > 0).then(|| format!("{} {n}/{}M", super::shadow::BACK_SITE_NAMES[w], t / 1_000_000))
+            })
+            .collect();
+        if !parts.is_empty() {
+            eprintln!("copy_back_site {name}: {}", parts.join(" "));
+        }
+    }
     for lazy in surfaces().iter().take(16) {
         eprintln!(
             "surface_lazy:   {:#x} {}x{} displayed {} taken {} refused {} in {} presents {}",

@@ -196,6 +196,20 @@ pub(crate) const BACK_WHY_NAMES: [&str; 12] = [
     "ahead-not-alone", "ahead-merge", "ahead-no-lazy", "ahead-refused", "other",
 ];
 const BACK_WHY_MIN_TEXELS: u64 = 2_000_000;
+/// LOCAL (Atlas, lab diagnostics): copy-back dispatches recorded, by site
+/// ([`BACK_SITE_NAMES`]): `[large (at least BACK_WHY_MIN_TEXELS moved)?][site]` counts and texels.
+pub(crate) static BACK_SITE: [[std::sync::atomic::AtomicU64; 4]; 2] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 2];
+pub(crate) static BACK_SITE_TEXELS: [[std::sync::atomic::AtomicU64; 4]; 2] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 2];
+pub(crate) const BACK_SITE_NAMES: [&str; 4] = ["encoder", "late-batch", "merge-copy", "other"];
+/// LOCAL (Atlas): count one copy-back dispatch of `texels` texels at `site`.
+pub(crate) fn count_back_site(site: usize, texels: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let large = usize::from(texels >= 1_000_000);
+    BACK_SITE[large][site].fetch_add(1, Relaxed);
+    BACK_SITE_TEXELS[large][site].fetch_add(texels, Relaxed);
+}
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

@@ -1241,6 +1241,9 @@ impl CommandBufferShared {
         let mut planned = Vec::new();
         for (copy, _) in &copies {
             let dispatched = copy.dispatched(device);
+            if dispatched.is_some() {
+                crate::shadow::count_back_site(1, copy.texels_back()); // LOCAL (Atlas): diagnostics
+            }
             let rows = match dispatched {
                 Some(_) => None,
                 None => copy.staged_back(device),
