@@ -619,7 +619,7 @@ impl Group {
         let submitted =
             shared.submit_logged((queue, Some(value)), fence, &relayed, |vk_queue| unsafe {
                 shared.counts.queue_submitted(submits.len(), buffers);
-                { crate::wbs_audit::submits("group", submits); raw.queue_submit(vk_queue, submits, fence.unwrap_or(vk::Fence::null())) }
+                { crate::wbs_audit::submits("group", submits); crate::pending_audit::submits(raw, "group", submits, fence.unwrap_or(vk::Fence::null())); raw.queue_submit(vk_queue, submits, fence.unwrap_or(vk::Fence::null())) }
             });
         exit_guard::called(Call::QueueSubmit);
         self.events.clear();
@@ -694,7 +694,7 @@ fn submit_alone(device: &Device, after: After<'_>) -> Result<(), vk::Result> {
     // SAFETY: the batch's submission's own (`submit.rs`).
     let submitted = shared.submit_logged((queue, Some(value)), fence, relayed, |vk_queue| unsafe {
         shared.counts.queue_submitted(infos.len(), buffers);
-        { crate::wbs_audit::submits("group_one", infos); raw.queue_submit(vk_queue, infos, fence.unwrap_or(vk::Fence::null())) }
+        { crate::wbs_audit::submits("group_one", infos); crate::pending_audit::submits(raw, "group_one", infos, fence.unwrap_or(vk::Fence::null())); raw.queue_submit(vk_queue, infos, fence.unwrap_or(vk::Fence::null())) }
     });
     exit_guard::called(Call::QueueSubmit);
     submitted
@@ -720,7 +720,7 @@ fn signal_alone(
     // value (no batch signalled them); the `VkQueue` is used under its lock.
     let submitted = shared.submit_logged((queue, value), None, relayed, |vk_queue| unsafe {
         shared.counts.queue_submitted(1, 0);
-        { crate::wbs_audit::submits("group_end_signals", &[info]); raw.queue_submit(vk_queue, &[info], vk::Fence::null()) }
+        { crate::wbs_audit::submits("group_end_signals", &[info]); crate::pending_audit::submits(raw, "group_end_signals", &[info], vk::Fence::null()); raw.queue_submit(vk_queue, &[info], vk::Fence::null()) }
     });
     exit_guard::called(Call::QueueSubmit);
     submitted

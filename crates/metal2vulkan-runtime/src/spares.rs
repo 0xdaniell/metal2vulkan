@@ -313,6 +313,12 @@ impl Spares {
             return Ok(None);
         };
         if pool.recording {
+            // LOCAL (Atlas) diagnostic (`pending_audit.rs`).
+            if crate::pending_audit::on() {
+                let all: Vec<vk::CommandBuffer> =
+                    pool.made.iter().flatten().copied().chain(pool.begun).collect();
+                crate::pending_audit::reset_pool(&all, "spare pool reset");
+            }
             // SAFETY: the pool is the caller's alone now, and nothing of it is pending: the
             // command buffer that gave it back ended its work or was never submitted.
             let reset = unsafe {

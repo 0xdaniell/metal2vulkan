@@ -806,7 +806,7 @@ impl Primer<'_> {
         // already; the signal raises the semaphore; the fence is new; the queue is used under its
         // lock.
         queues[0]
-            .with(|queue| unsafe { crate::wbs_audit::submits("prime", &[submit]); device.queue_submit(queue, &[submit], fence) })
+            .with(|queue| unsafe { crate::wbs_audit::submits("prime", &[submit]); crate::pending_audit::submits(device, "prime", &[submit], fence); device.queue_submit(queue, &[submit], fence) })
             .map_err(vulkan)?;
         self.made(Call::QueueSubmit);
         let start = Instant::now();

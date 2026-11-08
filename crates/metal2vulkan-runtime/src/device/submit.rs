@@ -249,7 +249,7 @@ impl Device {
                 .iter()
                 .map(|info| info.command_buffer_count as usize);
             shared.counts.queue_submitted(submits.len(), buffers.sum());
-            { crate::wbs_audit::submits("internal", &submits); raw.queue_submit(queue, &submits, objects.fence) }
+            { crate::wbs_audit::submits("internal", &submits); crate::pending_audit::submits(raw, "internal", &submits, objects.fence); raw.queue_submit(queue, &submits, objects.fence) }
         });
         // A `vkQueueSubmit` that fails leaves what its submissions reference as it was, or loses
         // the device: the work goes back as `taken` drops.

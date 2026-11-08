@@ -1277,6 +1277,11 @@ impl Log {
                 unsafe { f(cb, $($arg),*) }
             }};
         }
+        // LOCAL (Atlas) diagnostic (`pending_audit.rs`): a primary begun ahead was checked as
+        // it was begun.
+        if !begun {
+            crate::pending_audit::begin(cb, "replay begin");
+        }
         if !begun {
             let began = call!(BeginCommandBuffer, vk::PFN_vkBeginCommandBuffer, &begin);
             if began != vk::Result::SUCCESS {
@@ -1606,6 +1611,15 @@ impl Log {
                         for &secondary in self.command_buffers.get(buffers) {
                             resolved.push(resolve(secondary).ok_or(vk::Result::ERROR_UNKNOWN)?);
                         }
+                        // LOCAL (Atlas) diagnostic (`pending_audit.rs`).
+                        // SAFETY: `resolved` holds that many handles.
+                        unsafe {
+                            crate::pending_audit::executes(
+                                cb,
+                                resolved.len() as u32,
+                                resolved.as_ptr(),
+                            )
+                        };
                         call!(
                             CmdExecuteCommands,
                             vk::PFN_vkCmdExecuteCommands,

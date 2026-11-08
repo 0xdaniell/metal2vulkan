@@ -182,6 +182,8 @@ macro_rules! commands {
                     crate::pass_times::hook!(after $f, stamps::<S>(), command_buffer $(, $a)*);
                     return logged;
                 }
+                // LOCAL (Atlas) diagnostic: the pending audit's hook (`pending_audit.rs`).
+                crate::pending_audit::hook!($f, command_buffer $(, $a)*);
                 let real = REAL.$f[S].load(Ordering::Acquire);
                 if real.is_null() {
                     missing($n);

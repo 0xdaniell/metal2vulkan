@@ -486,7 +486,7 @@ impl super::DeviceShared {
                 // value signalled there before where it has one; the queue is used under its
                 // lock.
                 let submitted =
-                    unsafe { crate::wbs_audit::submits("relay", submits); raw.queue_submit(vk_queue, submits, fence.unwrap_or_default()) };
+                    unsafe { crate::wbs_audit::submits("relay", submits); crate::pending_audit::submits(raw, "relay", submits, fence.unwrap_or_default()); raw.queue_submit(vk_queue, submits, fence.unwrap_or_default()) };
                 exit_guard::called(Call::QueueSubmit);
                 if submitted.is_err() {
                     if let Some((fence, flights)) = logged {
