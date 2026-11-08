@@ -123,6 +123,11 @@ impl Texture {
         // A view its bindings present in its image's own format renders into its render shadow
         // (`texture/view_shadow.rs`).
         if record.read_as.is_some() {
+            if crate::live::on("view_render_direct", false) {
+                if let Some(direct) = self.view_render_direct() {
+                    return Ok(direct);
+                }
+            }
             return self.view_render_shadow("render_command_encoder");
         }
         let rotation = record.presented.rotation;
