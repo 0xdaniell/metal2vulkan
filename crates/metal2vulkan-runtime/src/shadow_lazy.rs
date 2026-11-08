@@ -519,6 +519,28 @@ pub(super) fn note_writes(uses: &[Use<ResourceKey>], id: u64, noted: &mut Noted)
         for lazy in all.iter().filter_map(Weak::upgrade) {
             if lazy.meets(used) && !lazy.own_thread() {
                 let count = lazy.written.fetch_add(1, Ordering::Relaxed) + 1;
+                // LOCAL (Atlas) diagnostic: who writes a lazy surface's bytes beside its image,
+                // where `M2V_BESIDE_LOG` is set (the first 60, with the recording's frames).
+                if lazy.coherent().is_some() && std::env::var_os("M2V_BESIDE_LOG").is_some() {
+                    static N: AtomicU64 = AtomicU64::new(0);
+                    if N.fetch_add(1, Ordering::Relaxed) < 60 {
+                        eprintln!(
+                            "m2v-beside: surface {:?} {}x{} cb {id:#x} use {:?} | {}",
+                            lazy.pages.as_ref().map(|p| p.start),
+                            lazy.size[0],
+                            lazy.size[1],
+                            used,
+                            std::backtrace::Backtrace::force_capture()
+                                .to_string()
+                                .lines()
+                                .filter(|l| l.contains("metal2vulkan_runtime::"))
+                                .map(str::trim)
+                                .take(10)
+                                .collect::<Vec<_>>()
+                                .join(" < "),
+                        );
+                    }
+                }
                 if lazy.note_beside(count, id, used) {
                     noted.push((Arc::downgrade(&lazy), count));
                 } else {
