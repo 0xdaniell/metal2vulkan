@@ -58,6 +58,14 @@ fn ends_order(driver: Option<DriverId>) -> bool {
 pub(crate) fn end(by_ends: bool) -> Barrier {
     match by_ends {
         true => Barrier::to_all(),
+        // LOCAL (Atlas), live `batch_end_light=1`, exact order only: no memory barrier at a
+        // batch's end. The host reads a batch's writes only after its queue's timeline signal,
+        // which a group gives only at its last batch; i915 ends every kernel submission (request)
+        // with a pipe control that flushes the render, depth, data and tile caches with a CS stall
+        // before the seqno write (gen12 fini breadcrumb), so the writes are in memory when the
+        // signal lands. Inside a group the batches' GPU order is the exact form's start barriers.
+        // cbbench (ARL, ANV 26.2.4): an ALL -> HOST end costs 27 us a Sim-sized pass (58.9 vs 31.8).
+        false if crate::live::on("batch_end_light", false) => Barrier::nothing(),
         false => Barrier::to_host(),
     }
 }

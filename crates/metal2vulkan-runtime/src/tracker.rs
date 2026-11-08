@@ -354,6 +354,15 @@ impl Barrier {
 
     /// The end of every batch: every earlier write before the host's reads and writes, so the CPU
     /// sees the GPU's writes once the batch completes, and before the batch's signals.
+    /// LOCAL (Atlas): a barrier that orders nothing (top of pipe to bottom of pipe, no access):
+    /// drivers record no flush or stall for it (`batch_order::end`, `batch_end_light`).
+    pub(crate) fn nothing() -> Barrier {
+        Barrier {
+            src: Access::new(vk::PipelineStageFlags2::TOP_OF_PIPE, vk::AccessFlags2::NONE),
+            dst: Access::new(vk::PipelineStageFlags2::BOTTOM_OF_PIPE, vk::AccessFlags2::NONE),
+        }
+    }
+
     pub(super) fn to_host() -> Barrier {
         Barrier {
             src: Access::new(
