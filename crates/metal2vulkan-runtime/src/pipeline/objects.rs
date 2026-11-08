@@ -322,6 +322,10 @@ pub(crate) fn shader_module(
         let info = vk::ShaderModuleCreateInfo::default().code(spirv);
         // SAFETY: the code is live SPIR-V words for the call.
         let raw = unsafe { shared.vk().create_shader_module(&info, None) }.map_err(vulkan)?;
+        // LOCAL (Atlas) diagnostic: the module's words for the compute census (`pass_times.rs`).
+        if crate::pass_times::on() {
+            crate::pass_times::module_made(raw, spirv);
+        }
         Ok::<_, Error>(ShaderModule { raw })
     });
     let gone = modules.sweep();
@@ -1037,6 +1041,10 @@ impl VariantObjects {
             .copied()
             .ok_or_else(|| internal("the driver made no pipeline"))?;
         self.device.shared().counts.variant_pipeline_made();
+        // LOCAL (Atlas) diagnostic: the compute census (`pass_times.rs`).
+        if crate::pass_times::on() {
+            crate::pass_times::compute_made(raw, &c.object.entry.to_string_lossy(), c.object.module());
+        }
         let pipeline = RawPipeline {
             device: self.device.clone(),
             raw,
