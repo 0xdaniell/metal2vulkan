@@ -136,6 +136,8 @@ static IN_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// How many surfaces hold writes ahead in their images: every hook returns at once while none does.
 static AHEAD: AtomicUsize = AtomicUsize::new(0);
 static DEFERRED: AtomicU64 = AtomicU64::new(0);
+/// LOCAL (Atlas): own copies back a copy in skipped ([`BesideWrite::own`]).
+static OWN_BACKS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// The copies back not left ahead, a second texture's image lying over the same pages.
 static SHARED: AtomicU64 = AtomicU64::new(0);
 static FLUSHES: AtomicU64 = AtomicU64::new(0);
@@ -155,6 +157,9 @@ thread_local! {
     /// The surface whose own copy back this thread records: neither a write that drops its standing
     /// nor a use that asks for a copy back.
     static OWN: Cell<*const Lazy> = const { Cell::new(std::ptr::null()) };
+    /// LOCAL (Atlas): the surface whose plain copy back of its own image this thread records
+    /// ([`Lazy::own_back`]).
+    static OWN_BACK: Cell<*const Lazy> = const { Cell::new(std::ptr::null()) };
 }
 
 /// Why a take found no standing it could use.
@@ -936,7 +941,7 @@ fn report() {
         "surface_lazy: taken {taken} refused {refused} resyncs {resyncs} | refused: touched {} \
          written {} epoch {} own {} uncommitted {} no-standing {} | in: first {} beyond-held {} \
          changed {} bounded {} | ahead: deferred {} shared {} flushes {} whole {} texels {} \
-         discarded {} presents {} unmatched {} twins {} readers-first {}",
+         discarded {} presents {} unmatched {} twins {} readers-first {} own-backs-skipped {}",
         by[Refused::Touched as usize],
         by[Refused::Written as usize],
         by[Refused::Epoch as usize],
@@ -957,6 +962,7 @@ fn report() {
         read(&PRESENTS_UNMATCHED),
         read(&TWINS),
         read(&READERS_FIRST),
+        read(&OWN_BACKS_SKIPPED),
     );
     for lazy in surfaces().iter().take(16) {
         eprintln!(
@@ -1110,6 +1116,9 @@ struct BesideWrite {
     part: usize,
     area: Option<[u32; 4]>,
     copied: bool,
+    /// LOCAL (Atlas): every write joined in it was the surface's own plain copy back of its image
+    /// ([`Lazy::own_back`]): its bytes hold what the image holds, so no copy in needs them.
+    own: bool,
 }
 
 const BESIDE_KEPT: usize = 256;
@@ -1261,6 +1270,19 @@ impl Lazy {
     /// Whether this thread records this surface's own copy back.
     pub(super) fn own_thread(&self) -> bool {
         OWN.with(Cell::get) == std::ptr::from_ref(self)
+    }
+
+    /// LOCAL (Atlas): mark this thread as recording a plain copy back of this surface's own image
+    /// until the mark drops: still a write of its bytes for every count and plan, but one a later
+    /// copy in skips ([`BesideWrite::own`]).
+    pub(crate) fn own_back(&self) -> impl Drop {
+        struct OwnBack(*const Lazy);
+        impl Drop for OwnBack {
+            fn drop(&mut self) {
+                OWN_BACK.with(|own| own.set(self.0));
+            }
+        }
+        OwnBack(OWN_BACK.with(|own| own.replace(std::ptr::from_ref(self))))
     }
 
     /// Mark this thread as recording its own copy back until the mark drops.
@@ -1595,10 +1617,12 @@ impl Lazy {
             }
             _ => None,
         };
+        let own = OWN_BACK.with(Cell::get) == std::ptr::from_ref(self);
         let mut beside = self.beside.lock().unwrap();
         if let Some(last) = beside.writes.back_mut() {
             if last.id == id && last.part == usize::MAX {
                 last.count = count;
+                last.own &= own;
                 last.area = match (last.area, area) {
                     (Some(_), Some(_)) => bounding(last.area, area),
                     _ => None,
@@ -1611,7 +1635,7 @@ impl Lazy {
                 beside.lost = beside.lost.max(gone.count);
             }
         }
-        beside.writes.push_back(BesideWrite { count, id, part: usize::MAX, area, copied: false });
+        beside.writes.push_back(BesideWrite { count, id, part: usize::MAX, area, copied: false, own });
         true
     }
 
@@ -1663,6 +1687,13 @@ impl Lazy {
         let mut areas: Vec<[u32; 4]> = Vec::new();
         for write in beside.writes.iter_mut() {
             if write.count <= written || write.id == id || write.copied {
+                continue;
+            }
+            // LOCAL (Atlas): the image's own copy back: copying it in would put those texels, or
+            // older pages, over what the image holds (live `surface_coherent_own_back`).
+            if write.own {
+                write.copied = true;
+                OWN_BACKS_SKIPPED.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             match ordered(write.id, write.part) {
