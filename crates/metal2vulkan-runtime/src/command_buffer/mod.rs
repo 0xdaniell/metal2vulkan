@@ -3781,6 +3781,10 @@ impl CommandBufferShared {
             // and ended in its own recordings), and only this call records it, under the state
             // lock; the slot's queries were reset by the batch's start, before it in submission
             // order (`submit.rs`).
+            // LOCAL (Atlas) diagnostic: the barrier log's tick (`barrier_log.rs`).
+            if crate::barrier_log::on() {
+                crate::barrier_log::tick(&self.device.shared().counts);
+            }
             unsafe {
                 crate::batch_order::end(self.device.shared().by_ends).record(device, raw);
                 if let Some((queries, first)) = stamp {

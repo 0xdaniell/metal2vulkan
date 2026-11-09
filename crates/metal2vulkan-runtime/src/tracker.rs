@@ -411,6 +411,43 @@ impl Barrier {
         }
     }
 
+    /// LOCAL (Atlas), live `precise_barriers=1` (default off): [`everything`](Barrier::everything)
+    /// in the access types device commands perform, for a run of commands that write images alone
+    /// (a shadow's copies between images, `encoder.rs`; a pass's reach clears, `clear_reach.rs`):
+    /// every write a device command makes (shader, attachment, transfer) before every access of
+    /// every later command but a read of indirect arguments, which lie in a buffer; no `MEMORY_*`
+    /// mask, and so none of the host's, whose accesses a queue submission and the timeline's
+    /// signal order. Where the switch is off, `everything` itself. On ANV before Gfx20 a
+    /// `MEMORY_WRITE` on either side or an `INDIRECT_COMMAND_READ` is a flush of the whole L3
+    /// (`anv_pipe_flush_bits_for_access_flags`, Mesa 26.2.4); cbbench, ARL, ANV 26.0.8, a
+    /// 1206x2622 pass a unit: no barrier 26.8 us, this one 28.2, `everything` 57.7.
+    pub(super) fn everything_on_images() -> Barrier {
+        if !crate::live::on("precise_barriers", false) {
+            return Barrier::everything();
+        }
+        const WRITES: vk::AccessFlags2 = vk::AccessFlags2::from_raw(
+            vk::AccessFlags2::SHADER_WRITE.as_raw()
+                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE.as_raw()
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw()
+                | vk::AccessFlags2::TRANSFER_WRITE.as_raw(),
+        );
+        const ACCESSES: vk::AccessFlags2 = vk::AccessFlags2::from_raw(
+            WRITES.as_raw()
+                | vk::AccessFlags2::INDEX_READ.as_raw()
+                | vk::AccessFlags2::VERTEX_ATTRIBUTE_READ.as_raw()
+                | vk::AccessFlags2::UNIFORM_READ.as_raw()
+                | vk::AccessFlags2::INPUT_ATTACHMENT_READ.as_raw()
+                | vk::AccessFlags2::SHADER_READ.as_raw()
+                | vk::AccessFlags2::COLOR_ATTACHMENT_READ.as_raw()
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ.as_raw()
+                | vk::AccessFlags2::TRANSFER_READ.as_raw(),
+        );
+        Barrier {
+            src: Access::new(vk::PipelineStageFlags2::ALL_COMMANDS, WRITES),
+            dst: Access::new(vk::PipelineStageFlags2::ALL_COMMANDS, ACCESSES),
+        }
+    }
+
     /// LOCAL (Atlas): from a tile dispatch's copies into its scratch to the dispatch, which reads
     /// and writes the scratch (`render/tile_writes.rs`).
     pub(super) fn copied_to_dispatch() -> Barrier {
@@ -489,7 +526,12 @@ impl Barrier {
     ///
     /// `command_buffer` is a command buffer of `device` in the recording state, and no other
     /// thread records it.
+    #[track_caller]
     pub(super) unsafe fn record(self, device: &Vk, command_buffer: vk::CommandBuffer) {
+        // LOCAL (Atlas) diagnostic: the barrier log (`barrier_log.rs`).
+        if crate::barrier_log::on() {
+            crate::barrier_log::note(std::panic::Location::caller(), "rec", self.log_masks());
+        }
         let masks = self.legacy();
         let barrier = vk::MemoryBarrier::default()
             .src_access_mask(masks.src_access)
@@ -506,6 +548,16 @@ impl Barrier {
                 &[],
             );
         }
+    }
+
+    /// LOCAL (Atlas) diagnostic: the masks the barrier log keys on (`barrier_log.rs`).
+    pub(crate) fn log_masks(self) -> [u64; 4] {
+        [
+            self.src.stages.as_raw(),
+            self.dst.stages.as_raw(),
+            self.src.access.as_raw(),
+            self.dst.access.as_raw(),
+        ]
     }
 
     fn add(&mut self, src: Access, dst: Access) {

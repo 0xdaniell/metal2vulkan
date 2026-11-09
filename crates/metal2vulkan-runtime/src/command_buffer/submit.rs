@@ -1523,6 +1523,16 @@ impl CommandBufferShared {
         stamps: Stamps,
     ) -> Result<vk::CommandBuffer, CommandBufferError> {
         let device = &self.device;
+        // LOCAL (Atlas) diagnostic: the barrier log (`barrier_log.rs`).
+        if crate::barrier_log::on() {
+            for barrier in barriers {
+                crate::barrier_log::note(std::panic::Location::caller(), "batch-cb", barrier.log_masks());
+            }
+            if barriers.is_empty() {
+                crate::barrier_log::note(std::panic::Location::caller(), "batch-cb-none", [0; 4]);
+            }
+            crate::barrier_log::tick(&device.shared().counts);
+        }
         if transitions.is_empty() && !super::fences::ends_at_fence(device, at.queue) {
             let taken = kept
                 .take(device, at.queue, barriers, stamps.kept(), at.value)

@@ -752,7 +752,8 @@ impl ReachClears {
             crate::work_counts::PoolCompiled::AttachmentClear,
             clears.len() as u64,
         );
-        core.barrier(Barrier::everything());
+        // LOCAL (Atlas), live `precise_barriers`: the clears write attachments' images alone.
+        core.barrier(Barrier::everything_on_images());
         core.command(
             render_target::ATTACHMENT_STAGES,
             &uses,
@@ -796,7 +797,7 @@ impl ReachClears {
                 }
             },
         );
-        core.barrier(Barrier::everything());
+        core.barrier(Barrier::everything_on_images());
         core.retain(clears);
     }
 }

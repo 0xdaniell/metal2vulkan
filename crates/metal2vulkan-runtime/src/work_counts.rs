@@ -1236,6 +1236,32 @@ impl Counters {
         self.instance_splits_by[cause as usize].fetch_add(1, Ordering::Relaxed);
     }
 
+    /// LOCAL (Atlas) diagnostic: the barrier log's line of counts (`barrier_log.rs`), totals so far.
+    pub(crate) fn barrier_log_line(&self) -> String {
+        let l = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let by: Vec<u64> = self.command_buffers_begun_by.iter().map(l).collect();
+        let ends: Vec<u64> = self.group_ends.iter().map(l).collect();
+        format!(
+            "totals: begun {} by [enc seg cont sec work bar kept int] {:?} submitted {} queue_submits {} infos {} \
+             grouped {} batches_grouped {} group_ends {:?} kept_bar {} finales folded {} apart {} \
+             bare_starts {} prefixed_starts {} command_barriers {}",
+            l(&self.command_buffers_begun),
+            by,
+            l(&self.command_buffers_submitted),
+            l(&self.queue_submissions),
+            l(&self.submit_infos),
+            l(&self.grouped_submissions),
+            l(&self.batches_grouped),
+            ends,
+            l(&self.barrier_buffers_kept),
+            l(&self.finales_folded),
+            l(&self.finales_apart),
+            l(&self.bare_starts),
+            l(&self.prefixed_starts),
+            l(&self.command_barriers),
+        )
+    }
+
     /// A `VkCommandBuffer` was begun (`vkBeginCommandBuffer`) for `what`.
     pub(crate) fn command_buffer_begun(&self, what: Begun) {
         self.command_buffers_begun.fetch_add(1, Ordering::Relaxed);

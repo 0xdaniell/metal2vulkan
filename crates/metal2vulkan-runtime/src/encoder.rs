@@ -731,6 +731,7 @@ impl EncoderCore {
     }
 
     /// Record a barrier the program asked for (a compute encoder's memory barriers).
+    #[track_caller] // LOCAL (Atlas) diagnostic: the barrier log names the caller (`barrier_log.rs`).
     pub(super) fn barrier(&mut self, barrier: Barrier) {
         let Some(raw) = self.recording() else {
             return;
@@ -1617,6 +1618,11 @@ impl EncoderCore {
     pub(super) fn shadow_copies(&mut self, copies: &[ShadowCopy]) {
         let device = self.device().clone();
         let mut run = ShadowRun::default();
+        // LOCAL (Atlas), live `precise_barriers`: a run whose copies are all between images takes
+        // `Barrier::everything_on_images` (no buffer's bytes, so no indirect arguments, are written).
+        run.images = copies
+            .iter()
+            .all(|copy| !matches!(copy.copies.source, crate::shadow::ShadowSource::Bytes { .. }));
         // The keeps a dispatch at their copy in took, which record nothing.
         let mut taken = Vec::new();
         for (i, copy) in copies.iter().enumerate() {
@@ -1675,7 +1681,7 @@ impl EncoderCore {
             }
         }
         if run.recorded() {
-            self.barrier(Barrier::everything());
+            self.barrier(run.barrier());
         }
     }
 
@@ -1700,7 +1706,7 @@ impl EncoderCore {
         let aliased = self.aliased(uses);
         let tracked = aliased.as_deref().unwrap_or(uses);
         if run.before(tracked, writes_truth) {
-            self.barrier(Barrier::everything());
+            self.barrier(run.barrier());
         }
         let Some(raw) = self.recording() else {
             return;
@@ -2453,6 +2459,8 @@ struct ShadowRun {
     fenced: bool,
     /// Whether a copy was recorded in the run.
     recorded: bool,
+    /// LOCAL (Atlas): whether every copy of the run is between images (`ShadowSource::Image`).
+    images: bool,
 }
 
 impl ShadowRun {
@@ -2462,6 +2470,16 @@ impl ShadowRun {
             since: Some(Vec::new()),
             fenced: false,
             recorded: false,
+            images: false,
+        }
+    }
+
+    /// LOCAL (Atlas): the run's barrier from everything before or to everything after:
+    /// `Barrier::everything_on_images` where every copy is between images, else `everything`.
+    fn barrier(&self) -> Barrier {
+        match self.images {
+            true => Barrier::everything_on_images(),
+            false => Barrier::everything(),
         }
     }
 

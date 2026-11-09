@@ -165,6 +165,7 @@ mod noted_apart;
 mod owned_kernel;
 // LOCAL (Atlas) diagnostic: the pass timer (M2V_PASS_TIMES).
 mod pass_times;
+mod barrier_log; // LOCAL (Atlas) diagnostic: M2V_BARRIER_LOG
 mod pending_dispatch;
 mod pipeline;
 mod pixel_format_info;
