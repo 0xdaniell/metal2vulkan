@@ -32,17 +32,17 @@ static TABLE: Mutex<Option<Table>> = Mutex::new(None);
 
 /// Per logical queue, per reason bit (`scheduler::HeldFor` as bits, bit 7 a host-held event
 /// wait): batches held, their held nanoseconds, the most.
-type Holds = HashMap<u64, [(u64, u64, u64); 8]>;
+type Holds = HashMap<u64, [(u64, u64, u64); 10]>;
 
 static HOLDS: Mutex<Option<Holds>> = Mutex::new(None);
 
 /// A batch of logical queue `queue` held for `reasons` (bits) went after `nanos`.
-pub(crate) fn held(queue: u64, reasons: u8, nanos: u64) {
+pub(crate) fn held(queue: u64, reasons: u16, nanos: u64) {
     if !on() {
         return;
     }
     let Ok(mut holds) = HOLDS.lock() else { return };
-    let row = holds.get_or_insert_with(HashMap::new).entry(queue).or_insert([(0, 0, 0); 8]);
+    let row = holds.get_or_insert_with(HashMap::new).entry(queue).or_insert([(0, 0, 0); 10]);
     for (bit, cell) in row.iter_mut().enumerate() {
         if reasons & (1 << bit) != 0 {
             cell.0 += 1;
@@ -52,8 +52,10 @@ pub(crate) fn held(queue: u64, reasons: u8, nanos: u64) {
     }
 }
 
-const REASONS: [&str; 8] =
-    ["binary", "reencode", "decode", "hoststep", "check", "event", "earlier", "event-host"];
+const REASONS: [&str; 10] = [
+    "binary", "reencode", "decode", "hoststep", "check", "event", "earlier", "event-host",
+    "check-landing", "check-unknown",
+];
 static LAST: AtomicU64 = AtomicU64::new(0);
 
 /// The scheduler began submitting the first batch of a command buffer of logical queue `queue`

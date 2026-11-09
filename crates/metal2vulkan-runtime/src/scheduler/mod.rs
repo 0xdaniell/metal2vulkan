@@ -531,7 +531,7 @@ struct Held {
     held_since: Option<u64>,
     /// LOCAL (Atlas) diagnostic (`sched_log.rs`): each `HeldFor` a look found it held for, as a
     /// bit; bit 7, an event wait held on the host for a submitted GPU signal to land.
-    reasons: u8,
+    reasons: u16,
 }
 
 impl Held {
@@ -539,7 +539,7 @@ impl Held {
     /// noted at the first look that found it held at all, whatever the reason then. Nothing is
     /// read from the host's clock while nothing waits.
     fn held_for(&mut self, reason: HeldFor) {
-        self.reasons |= 1 << (reason as u8); // LOCAL (Atlas) diagnostic
+        self.reasons |= 1 << (reason as u16); // LOCAL (Atlas) diagnostic
         (self.buffer.device().shared().counts).head_held_for(reason);
         if self.held_since.is_none() {
             self.held_since = Some(gpu_time::host_nanos());
@@ -1740,12 +1740,16 @@ fn check_heads(state: &mut State, behind: &[u64], left: &mut Left<Work>, awaits:
             return !due && goes(held);
         }
         match landing_waits(held) {
-            None => return false,
+            None => {
+                held.reasons |= 1 << 9; // LOCAL (Atlas) diagnostic: a value no signal reaches yet
+                return false;
+            }
             Some(waits) if !waits.is_empty() && !held.buffer.device().is_lost() => {
                 awaits.events(&held.waits);
                 fence(Ordering::SeqCst);
                 if landing_waits(held).is_some_and(|waits| !waits.is_empty()) {
                     (held.buffer.device().shared().counts).head_awaiting_check_signals();
+                    held.reasons |= 1 << 8; // LOCAL (Atlas) diagnostic: a GPU signal to land
                     landing = true;
                     return false;
                 }
