@@ -29,6 +29,31 @@ pub(crate) fn mark(at: &AtomicU64) {
 type Table = HashMap<u64, (usize, [Vec<u32>; 3])>;
 
 static TABLE: Mutex<Option<Table>> = Mutex::new(None);
+
+/// Per logical queue, per reason bit (`scheduler::HeldFor` as bits, bit 7 a host-held event
+/// wait): batches held, their held nanoseconds, the most.
+type Holds = HashMap<u64, [(u64, u64, u64); 8]>;
+
+static HOLDS: Mutex<Option<Holds>> = Mutex::new(None);
+
+/// A batch of logical queue `queue` held for `reasons` (bits) went after `nanos`.
+pub(crate) fn held(queue: u64, reasons: u8, nanos: u64) {
+    if !on() {
+        return;
+    }
+    let Ok(mut holds) = HOLDS.lock() else { return };
+    let row = holds.get_or_insert_with(HashMap::new).entry(queue).or_insert([(0, 0, 0); 8]);
+    for (bit, cell) in row.iter_mut().enumerate() {
+        if reasons & (1 << bit) != 0 {
+            cell.0 += 1;
+            cell.1 += nanos;
+            cell.2 = cell.2.max(nanos);
+        }
+    }
+}
+
+const REASONS: [&str; 8] =
+    ["binary", "reencode", "decode", "hoststep", "check", "event", "earlier", "event-host"];
 static LAST: AtomicU64 = AtomicU64::new(0);
 
 /// The scheduler began submitting the first batch of a command buffer of logical queue `queue`
@@ -73,6 +98,7 @@ pub(crate) fn note(queue: u64, vk_queue: usize, kernel: &KernelTimes) {
     drop(table);
     let mut rows: Vec<(u64, (usize, [Vec<u32>; 3]))> = rows.into_iter().collect();
     rows.sort_by_key(|(_, (_, lists))| std::cmp::Reverse(lists[2].len()));
+    let holds = HOLDS.lock().ok().and_then(|mut h| h.take());
     let mut text = format!("m2v sched log: {secs:.1} s window\n");
     for (queue, (vk_queue, mut lists)) in rows {
         let n = lists[2].len();
@@ -92,6 +118,19 @@ pub(crate) fn note(queue: u64, vk_queue: usize, kernel: &KernelTimes) {
             );
         }
         text += " ms\n";
+        if let Some(row) = holds.as_ref().and_then(|h| h.get(&queue)) {
+            text += &format!("m2v sched log:     held for (n, total ms/s, max ms) on queue {queue}:");
+            for (name, (n, total, most)) in REASONS.iter().zip(row) {
+                if *n > 0 {
+                    text += &format!(
+                        " {name} {n} {:.1} {:.2};",
+                        *total as f64 / 1e6 / secs,
+                        *most as f64 / 1e6
+                    );
+                }
+            }
+            text += "\n";
+        }
     }
     eprint!("{text}");
 }

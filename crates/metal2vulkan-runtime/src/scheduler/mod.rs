@@ -529,6 +529,9 @@ struct Held {
     /// The host nanoseconds at the first look of the scheduler's that found it held
     /// ([`held_for`](Self::held_for)), until it goes ([`hold_ended`](Self::hold_ended)).
     held_since: Option<u64>,
+    /// LOCAL (Atlas) diagnostic (`sched_log.rs`): each `HeldFor` a look found it held for, as a
+    /// bit; bit 7, an event wait held on the host for a submitted GPU signal to land.
+    reasons: u8,
 }
 
 impl Held {
@@ -536,6 +539,7 @@ impl Held {
     /// noted at the first look that found it held at all, whatever the reason then. Nothing is
     /// read from the host's clock while nothing waits.
     fn held_for(&mut self, reason: HeldFor) {
+        self.reasons |= 1 << (reason as u8); // LOCAL (Atlas) diagnostic
         (self.buffer.device().shared().counts).head_held_for(reason);
         if self.held_since.is_none() {
             self.held_since = Some(gpu_time::host_nanos());
@@ -548,6 +552,8 @@ impl Held {
         if let Some(since) = self.held_since.take() {
             let nanos = gpu_time::host_nanos().saturating_sub(since);
             (self.buffer.device().shared().counts).batch_hold_ended(nanos);
+            // LOCAL (Atlas) diagnostic: per queue, by reason (`sched_log.rs`).
+            crate::sched_log::held(self.buffer.queue_id(), self.reasons, nanos);
         }
     }
 }
@@ -1098,6 +1104,7 @@ fn take_in(state: &mut State, commits: &mut Vec<Committed>, spent: &mut Spent) {
             hastened: false,
             counted_held: false,
             held_since: None,
+            reasons: 0,
         });
         order.push(queue, held);
         spent.push(buffer);
@@ -1232,6 +1239,12 @@ fn submit_ready(
             let waits = event_waits(held);
             if waits.is_none() {
                 held.held_for(HeldFor::EventValue);
+                // LOCAL (Atlas) diagnostic: a wait held on the host for a GPU signal to land.
+                if crate::sched_log::on()
+                    && (held.waits.iter()).any(|(event, value)| event.held_for_the_host(*value))
+                {
+                    held.reasons |= 1 << 7;
+                }
             }
             waits
         });

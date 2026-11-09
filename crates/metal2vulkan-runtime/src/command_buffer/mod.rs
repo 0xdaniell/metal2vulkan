@@ -3433,6 +3433,11 @@ impl CommandBufferShared {
     pub(crate) fn kernel_times(&self) -> &KernelTimes {
         &self.kernel
     }
+
+    /// LOCAL (Atlas) diagnostic (`sched_log.rs`): its logical queue's identity.
+    pub(crate) fn queue_id(&self) -> u64 {
+        self.queue.id()
+    }
 }
 
 impl CommandBufferShared {
