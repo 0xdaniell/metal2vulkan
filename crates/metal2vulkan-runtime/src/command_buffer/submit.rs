@@ -506,6 +506,8 @@ impl CommandBufferShared {
         // One a hang's thread made `Scheduled` early began then (`hang.rs`).
         if index == 0 && self.kernel.start() == 0 {
             self.kernel.begin();
+            // LOCAL (Atlas) diagnostic: where the commit waited (`sched_log.rs`).
+            crate::sched_log::note(self.queue.id(), queue, &self.kernel);
         }
         let slot = state
             .times

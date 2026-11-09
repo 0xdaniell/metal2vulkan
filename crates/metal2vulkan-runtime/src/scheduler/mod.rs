@@ -656,6 +656,7 @@ impl Scheduler {
         batches: Vec<BatchSync>,
     ) {
         let shared = &*self.shared;
+        crate::sched_log::mark(&buffer.kernel_times().posted); // LOCAL (Atlas) diagnostic
         let committed = Committed {
             buffer: buffer.hold(),
             queue,
@@ -1082,6 +1083,7 @@ fn take_in(state: &mut State, commits: &mut Vec<Committed>, spent: &mut Spent) {
     } in commits.drain(..)
     {
         let count = batches.len();
+        crate::sched_log::mark(&buffer.kernel_times().taken); // LOCAL (Atlas) diagnostic
         let State { order, binary, .. } = &mut *state;
         let held = batches.into_iter().enumerate().map(|(index, batch)| Held {
             buffer: buffer.hold(),

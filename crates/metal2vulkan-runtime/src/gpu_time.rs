@@ -940,6 +940,11 @@ pub(crate) struct KernelTimes {
     start: AtomicU64,
     /// The scheduler finished submitting its last batch.
     end: AtomicU64,
+    /// LOCAL (Atlas) diagnostic (`sched_log.rs`): the commit call began, its batches were posted
+    /// to the scheduler's inbox, and a pass took them into the order; 0 unless `M2V_SCHED_LOG`.
+    pub(crate) called: AtomicU64,
+    pub(crate) posted: AtomicU64,
+    pub(crate) taken: AtomicU64,
 }
 
 impl KernelTimes {

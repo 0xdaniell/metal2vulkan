@@ -2481,6 +2481,8 @@ impl CommandBuffer {
     /// [`commit`](Self::commit) for `call`, or, with `failure`,
     /// [`commit_failed`](Self::commit_failed).
     fn commit_as(&self, call: &'static str, failure: Option<CommitFailure>) -> Result<(), Error> {
+        // LOCAL (Atlas) diagnostic: the commit call's start (`sched_log.rs`).
+        crate::sched_log::mark(&self.0.kernel.called);
         // Left to wait for the last render encoder's end, where its call left it to the device's
         // lowering thread and the thread has not lowered it, or for the commits left so.
         if failure.is_none() && self.queue_commit(call)? {
@@ -3423,6 +3425,13 @@ impl CommandBuffer {
     /// What a wait for completion answers on this thread.
     fn completed_wait(&self) -> Answer {
         completed_wait(running(), self.0.target(), self.0.gate.is_open())
+    }
+}
+
+impl CommandBufferShared {
+    /// LOCAL (Atlas) diagnostic (`sched_log.rs`): its kernel times, for the scheduler's marks.
+    pub(crate) fn kernel_times(&self) -> &KernelTimes {
+        &self.kernel
     }
 }
 
