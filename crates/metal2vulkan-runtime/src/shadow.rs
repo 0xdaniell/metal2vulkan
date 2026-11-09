@@ -529,6 +529,11 @@ impl ShadowStaging {
 }
 
 impl ShadowCopies {
+    /// LOCAL (Atlas) diagnostic: whether the source is an image shadow over a lazy surface's.
+    pub(crate) fn source_is_over(&self) -> bool {
+        matches!(&self.source, ShadowSource::Image { over: Some(_), .. })
+    }
+
     /// Whether the shadow is a large IOSurface plane's, from which its copies in count apart
     /// (`WorkCounts::shadow_texels_first_copied_in_large_surfaces` and kin): a texture over an
     /// IOSurface's plane of at least [`LARGE_SURFACE_TEXELS`] texels.
@@ -1412,6 +1417,7 @@ impl ShadowCopy {
     /// after what precedes it; the buffer and the shadow are live until it completes, and an
     /// image is in the `GENERAL` layout; `back` is this copy's `staged_back`, over the buffer's
     /// `VkBuffer` as it is now.
+    #[track_caller]
     pub(super) unsafe fn record(
         &self,
         device: &Vk,
@@ -1537,6 +1543,24 @@ impl ShadowCopy {
                         })
                         .collect()
                 };
+                // LOCAL (Atlas) diagnostic: the shadow copies image to image, by size and cause.
+                if crate::barrier_log::on() {
+                    let e = regions.first().map(|r| r.extent).unwrap_or_default();
+                    let texels: u64 = regions
+                        .iter()
+                        .map(|r| r.extent.width as u64 * r.extent.height as u64)
+                        .sum();
+                    crate::barrier_log::note(
+                        std::panic::Location::caller(),
+                        match (into_shadow, c.source_is_over()) {
+                            (true, true) => "img-in-over",
+                            (true, false) => "img-in",
+                            (false, true) => "img-back-over",
+                            (false, false) => "img-back",
+                        },
+                        [e.width as u64, e.height as u64, regions.len() as u64, texels],
+                    );
+                }
                 // SAFETY: the caller's contract; the regions lie in both images, which have
                 // the same shape and formats of one copy unit (planned when the view was made).
                 unsafe {

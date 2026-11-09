@@ -1244,7 +1244,9 @@ impl Counters {
         format!(
             "totals: begun {} by [enc seg cont sec work bar kept int] {:?} submitted {} queue_submits {} infos {} \
              grouped {} batches_grouped {} group_ends {:?} kept_bar {} finales folded {} apart {} \
-             bare_starts {} prefixed_starts {} command_barriers {}",
+             bare_starts {} prefixed_starts {} command_barriers {} | shadow copies {} att_reads {} att_splits {} \
+             snapshotted {} snap_splits {} own_pixel {} bounded {} via_swizzle {} view_shadows {} att_passes {} \
+             texels_in {} texels_in_images {} bounded_texels {} texels_back {} back_dispatched {} kept {}",
             l(&self.command_buffers_begun),
             by,
             l(&self.command_buffers_submitted),
@@ -1259,6 +1261,22 @@ impl Counters {
             l(&self.bare_starts),
             l(&self.prefixed_starts),
             l(&self.command_barriers),
+            l(&self.shadow_copies),
+            l(&self.attachment_reads_through_copies),
+            l(&self.attachment_read_splits),
+            l(&self.reading_draws_snapshotted),
+            l(&self.snapshot_inline_splits),
+            l(&self.own_pixel_reads),
+            l(&self.bounded_shadow_copies),
+            l(&self.views_through_swizzle),
+            l(&self.view_shadows),
+            l(&self.shadow_attachment_passes),
+            l(&self.shadow_texels_copied_in),
+            l(&self.shadow_texels_copied_in_images),
+            l(&self.shadow_texels_bounded_copied_in),
+            l(&self.shadow_texels_copied_back),
+            l(&self.shadow_copies_back_dispatched),
+            l(&self.shadow_texels_kept),
         )
     }
 
