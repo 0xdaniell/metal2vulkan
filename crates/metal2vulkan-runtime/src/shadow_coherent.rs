@@ -126,8 +126,10 @@ pub trait Pages: Send + Sync {
     fn track(&self, start: u64, len: u64) -> bool;
     /// Every marker off the range [`track`](Self::track) gave that holds `start`; nothing else.
     fn untrack(&self, start: u64);
-    /// Held pages armed: the next access traps. Others stay. The pages a CPU reached as their
-    /// markers moved come back, still held, and they may hold a write: the caller has them.
+    /// Held pages armed: the next access traps. Others stay. The pages a CPU read as their
+    /// markers moved come back, still held: no trap comes for them, so the caller syncs them now.
+    /// They hold no write: a held page is read-only, and a write to it traps first (QEMU's census
+    /// since 76860f1918, "held pages are read-only").
     fn arm(&self, pages: &[u64]) -> Vec<u64>;
     /// Armed pages, and open ones with `open_too`, held; the pages a CPU may have reached as the
     /// markers moved come back.
@@ -595,6 +597,7 @@ struct Counts {
     eager: AtomicU64,
     merges: AtomicU64,
     came: AtomicU64,
+    refused_reads: AtomicU64,
     flushes: AtomicU64,
     flushed_bytes: AtomicU64,
     copy_ins: AtomicU64,
@@ -1088,11 +1091,13 @@ impl Coherent {
         self.counts.arm_ns.fetch_add(spent, Ordering::Relaxed);
         self.counts.arms.fetch_add(1, Ordering::Relaxed);
         self.charge(state, spent);
-        // No trap comes for these: the sync is now, before anyone hears of this completion. A CPU
-        // write in the rectangle raced the GPU's; one beside it stays, and the image takes it.
+        // No trap comes for these: the sync is now, before anyone hears of this completion. A
+        // refused page was being read, and it stays held, read-only: it holds no write for the
+        // image to take. Taking it as the guest's would copy the page's bytes in over a record
+        // still running there (`taking_late`'s overwrite_risk, risk_by 3).
         if !refused.is_empty() {
             self.sync_done(state, SyncBy::Refused);
-            self.note_came(state, refused);
+            self.note_refused(&refused);
         }
     }
 
@@ -1153,6 +1158,11 @@ impl Coherent {
         state.synced_ns = spent;
         self.settle_pending(state);
         self.judge(state);
+    }
+
+    /// Pages an arm or a probe left held because a CPU read them: counted, nothing more.
+    fn note_refused(&self, refused: &[u64]) {
+        self.counts.refused_reads.fetch_add(refused.len() as u64, Ordering::Relaxed);
     }
 
     /// A page the guest reached as its markers moved may hold a write: the image takes it again.
@@ -2017,8 +2027,9 @@ impl Coherent {
         state.probed_at = Some(Instant::now());
         self.counts.probes.fetch_add(1, Ordering::Relaxed);
         if let Some(mark) = pages() {
+            // A refused page stays held, read-only: the write in flight reruns, and names it.
             let refused = mark.probe(&self.all_pages());
-            self.note_came(&mut state, refused);
+            self.note_refused(&refused);
         }
     }
 
@@ -2135,7 +2146,7 @@ impl Coherent {
              \"copy_ns\":{},\"track_ns\":{},\"sync_by\":{{{}}},\"spent_ns\":{},\"saved_ns\":{},\
              \"trap_ns\":{},\"trap_ns_max\":{},\"resumes\":{},\"arm_ns\":{},\"arms\":{},\
              \"hold_ns\":{},\"demotions\":{},\"eager_frames\":{},\"merges\":{},\"came\":{},\
-             \"probes\":{},\"flushes\":{},\"flushed_bytes\":{},\"copy_ins\":{},\"copy_in_bytes\":{},\
+             \"refused_reads\":{},\"probes\":{},\"flushes\":{},\"flushed_bytes\":{},\"copy_ins\":{},\"copy_in_bytes\":{},\
              \"overwrite_risk\":{},\"sync_errors\":{},\"late_copies\":{},\"late_busy\":{},\
              \"late_compares\":{},\"late_compare_ns\":{},\"late_compare_ns_max\":{},\
              \"late_beside\":{},\"risk_by\":[{}],\"pending_done\":{},\"open_pages\":{},\
@@ -2173,6 +2184,7 @@ impl Coherent {
             read(&c.eager),
             read(&c.merges),
             read(&c.came),
+            read(&c.refused_reads),
             read(&c.probes),
             read(&c.flushes),
             read(&c.flushed_bytes),

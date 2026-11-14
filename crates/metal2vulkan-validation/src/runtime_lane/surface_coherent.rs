@@ -626,13 +626,54 @@ fn surface_coherent_a_page_refused_its_arm_syncs_at_once_and_goes_back_to_the_im
         case.draw(RED, None);
         case.read(0, 0);
         case.fake.refused.lock().unwrap().push(case.base() + 3 * PAGE);
-        // The guest's write landed unseen in the window, beside the rectangle.
-        case.mapping.write((3 * ROW + 400) as usize, &[9, 9, 9, 9]);
         case.draw(GREEN, scissor(0, 0, 16, 16));
         assert_eq!(case.behind(0, 3), GREEN_TEXEL, "no trap comes for that page");
         assert_eq!(case.fake.armed_pages(), 0, "the rectangle went with it");
-        assert_eq!(case.count("came"), 1);
-        assert_eq!(case.through_image(100, 3), [9, 9, 9, 0]);
+        // A refused page was read, and stays held (read-only in QEMU's census): no write of the
+        // guest's to take, so nothing goes back to the image.
+        assert_eq!(case.count("came"), 0);
+        assert_eq!(case.count("refused_reads"), 1);
+        assert_eq!(case.through_image(100, 3), [0, 0, 255, 0], "the older texels");
+    });
+}
+
+/// Production 2026-11-13 (a Device panel capture reading an iPhone's screen): a batch held for a
+/// signal, a write of another queue's committed over row 7, then an arm refused a page the guest
+/// was reading, as a third command buffer's draw beside it completed. A refused page counted as
+/// the guest's (`came`) gave the held batch's late copy in that page's rows, with the write still
+/// running there: where it had run first, the page's older bytes would land over it
+/// (overwrite_risk, risk_by 3). It holds no write: nothing copies in.
+#[test]
+fn surface_coherent_a_page_refused_by_a_read_keeps_a_write_in_flight() {
+    on_surface(true, |case| {
+        case.draw(RED, None);
+        assert_eq!(case.read(0, 0), RED_TEXEL);
+        let hold = case.device.new_shared_event().unwrap();
+        let waiting = case.queue.command_buffer().unwrap();
+        blend_after(&case, &waiting, &hold, scissor(0, 64, WIDTH, HEIGHT - 64));
+        waiting.commit().unwrap();
+        let other = case.device.new_command_queue().unwrap();
+        let gate = case.device.new_shared_event().unwrap();
+        let writer = other.command_buffer().unwrap();
+        writer.encode_wait_for_event((&gate).into(), 1).unwrap();
+        case.pass(&writer, GREEN, scissor(0, 7, 64, 1));
+        writer.commit().unwrap();
+        // A draw beside it, over row 7's page, completes while the guest reads that page.
+        case.fake.refused.lock().unwrap().push(case.base() + (7 * ROW / PAGE) * PAGE);
+        let third = case.device.new_command_queue().unwrap();
+        let beside = third.command_buffer().unwrap();
+        case.pass(&beside, RED, scissor(128, 0, 64, 16));
+        run(&beside);
+        hold.set_signaled_value(1);
+        waiting.wait_until_completed_for(SOON).unwrap();
+        gate.set_signaled_value(1);
+        writer.wait_until_completed_for(SOON).unwrap();
+        eprintln!("REFUSED-READ report {}", shadow_coherent::report("refused"));
+        assert_eq!(case.read(8, 7), GREEN_TEXEL, "the write in flight");
+        assert_eq!(case.read(0, 100), [0, 0, 255, 0], "the older texels");
+        assert_eq!(case.count("overwrite_risk"), 0);
+        assert_eq!(case.count("came"), 0);
+        assert_eq!(case.count("refused_reads"), 1);
     });
 }
 
