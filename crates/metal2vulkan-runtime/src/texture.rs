@@ -5608,6 +5608,9 @@ fn linear_layout(
     shape: &Shape,
     plan: &Plan,
 ) -> Option<(vk::SubresourceLayout, vk::MemoryRequirements)> {
+    // The alignment probe also visits depth and stencil formats. Query the one
+    // aspect whose texel size is used for the row (VUIDs 04462 and 04463).
+    let aspect_mask = plan.unit?.aspect;
     let max = linear_extent(core, shape, plan, None)?;
     if d.width > max.width || d.height > max.height {
         return None;
@@ -5620,15 +5623,15 @@ fn linear_layout(
     let device = &core.device;
     // SAFETY: the device is live, and makes a linear image of the format, usage and extent.
     let image = unsafe { device.create_image(&info, None) }.ok()?;
-    let color = vk::ImageSubresource {
-        aspect_mask: vk::ImageAspectFlags::COLOR,
+    let sub = vk::ImageSubresource {
+        aspect_mask,
         mip_level: 0,
         array_layer: 0,
     };
-    // SAFETY: the image is the device's, linear, of one level and layer of a color format; it is
-    // destroyed once read, never bound.
+    // SAFETY: the image is linear, of one level and layer. The copy unit selects
+    // one aspect of its format. Destroy the image once read, never bound.
     let (layout, requirements) = unsafe {
-        let layout = device.get_image_subresource_layout(image, color);
+        let layout = device.get_image_subresource_layout(image, sub);
         let requirements = device.get_image_memory_requirements(image);
         device.destroy_image(image, None);
         (layout, requirements)
