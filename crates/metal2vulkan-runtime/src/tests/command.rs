@@ -6449,7 +6449,7 @@ pub(crate) mod on_device {
 
     /// A reported loss is taken as given, whatever its result: a report of `SUCCESS` ends the
     /// device's work as any loss does, the device names it, and a later commit ends DeviceLost not
-    /// in flight.
+    /// in flight without ending the recording in the driver.
     #[test]
     fn every_device_takes_a_reported_loss_as_given_whatever_its_result() {
         let report = DeviceLoss {
@@ -6459,15 +6459,21 @@ pub(crate) mod on_device {
         };
         each_device(|name, _, device| {
             let queue = queue(&device);
+            let mut arena = Arena::new(&device);
+            let buffer = arena.buffer();
+            let late = queue.command_buffer().expect("a command buffer");
+            fill(&late, &buffer, 7);
             device.report_loss(report.clone());
             assert_eq!(
                 device.loss(),
                 Some(report.clone()),
                 "{name}: the reported loss"
             );
-            let late = queue.command_buffer().expect("a command buffer");
+            let ends = || device.core().segment_ends.load(Ordering::SeqCst);
+            let before = ends();
             late.commit().expect("a commit");
             finished(name, &late);
+            assert_eq!(ends(), before, "{name}: ended a segment after device loss");
             assert_eq!(
                 late.error(),
                 Some(CommandBufferError::DeviceLost { in_flight: false }),

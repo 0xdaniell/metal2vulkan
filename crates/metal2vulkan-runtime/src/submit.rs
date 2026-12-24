@@ -228,6 +228,9 @@ pub(crate) struct Work {
     /// The work lock. Lock order: the work lock, then the staging lock ([`Work::staging`]); no
     /// call takes the work lock while it holds the staging lock.
     state: Mutex<WorkState>,
+    /// Mirrors the permanent loss under the work lock for callers outside it: a commit
+    /// finishing its commands and a staging call about to sleep for a span.
+    lost: AtomicBool,
     changed: Condvar,
     /// The staging lock: the staging regions and the calls that wait on them. Lock order: the
     /// work lock ([`Work::state`]), then this one; no call takes the work lock or the pool's lock
@@ -399,9 +402,6 @@ struct Staging {
     span_sleepers: u32,
     /// Quiesced or torn down, as the work is ([`Work::stop`]): a staging call is refused.
     closed: bool,
-    /// The device is lost, as the work learnt ([`Work::lose`]): a staging call that would sleep
-    /// for a span fails instead.
-    lost: bool,
     /// For the device tests: the calls waiting for another call's make of a staging region to
     /// end ([`Work::make_region`]).
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -1277,6 +1277,7 @@ enum Step {
 impl Work {
     pub(crate) fn new() -> Work {
         Work {
+            lost: AtomicBool::new(false),
             state: Mutex::new(WorkState {
                 fifos: Vec::new(),
                 queues: Vec::new(),
@@ -1317,7 +1318,6 @@ impl Work {
                 region_making: false,
                 span_sleepers: 0,
                 closed: false,
-                lost: false,
                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                 region_waiters: 0,
             }),
@@ -1905,7 +1905,7 @@ impl Work {
                     if crate::device::on_submit_thread(core) {
                         return Err(Error::Refused(Refusal::WaitOnOwnThread));
                     }
-                    if staging.lost {
+                    if self.lost() {
                         return Err(Error::Vulkan {
                             call: "vkWaitSemaphores",
                             result: vk::Result::ERROR_DEVICE_LOST,
@@ -2556,9 +2556,14 @@ impl Work {
         state.loss.get_or_insert(loss);
         state.dirty = true;
         self.wake();
-        let mut staging = self.staging();
-        staging.lost = true;
+        let staging = self.staging();
+        self.lost.store(true, Ordering::Relaxed);
         self.release_spans(&staging);
+    }
+
+    /// Only the flag is read here. The cause and submission decision stay under the work lock.
+    pub(crate) fn lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
     }
 
     /// The progress value of the last submission.
