@@ -148,6 +148,7 @@ fn entry(
         function_tables: Default::default(),
         call_stack: None,
         opencl_math: false,
+        bound_at_program_scope: Default::default(),
         unmeasured_speculation: false,
         module,
     }
@@ -921,7 +922,8 @@ fn threadgroup_globals_lie_in_the_reverse_of_their_last_references() {
 // ---- Constant globals and the blob ----
 
 /// A closed constant table read through a dynamic element index is a typed `Private`; one whose
-/// address escapes through `ptrtoint` is placed in the blob with its initializer's bytes.
+/// address escapes through `ptrtoint` is placed in the blob, the pipeline's, with its initializer's
+/// bytes.
 #[test]
 fn closed_constants_are_private_and_escaping_ones_go_to_the_blob() {
     let mut k = Kernel::new();
@@ -983,12 +985,18 @@ fn closed_constants_are_private_and_escaping_ones_go_to_the_blob() {
     assert_eq!(plan.repr(ta), Some(Repr::ConstPtr(ConstForm::Private(0))));
     assert!(matches!(
         plan.repr(ea),
-        Some(Repr::BufPtr { wide: false, .. })
+        Some(Repr::BufPtr { wide: true, .. })
     ));
     assert_eq!(
         plan.blob.as_ref().map(|b| b.bytes.to_vec()),
-        Some(vec![0x04, 0x03, 0x02, 0x01, 0xDD, 0xCC, 0xBB, 0xAA])
+        Some(
+            [0x04, 0x03, 0x02, 0x01, 0xDD, 0xCC, 0xBB, 0xAA]
+                .into_iter()
+                .chain([0; 8])
+                .collect()
+        )
     );
+    assert!(plan.blob.is_some_and(|b| b.device));
 }
 
 // ---- Typed shapes ----
@@ -1985,8 +1993,15 @@ fn heap_groups_of(n: usize) -> (crate::memory::handles::HeapGroups, Value, u64, 
         .and_then(|f| f.body.as_ref())
         .expect("body");
     let mut m = meter();
-    let groups =
-        crate::memory::handles::HeapGroups::analyze(&e, body, &plan, &mut m).expect("groups");
+    let groups = crate::memory::handles::HeapGroups::analyze(
+        &e,
+        body,
+        &plan,
+        true,
+        &mut |_, _| Ok(true),
+        &mut m,
+    )
+    .expect("groups");
     (groups, end, m.work(), m.ledger())
 }
 
@@ -2047,7 +2062,15 @@ fn a_heap_handle_the_groups_cannot_follow_is_a_handle_definition() {
             .expect("body")
     };
     let groups = |e: &Entry, plan: &MemoryPlan, body: &crate::air::ir::Body| {
-        crate::memory::handles::HeapGroups::analyze(e, body, plan, &mut meter()).map(|g| g.len())
+        crate::memory::handles::HeapGroups::analyze(
+            e,
+            body,
+            plan,
+            true,
+            &mut |_, _| Ok(true),
+            &mut meter(),
+        )
+        .map(|g| g.len())
     };
     let heap = crate::memory::handles::heap_handle;
     let handle_definition = |what: &str, r: Result<usize, Error>| match r {

@@ -488,7 +488,9 @@ pub enum PushField {
     /// fragment function reads color attachment `color` (`[[color(n)]]`): one `u32`, the index of
     /// an element holding a 2D view of the attachment's level and slice (multisampled in a
     /// multisampled pipeline; a 2D array view whose first layer is that slice for a colour of
-    /// `LoweringInputs::arrayed_fetches`, fetched at the fragment's layer), which the function
+    /// `LoweringInputs::arrayed_fetches`, fetched at the fragment's layer; a 3D view of its level
+    /// for one of `LoweringInputs::volume_fetches`, whose first plane is in the word too), which the
+    /// function
     /// fetches as `texels` at the integer part of its `FragCoord` (and its `SampleId`). No
     /// descriptor holds the attachment. Its fetches are ordered after earlier draws only by the
     /// consumer's barriers, not after an overlapping earlier fragment of the same draw
@@ -563,9 +565,12 @@ pub enum PushField {
     /// stride reads its own, compiled in, whatever the bind's.
     StageInStride(u32),
     /// The draw's depth range fold for a vertex function compiled under
-    /// `LoweringInputs::depth_range_fold`: one `uvec2` holding the bits of two `f32`s, `[znear,
-    /// zfar - znear]` of the draw's viewport 0, the position's z the function stores being `znear *
-    /// w + (zfar - znear) * z`.
+    /// `LoweringInputs::depth_range_fold`: one `uvec4`, the bits of two `f32`s, a word that is 0
+    /// where the draw is not clipped at the near and far planes (Metal's `Clamp` depth clip mode)
+    /// and any other where it is, and a word nothing reads. The two are `[znear, zfar - znear]` of
+    /// the draw's viewport 0, the position's z the function stores being `znear * w + (zfar -
+    /// znear) * z`, where the draw takes that viewport's depths as `[0, 1]`; or those of the range
+    /// the depths it takes map onto the viewport's.
     DepthRangeFold,
     /// The map of the draw's viewport for a vertex function compiled under
     /// `LoweringInputs::viewport_fold`: one `uvec4` holding the bits of four `f32`s, `[sx, tx, sy,

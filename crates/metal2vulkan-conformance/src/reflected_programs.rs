@@ -10,7 +10,7 @@ use crate::function_bindings::{bindings_node, BindingFacts, StageBindings};
 use crate::function_facts::ConstantValue;
 use crate::render::{TessellationState, VertexLayout};
 use crate::transcript::{Node, NodeName, Observed, Value};
-use metal2vulkan::metal::PixelFormat;
+use metal2vulkan::metal::{PixelFormat, PrimitiveTopologyClass};
 
 /// The format of the one color attachment a drawing program's pipeline has.
 pub const ATTACHMENT: PixelFormat = PixelFormat::RGBA8Unorm;
@@ -34,6 +34,17 @@ pub enum ReflectedProgram {
         constants: Vec<ConstantValue>,
         inputs: Option<VertexLayout<'static>>,
         tessellation: Option<TessellationState>,
+    },
+    /// [`Self::Drawing`] with the fragment function made with the constants too, and the
+    /// pipeline's `inputPrimitiveTopology`, which Metal wants of a vertex function that writes a
+    /// layer.
+    Specialized {
+        vertex: &'static str,
+        fragment: &'static str,
+        constants: Vec<ConstantValue>,
+        inputs: Option<VertexLayout<'static>>,
+        tessellation: Option<TessellationState>,
+        topology: PrimitiveTopologyClass,
     },
     /// `MTLTileRenderPipelineDescriptor`.
     Tile(TilePipelineSpec<'static>),
@@ -73,7 +84,9 @@ impl ReflectedProgram {
     #[must_use]
     pub fn with(mut self, values: Vec<ConstantValue>) -> Self {
         match &mut self {
-            Self::Kernel { constants, .. } | Self::Drawing { constants, .. } => *constants = values,
+            Self::Kernel { constants, .. }
+            | Self::Drawing { constants, .. }
+            | Self::Specialized { constants, .. } => *constants = values,
             Self::Tile(_) => {}
         }
         self

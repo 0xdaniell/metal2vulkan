@@ -423,6 +423,17 @@ impl Held {
         Ok(read.map_or(Flag::Known(false), Flag::Read))
     }
 
+    /// Whether a filter's taps clamp to the edge on an axis of a border mode (`border`), or of
+    /// another mode than clamp to edge, in place of what the mode states (module docs,
+    /// **Addressing**).
+    pub(crate) fn clamps(&self, fb: &mut FunctionBuilder<'_>, border: bool) -> BResult<Flag> {
+        let clamps = |f: &YCbCrFormat| match border {
+            true => reads_codes(f),
+            false => f.subsampling.halved() != [false; 2],
+        };
+        self.flag(fb, clamps, |_| true)
+    }
+
     /// Whether the site's codes are bytes, in a branch for the formats `among`.
     fn eight(
         &self,
@@ -525,7 +536,7 @@ pub(crate) fn held(
             if !cx.plan.families.access.heap_two_plane {
                 return Ok(None);
             }
-            let h = cx.operand(fb, handle)?;
+            let h = crate::lower::access::handle::heap_value(cx, fb, handle)?;
             (h, HANDLE_FULL_RANGE, HANDLE_MATRIX_SHIFT)
         }
     };
@@ -683,7 +694,7 @@ pub(crate) fn chroma_image(
             fb.access_chain(base, &[element])?
         }
         Bound::Handle(handle) => {
-            let h = cx.operand(fb, handle)?;
+            let h = crate::lower::access::handle::heap_value(cx, fb, handle)?;
             let element = super::emit::heap_element_index(cx, fb, h)?;
             fb.access_chain_non_uniform(base, element)?
         }

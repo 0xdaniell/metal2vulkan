@@ -333,6 +333,7 @@ surface! {
         fn own_level_draw;
         struct LevelBlock E;
         enum LevelSource E;
+        enum LevelTexels E;
         struct OwnDrawModules N;
         enum SampleAspect E;
         struct SampleBytes E;
@@ -348,6 +349,7 @@ surface! {
         struct ComputePipelineMetalInfo N;
         struct KernelBuffers N;
         struct CompileReport N;
+        struct ConstantData O;
         struct EntryDescriptor N;
         struct EntryPlan N;
         enum EntryRef E;

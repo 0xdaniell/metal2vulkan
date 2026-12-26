@@ -11,6 +11,8 @@ use crate::function_facts::ConstantValue;
 use crate::reflected_programs::{
     LibraryReflection, ProgramReflection, ReflectedProgram, ATTACHMENT,
 };
+use crate::render::{TessellationState, VertexLayout};
+use metal2vulkan::metal::PrimitiveTopologyClass;
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -18,7 +20,7 @@ use objc2_foundation::{NSArray, NSError, NSString};
 use objc2_metal::{
     MTLBinding, MTLComputePipelineDescriptor, MTLComputePipelineReflection, MTLDevice, MTLFunction,
     MTLFunctionReflection, MTLLibrary, MTLPipelineOption, MTLPixelFormat,
-    MTLRenderPipelineDescriptor, MTLRenderPipelineReflection,
+    MTLPrimitiveTopologyClass, MTLRenderPipelineDescriptor, MTLRenderPipelineReflection,
 };
 
 /// Every binding of one of Metal's lists.
@@ -132,39 +134,28 @@ impl MetalSide {
                 inputs,
                 tessellation,
             } => {
-                let descriptor: Retained<MTLRenderPipelineDescriptor> =
-                    MTLRenderPipelineDescriptor::new();
-                descriptor.setVertexFunction(Some(&*function(vertex, constants)?));
-                if let Some(fragment) = fragment {
-                    descriptor.setFragmentFunction(Some(&*function(fragment, &[])?));
-                }
-                if let Some(inputs) = inputs {
-                    descriptor.setVertexDescriptor(Some(&vertex_descriptor(inputs)));
-                }
-                if let Some(state) = tessellation {
-                    set_tessellation(&descriptor, state);
-                }
-                let attachments = descriptor.colorAttachments();
-                // SAFETY: attachment 0 is inside the fixed-size array every descriptor holds.
-                let first = unsafe { attachments.objectAtIndexedSubscript(0) };
-                first.setPixelFormat(MTLPixelFormat(ATTACHMENT.as_raw() as usize));
-                let mut reflection = None;
-                let state = self
-                    .device
-                    .newRenderPipelineStateWithDescriptor_options_reflection_error(
-                        &descriptor,
-                        MTLPipelineOption::BindingInfo,
-                        Some(&mut reflection),
-                    )
-                    .map_err(|error| refused("NewRenderPipelineState", &error))?;
-                let reflection: Retained<MTLRenderPipelineReflection> =
-                    reflection.ok_or_else(unreflected)?;
-                let found = metal_stage_bindings(&reflection)?;
-                keep(
-                    &mut self.render_pipelines,
-                    RenderPipeline::unreflected(state),
-                );
-                Ok(ProgramReflection::Stages(found))
+                let vertex = function(vertex, constants)?;
+                let fragment = (fragment.map(|fragment| function(fragment, &[]))).transpose()?;
+                let stages = [Some(&*vertex), fragment.as_deref()];
+                self.reflected_drawing(
+                    stages,
+                    inputs.as_ref(),
+                    tessellation.as_ref(),
+                    PrimitiveTopologyClass::Unspecified,
+                )
+            }
+            ReflectedProgram::Specialized {
+                vertex,
+                fragment,
+                constants,
+                inputs,
+                tessellation,
+                topology,
+            } => {
+                let vertex = function(vertex, constants)?;
+                let fragment = function(fragment, constants)?;
+                let stages = [Some(&*vertex), Some(&*fragment)];
+                self.reflected_drawing(stages, inputs.as_ref(), tessellation.as_ref(), *topology)
             }
             ReflectedProgram::Tile(spec) => {
                 let descriptor = self.tile_descriptor_from(library, spec)?;
@@ -187,5 +178,52 @@ impl MetalSide {
                 Ok(ProgramReflection::Stages(found))
             }
         }
+    }
+
+    /// The reflection of the drawing pipeline of `stages` and `topology`, fetching by `inputs`.
+    fn reflected_drawing(
+        &mut self,
+        [vertex, fragment]: [Option<&ProtocolObject<dyn MTLFunction>>; 2],
+        inputs: Option<&VertexLayout<'_>>,
+        tessellation: Option<&TessellationState>,
+        topology: PrimitiveTopologyClass,
+    ) -> Answer<ProgramReflection> {
+        let descriptor: Retained<MTLRenderPipelineDescriptor> = MTLRenderPipelineDescriptor::new();
+        descriptor.setVertexFunction(vertex);
+        if fragment.is_some() {
+            descriptor.setFragmentFunction(fragment);
+        }
+        if let Some(inputs) = inputs {
+            descriptor.setVertexDescriptor(Some(&vertex_descriptor(inputs)));
+        }
+        if let Some(state) = tessellation {
+            set_tessellation(&descriptor, state);
+        }
+        // SAFETY: the value is an enumerator of the SDK's own `MTLPrimitiveTopologyClass` table.
+        unsafe {
+            descriptor
+                .setInputPrimitiveTopology(MTLPrimitiveTopologyClass(topology.as_raw() as usize));
+        }
+        let attachments = descriptor.colorAttachments();
+        // SAFETY: attachment 0 is inside the fixed-size array every descriptor holds.
+        let first = unsafe { attachments.objectAtIndexedSubscript(0) };
+        first.setPixelFormat(MTLPixelFormat(ATTACHMENT.as_raw() as usize));
+        let mut reflection = None;
+        let state = self
+            .device
+            .newRenderPipelineStateWithDescriptor_options_reflection_error(
+                &descriptor,
+                MTLPipelineOption::BindingInfo,
+                Some(&mut reflection),
+            )
+            .map_err(|error| refused("NewRenderPipelineState", &error))?;
+        let reflection: Retained<MTLRenderPipelineReflection> =
+            reflection.ok_or_else(unreflected)?;
+        let found = metal_stage_bindings(&reflection)?;
+        keep(
+            &mut self.render_pipelines,
+            RenderPipeline::unreflected(state),
+        );
+        Ok(ProgramReflection::Stages(found))
     }
 }

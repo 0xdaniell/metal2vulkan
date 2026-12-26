@@ -274,7 +274,8 @@ impl TextureInner {
     fn holds_nothing(&self) -> bool {
         let owed = (self.named.as_ref())
             .and_then(|named| named.owed.as_ref())
-            .is_some_and(|owed| owed.load(Ordering::Relaxed));
+            .is_some_and(|owed| owed.load(Ordering::Relaxed))
+            || (self.fed.as_ref()).is_some_and(|fed| fed.owes());
         self.descriptor.storage_mode == StorageMode::Memoryless
             || owed
             || self.placement().is_some_and(|place| place.owes_move())
@@ -567,6 +568,7 @@ impl TextureInner {
             sampled: None,
             storage: None,
             home: vk::ImageLayout::GENERAL,
+            positions: false,
             attachment_reads: false,
             shadowing: None,
             shadow: false,
@@ -716,6 +718,7 @@ impl Plan {
             home: vk::ImageLayout::GENERAL,
             extended: viewed,
             attachment_word: None,
+            positions: false,
             attachment_reads: false,
             aspects: held.aspects,
             unit: None,
@@ -989,12 +992,17 @@ impl Texture {
         if let Some(owed) = (inner.named.as_ref()).and_then(|named| named.owed.as_ref()) {
             owed.store(false, Ordering::Relaxed);
         }
+        if let Some(fed) = &inner.fed {
+            fed.set(None, true);
+        }
         Ok(())
     }
 
     /// No Metal counterpart: the restore of a texture whose [`Texture::contents_info`] answered
     /// `None`, made again: it holds nothing, and answers `None` again until it is used. A tiled
-    /// texture owes a fill from its buffer, as it does from its making; a heap's texture's texels
+    /// texture owes a fill from its buffer, as it does from its making, and one made with its bytes
+    /// to come ([`Device::new_tiled_texture`](crate::Device::new_tiled_texture)) needs them
+    /// named, as it does from its making; a heap's texture's texels
     /// are undefined until it is written, as after another resource's write over its bytes; of any
     /// other texture the call does nothing. Nothing is submitted and no byte is written.
     ///
@@ -1009,6 +1017,10 @@ impl Texture {
         self.contents_call()?;
         if let Some(place) = self.inner.placement() {
             place.overwritten();
+        }
+        if let Some(fed) = &self.inner.fed {
+            fed.set(None, false);
+            return Ok(());
         }
         self.did_modify_data()
     }

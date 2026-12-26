@@ -90,10 +90,12 @@ use crate::queue_orders::{
     RUNNING_FILLS, RUNNING_TRIES,
 };
 use crate::queue_slots::QueueSlots;
+use crate::ray_tracing::{AccelerationSpec, IntersectionEntry, IntersectionTable, TRIANGLE};
 use crate::render::{
-    let_go, Blend, ColorState, CommitsAt, Dispatch, MeshPipelineSpec, NewFunctions, NewPipelines,
-    Plane, Queued, Released, RenderPass, RenderPipelineSpec, RenderStep, RenderWork, StageFunction,
-    StepResource, TargetSpec, VertexStride,
+    let_go, Blend, BlitStep, BufferRows, ColorState, CommitsAt, Dispatch, MeshPipelineSpec,
+    NewFunctions, NewPipelines, Plane, Queued, Released, RenderPass, RenderPipelineSpec,
+    RenderStep, RenderWork, StageFunction, StageLinked, StepResource, TargetSpec, TexelPlace,
+    VertexStride,
 };
 use crate::render_descriptors::{
     AttributeFacts as DescriptorAttributeFacts, ColorAway, ColorFacts, DescriptorSpec, LayoutFacts,
@@ -105,8 +107,8 @@ use crate::sparse_mapping::{
     MappingMode, MappingStep, SparseMapped, SparseMappingProgram, TileRect,
 };
 use crate::sparse_query::{
-    HeapFacts, QueryPage, SparseHeapSpec, SparseTextureFacts, SparseTextureSpec, SparseTileQuery,
-    TileSize,
+    HeapFacts, MappedTexels, QueryPage, SparseHeapSpec, SparseTextureFacts, SparseTextureSpec,
+    SparseTileQuery, TileSize,
 };
 use crate::texture_query::{HeapTextureQuery, SizeAndAlign, Storage};
 use crate::texture_views::{SharedHandleFacts, ViewCall, ViewFacts, ViewParent, ViewRequest};
@@ -135,6 +137,14 @@ use objc2_foundation::{
 };
 use objc2_metal::MTLBlitOption;
 use objc2_metal::MTLGPUFamily;
+use objc2_metal::{
+    MTLAccelerationStructure, MTLAccelerationStructureCommandEncoder,
+    MTLAccelerationStructureDescriptor, MTLAccelerationStructureGeometryDescriptor,
+    MTLAccelerationStructureInstanceOptions, MTLAccelerationStructureTriangleGeometryDescriptor,
+    MTLInstanceAccelerationStructureDescriptor, MTLIntersectionFunctionSignature,
+    MTLIntersectionFunctionTable, MTLIntersectionFunctionTableDescriptor,
+    MTLPrimitiveAccelerationStructureDescriptor,
+};
 use objc2_metal::{
     MTLArgumentDescriptor, MTLArgumentEncoder, MTLArrayType, MTLAttribute, MTLAttributeFormat,
     MTLBarrierScope, MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLBinding, MTLBindingAccess,
@@ -191,6 +201,10 @@ pub struct MetalSide {
     other_queue: Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>,
     libraries: Vec<Retained<ProtocolObject<dyn MTLLibrary>>>,
     pipelines: Vec<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
+    function_tables: Vec<Retained<ProtocolObject<dyn MTLVisibleFunctionTable>>>,
+    intersection_tables: Vec<Retained<ProtocolObject<dyn MTLIntersectionFunctionTable>>>,
+    /// The acceleration structures the case has made, each before the ones its instances name.
+    accelerations: Vec<Vec<Retained<ProtocolObject<dyn MTLAccelerationStructure>>>>,
     buffers: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
     textures: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
     /// The sampler states the case has made. Its own pool: a sampler state is its own Metal
@@ -863,6 +877,9 @@ impl MetalSide {
             other_queue: None,
             libraries: Vec::new(),
             pipelines: Vec::new(),
+            function_tables: Vec::new(),
+            intersection_tables: Vec::new(),
+            accelerations: Vec::new(),
             buffers: Vec::new(),
             textures: Vec::new(),
             samplers: Vec::new(),
@@ -1318,6 +1335,53 @@ impl MetalSide {
         Ok(encoder)
     }
 
+    /// The primitive acceleration structure of `vertices`, nine `float`s a triangle.
+    fn triangles(
+        &mut self,
+        vertices: &[f32],
+    ) -> Answer<Retained<ProtocolObject<dyn MTLAccelerationStructure>>> {
+        let bytes: Vec<u8> = vertices.iter().flat_map(|of| of.to_le_bytes()).collect();
+        let buffer = self.buffer(&bytes)?;
+        let buffer = Retained::from(self.held(buffer)?);
+        let geometry = MTLAccelerationStructureTriangleGeometryDescriptor::descriptor();
+        geometry.setVertexBuffer(Some(&buffer));
+        geometry.setVertexStride(12);
+        geometry.setTriangleCount(vertices.len() / 9);
+        let geometry: &MTLAccelerationStructureGeometryDescriptor = &geometry;
+        let descriptor = MTLPrimitiveAccelerationStructureDescriptor::descriptor();
+        descriptor.setGeometryDescriptors(Some(&NSArray::from_slice(&[geometry])));
+        self.built(&descriptor)
+    }
+
+    /// The acceleration structure of `descriptor`, built.
+    fn built(
+        &self,
+        descriptor: &MTLAccelerationStructureDescriptor,
+    ) -> Answer<Retained<ProtocolObject<dyn MTLAccelerationStructure>>> {
+        let nil = |call: &str| Failure::named(call, "returned nil");
+        let sizes = (self.device).accelerationStructureSizesWithDescriptor(descriptor);
+        let made = (self.device)
+            .newAccelerationStructureWithSize(sizes.accelerationStructureSize)
+            .ok_or_else(|| nil("NewAccelerationStructureWithSize"))?;
+        let scratch = (self.device)
+            .newBufferWithLength_options(
+                sizes.buildScratchBufferSize.max(1),
+                MTLResourceOptions::StorageModePrivate,
+            )
+            .ok_or_else(|| nil("NewBufferWithLength"))?;
+        let command_buffer = command_buffer_of(&self.queue)?;
+        let encoder = command_buffer
+            .accelerationStructureCommandEncoder()
+            .ok_or_else(|| nil("AccelerationStructureCommandEncoder"))?;
+        encoder.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
+            &made, descriptor, &scratch, 0,
+        );
+        encoder.endEncoding();
+        command_buffer.commit();
+        waited(&command_buffer);
+        Ok(made)
+    }
+
     /// The program's resource state encoder, ending a blit encoder first where one is open.
     fn open_state(
         &self,
@@ -1599,6 +1663,23 @@ fn tile_region(region: &TileRect) -> MTLRegion {
         origin: long_origin(region.origin),
         size: long_size(region.size),
     }
+}
+
+/// `count` instances of structure 0, each opaque, under the identity transform and every mask bit:
+/// `MTLAccelerationStructureInstanceDescriptor`'s 64 bytes, four columns of three `float`s and four
+/// words.
+fn instances(count: usize) -> Vec<u8> {
+    let mut one = Vec::new();
+    for column in 0..4 {
+        for row in 0..3 {
+            one.extend(f32::from(u8::from(column == row)).to_le_bytes());
+        }
+    }
+    let opaque = MTLAccelerationStructureInstanceOptions::Opaque.0;
+    for word in [opaque, u32::MAX, 0, 0] {
+        one.extend(word.to_le_bytes());
+    }
+    one.repeat(count)
 }
 
 /// `commandBuffer` of `queue`.
@@ -2096,7 +2177,7 @@ fn read_tile_descriptor(
     let tile: Retained<ProtocolObject<dyn MTLFunction>> = descriptor.tileFunction();
     let required = descriptor.requiredThreadsPerThreadgroup();
     TileDescriptorFacts {
-        label: descriptor.label().map(|label| label.to_string()),
+        label: Ok(descriptor.label().map(|label| label.to_string())),
         tile_function: tile.name().to_string(),
         raster_sample_count: descriptor.rasterSampleCount() as u64,
         colors: formats,
@@ -2109,7 +2190,7 @@ fn read_tile_descriptor(
             read_mutability(&buffers)
         }),
         max_total_threads_per_threadgroup: descriptor.maxTotalThreadsPerThreadgroup() as u64,
-        binary_archives: archives.map_or(0, |held| held.len() as u64),
+        binary_archives: Ok(archives.map_or(0, |held| held.len() as u64)),
         supplied: supplied.then(|| read_tile_supplied(descriptor)),
         support_adding_binary_functions: descriptor.supportAddingBinaryFunctions(),
         max_call_stack_depth: descriptor.maxCallStackDepth() as u64,
@@ -2551,7 +2632,7 @@ fn swizzle_of(source: metal2vulkan::metal::TextureSwizzle) -> MTLTextureSwizzle 
 }
 
 /// Metal's descriptor's swizzle for the translator's.
-fn swizzle_channels(
+pub(crate) fn swizzle_channels(
     swizzle: metal2vulkan::metal::TextureSwizzleChannels,
 ) -> MTLTextureSwizzleChannels {
     MTLTextureSwizzleChannels {
@@ -2776,6 +2857,29 @@ impl Side for MetalSide {
         Ok(keep(&mut self.pipelines, pipeline))
     }
 
+    fn compute_pipeline_with_constants_and_stage_input(
+        &mut self,
+        library: Handle,
+        entry: &str,
+        constants: &[ConstantValue],
+        stage_input: &StageInput,
+    ) -> Answer<Handle> {
+        let library = self.held_library(library)?;
+        let function = made_function(&library, entry, Some(constants))?;
+        let descriptor = MTLComputePipelineDescriptor::new();
+        descriptor.setComputeFunction(Some(&function));
+        descriptor.setStageInputDescriptor(Some(&stage_input_descriptor(stage_input)));
+        let pipeline = self
+            .device
+            .newComputePipelineStateWithDescriptor_options_reflection_error(
+                &descriptor,
+                MTLPipelineOption::None,
+                None,
+            )
+            .map_err(|error| Failure::named("NewComputePipelineState", error.to_string()))?;
+        Ok(keep(&mut self.pipelines, pipeline))
+    }
+
     fn compute_pipeline_linking(
         &mut self,
         library: Handle,
@@ -2810,6 +2914,101 @@ impl Side for MetalSide {
             )
             .map_err(|error| Failure::named("NewComputePipelineState", error.to_string()))?;
         Ok(keep(&mut self.pipelines, state))
+    }
+
+    fn function_table(
+        &mut self,
+        pipeline: Handle,
+        functions: Handle,
+        entries: &[Option<&str>],
+    ) -> Answer<Handle> {
+        let state: Retained<ProtocolObject<dyn MTLComputePipelineState>> =
+            (self.pipelines.get(pipeline.0 as usize).cloned()).ok_or_else(|| {
+                Failure::named("NoSuchHandle", format!("pipeline {}", pipeline.0))
+            })?;
+        let defining = self.held_library(functions)?;
+        let wanted = MTLVisibleFunctionTableDescriptor::visibleFunctionTableDescriptor();
+        // SAFETY: the count is the case's own, a few entries.
+        unsafe { wanted.setFunctionCount(entries.len()) };
+        let table: Retained<ProtocolObject<dyn MTLVisibleFunctionTable>> = state
+            .newVisibleFunctionTableWithDescriptor(&wanted)
+            .ok_or_else(|| Failure::named("NewVisibleFunctionTable", "nil"))?;
+        for (at, name) in entries.iter().enumerate() {
+            let handle = match name {
+                None => None,
+                Some(name) => {
+                    let absent = |call: &str| Failure::named(call, (*name).to_owned());
+                    let function = defining
+                        .newFunctionWithName(&NSString::from_str(name))
+                        .ok_or_else(|| absent("NewFunctionWithName"))?;
+                    let handle = state.functionHandleWithFunction(&function);
+                    Some(handle.ok_or_else(|| absent("FunctionHandleWithFunction"))?)
+                }
+            };
+            // SAFETY: the handle is the table's own state's, and `at` is below the table's count.
+            unsafe { table.setFunction_atIndex(handle.as_deref(), at) };
+        }
+        Ok(keep(&mut self.function_tables, table))
+    }
+
+    fn acceleration_structure(&mut self, spec: &AccelerationSpec) -> Answer<Handle> {
+        if !self.device.supportsRaytracing() {
+            return Err(Failure::named("Raytracing", "the device has none"));
+        }
+        let built = match spec {
+            AccelerationSpec::Primitive(vertices) => vec![self.triangles(vertices)?],
+            AccelerationSpec::Instances(count) => {
+                let triangle = self.triangles(&TRIANGLE)?;
+                let instances = self.buffer(&instances(*count))?;
+                let instances = Retained::from(self.held(instances)?);
+                let descriptor = MTLInstanceAccelerationStructureDescriptor::descriptor();
+                descriptor
+                    .setInstancedAccelerationStructures(Some(&NSArray::from_slice(&[&*triangle])));
+                descriptor.setInstanceDescriptorBuffer(Some(&instances));
+                descriptor.setInstanceCount(*count);
+                vec![self.built(&descriptor)?, triangle]
+            }
+        };
+        Ok(keep(&mut self.accelerations, built))
+    }
+
+    fn intersection_table(&mut self, table: &IntersectionTable<'_>) -> Answer<Handle> {
+        let state: Retained<ProtocolObject<dyn MTLComputePipelineState>> =
+            (self.pipelines.get(table.pipeline.0 as usize).cloned()).ok_or_else(|| {
+                Failure::named("NoSuchHandle", format!("pipeline {}", table.pipeline.0))
+            })?;
+        let defining = self.held_library(table.functions)?;
+        let wanted = MTLIntersectionFunctionTableDescriptor::intersectionFunctionTableDescriptor();
+        wanted.setFunctionCount(table.size);
+        let made = state
+            .newIntersectionFunctionTableWithDescriptor(&wanted)
+            .ok_or_else(|| Failure::named("NewIntersectionFunctionTable", "nil"))?;
+        for (at, entry) in table.entries {
+            if *at >= table.size {
+                return Err(Failure::named("PastTheTable", format!("entry {at}")));
+            }
+            match entry {
+                IntersectionEntry::Function(name) => {
+                    let absent = |call: &str| Failure::named(call, (*name).to_owned());
+                    let function = defining
+                        .newFunctionWithName(&NSString::from_str(name))
+                        .ok_or_else(|| absent("NewFunctionWithName"))?;
+                    let handle = state
+                        .functionHandleWithFunction(&function)
+                        .ok_or_else(|| absent("FunctionHandleWithFunction"))?;
+                    made.setFunction_atIndex(Some(&handle), *at);
+                }
+                // SAFETY: the signature is one the kernel's own intersector takes, and the entry
+                // lies inside the table.
+                IntersectionEntry::OpaqueTriangle(signature) => unsafe {
+                    made.setOpaqueTriangleIntersectionFunctionWithSignature_atIndex(
+                        MTLIntersectionFunctionSignature(*signature as usize),
+                        *at,
+                    )
+                },
+            }
+        }
+        Ok(keep(&mut self.intersection_tables, made))
     }
 
     fn compute_pipeline_loading(
@@ -3263,6 +3462,21 @@ impl Side for MetalSide {
             if !binary.is_empty() {
                 linked.setBinaryFunctions(Some(&NSArray::from_retained_slice(&binary)));
             }
+            if !run.groups.is_empty() {
+                let names: Vec<_> = (run.groups.iter())
+                    .map(|(name, _)| NSString::from_str(name))
+                    .collect();
+                let names: Vec<&NSString> = names.iter().map(|name| &**name).collect();
+                let functions: Vec<_> = (run.groups.iter())
+                    .map(|(_, of)| {
+                        let of: Vec<_> = of.iter().map(|at| held[*at].clone()).collect();
+                        NSArray::from_retained_slice(&of)
+                    })
+                    .collect();
+                linked.setGroups(Some(&NSDictionary::from_retained_objects(
+                    &names, &functions,
+                )));
+            }
             descriptor.setLinkedFunctions(Some(&linked));
         }
         if let Some(recursion) = &run.recursion {
@@ -3315,7 +3529,7 @@ impl Side for MetalSide {
         let length = run.words as usize * 4;
         let out = self.zeroed_buffer(length)?;
         let second = match &run.second {
-            Second::Unbound | Second::Table(_) => None,
+            Second::Unbound | Second::Table(_) | Second::Texels(_) => None,
             Second::Output => Some(self.zeroed_buffer(length)?),
             Second::Words(words) => Some(self.buffer(&word_bytes(words))?),
             Second::TableIds { at, tables: ids } => {
@@ -3326,6 +3540,10 @@ impl Side for MetalSide {
                 }
                 Some(self.buffer(&bytes)?)
             }
+        };
+        let sampled = match &run.second {
+            Second::Texels(words) => Some(crate::linked_runs::texels(self, words)?),
+            _ => None,
         };
         let depths = match &run.recursion {
             Some(recursion) => Some(self.buffer(&word_bytes(&recursion.depths))?),
@@ -3346,6 +3564,9 @@ impl Side for MetalSide {
             }
             if let Some(depths) = depths {
                 encoder.setBuffer_offset_atIndex(Some(self.held(depths)?), 0, 2);
+            }
+            if let Some(sampled) = sampled {
+                encoder.setTexture_atIndex(Some(self.held_texture(sampled)?), 0);
             }
         }
         for table in &tables {
@@ -4151,6 +4372,16 @@ impl Side for MetalSide {
         ))
     }
 
+    fn argument_buffer_length(
+        &mut self,
+        library: Handle,
+        entry: &str,
+        buffer_index: u32,
+    ) -> Answer<u64> {
+        let encoder = self.argument_encoder(library, entry, buffer_index)?;
+        Ok(self.held_encoder(encoder)?.encodedLength() as u64)
+    }
+
     fn argument_encoder_with_arguments(
         &mut self,
         arguments: &[ArgumentDescriptorSpec],
@@ -4193,11 +4424,11 @@ impl Side for MetalSide {
         Ok(EncoderFacts {
             encoded_length: held.encodedLength() as u64,
             alignment: held.alignment() as u64,
-            label: held.label().map(|label| label.to_string()),
+            label: Ok(held.label().map(|label| label.to_string())),
             // The registry ID is each host's own number, so only the **comparison** is portable:
             // the two sides agree that the encoder came from the case's device, never on the
             // number that says so.
-            device_is_the_cases: held.device().registryID() == registry,
+            device_is_the_cases: Ok(held.device().registryID() == registry),
         })
     }
 
@@ -6395,7 +6626,7 @@ impl Side for MetalSide {
         let size = |size: MTLSize| [size.width as u64, size.height as u64, size.depth as u64];
         let sized = map.parameterBufferSizeAndAlign();
         Ok(RateMapFacts {
-            label: map.label().map(|label| label.to_string()),
+            label: Ok(map.label().map(|label| label.to_string())),
             screen_size: size(map.screenSize()),
             physical_granularity: size(map.physicalGranularity()),
             layer_count: map.layerCount() as u64,
@@ -6403,7 +6634,7 @@ impl Side for MetalSide {
             // layer indices Metal's own answers are measured at.
             physical_sizes: layers
                 .iter()
-                .map(|layer| size(unsafe { map.physicalSizeForLayer(*layer as usize) }))
+                .map(|layer| Ok(size(unsafe { map.physicalSizeForLayer(*layer as usize) })))
                 .collect(),
             parameter_size: sized.size as u64,
             parameter_align: sized.align as u64,
@@ -6483,7 +6714,11 @@ impl Side for MetalSide {
         let texture = self.held_texture(texture)?;
         let mut bytes = vec![0; row_pitch as usize * size[1] as usize];
         let region = MTLRegion {
-            origin: MTLOrigin { x: 0, y: 0, z: 0 },
+            origin: MTLOrigin {
+                x: 0,
+                y: 0,
+                z: at.depth_plane as usize,
+            },
             size: MTLSize {
                 width: size[0] as usize,
                 height: size[1] as usize,
@@ -6866,6 +7101,16 @@ impl Side for MetalSide {
         }
         // SAFETY: the count is the case's own, one a device under Metal's validation takes.
         unsafe { descriptor.setMaxVertexAmplificationCount(spec.max_amplification as usize) };
+        descriptor.setRasterizationEnabled(spec.rasterization);
+        descriptor.setSupportIndirectCommandBuffers(spec.indirect_commands);
+        // SAFETY: as above, a sample count the device states it supports.
+        unsafe { descriptor.setRasterSampleCount(spec.samples as usize) };
+        if let Some(format) = spec.depth_format {
+            descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat(format.as_raw() as usize));
+        }
+        if let Some(format) = spec.stencil_format {
+            descriptor.setStencilAttachmentPixelFormat(MTLPixelFormat(format.as_raw() as usize));
+        }
         self.made_mesh_pipeline(&descriptor)
     }
 
@@ -8598,7 +8843,14 @@ impl Side for MetalSide {
                 descriptor.setHeight(height as usize);
             }
             descriptor.setStorageMode(MTLStorageMode::Shared);
-            descriptor.setUsage(MTLTextureUsage::ShaderRead);
+            let mut usage = MTLTextureUsage::ShaderRead;
+            if spec.rendered {
+                usage |= MTLTextureUsage::RenderTarget;
+            }
+            if spec.viewed {
+                usage |= MTLTextureUsage::PixelFormatView;
+            }
+            descriptor.setUsage(usage);
             let descriptor: &MTLTextureDescriptor = &descriptor;
             // SAFETY: the selector was just checked; it takes the descriptor, a live surface laid
             // as read back above and one of its planes, and answers a `+1` texture. The surface
@@ -8781,6 +9033,150 @@ impl Side for MetalSide {
             })?;
         self.textures.push(texture);
         Ok(Handle(self.textures.len() as u32 - 1))
+    }
+
+    fn mapped_texture(
+        &mut self,
+        request: &crate::texture::TextureRequest<'_>,
+        mapped: &[MappedTexels],
+    ) -> Answer<Handle> {
+        // The smallest page Metal offers, so the most regions are whole tiles.
+        const PAGE: MTLSparsePageSize = MTLSparsePageSize::Size16;
+        if request.levels != 1 || request.over.is_some() {
+            return Err(Failure::named(
+                "MappedTexture",
+                "a mapped texture has one level",
+            ));
+        }
+        let descriptor = texture_descriptor(request);
+        descriptor.setStorageMode(MTLStorageMode::Private);
+        // SAFETY: a getter over a type, a format and one sample.
+        let tile = unsafe {
+            (self.device).sparseTileSizeWithTextureType_pixelFormat_sampleCount_sparsePageSize(
+                descriptor.textureType(),
+                descriptor.pixelFormat(),
+                1,
+                PAGE,
+            )
+        };
+        let tile = [tile.width, tile.height, tile.depth].map(|axis| axis as u32);
+        let tile_bytes = self.device.sparseTileSizeInBytesForSparsePageSize(PAGE);
+        if tile.contains(&0) || tile_bytes == 0 {
+            return Err(Failure::named(
+                "TileSize",
+                format!("the device has no tile for format {}", request.format),
+            ));
+        }
+        // Every tile of every slice, and one more a slice for its mip tail.
+        let tiles: u32 = [0, 1, 2]
+            .map(|axis| request.size[axis].div_ceil(tile[axis]))
+            .iter()
+            .product();
+        let heap_descriptor = MTLHeapDescriptor::new();
+        heap_descriptor.setType(MTLHeapType::Sparse);
+        heap_descriptor.setStorageMode(MTLStorageMode::Private);
+        heap_descriptor.setSparsePageSize(PAGE);
+        heap_descriptor.setSize((tiles + 1) as usize * request.slices as usize * tile_bytes);
+        let heap = (self.device.newHeapWithDescriptor(&heap_descriptor))
+            .ok_or_else(|| Failure::named("NewHeapWithDescriptor", "a sparse heap returned nil"))?;
+        let texture = heap.newTextureWithDescriptor(&descriptor).ok_or_else(|| {
+            Failure::named("NewTextureWithDescriptor", "a sparse texture returned nil")
+        })?;
+        let tail = texture.firstMipmapInTail() == 0;
+        // Each mapping's slice, its tiles and the texels it covers.
+        let mut regions = Vec::new();
+        for mapping in mapped {
+            let (slice, origin, size) = match *mapping {
+                MappedTexels::Region {
+                    level: 0,
+                    slice,
+                    origin,
+                    size,
+                } => (slice, origin, size),
+                MappedTexels::MipTail { slice } if tail => (slice, [0; 3], request.size),
+                _ => return Err(Failure::named("MappedTexture", format!("{mapping:?}"))),
+            };
+            let whole = (0..3).all(|axis| {
+                let end = origin[axis] + size[axis];
+                origin[axis].is_multiple_of(tile[axis])
+                    && (end.is_multiple_of(tile[axis]) || end == request.size[axis])
+                    && end <= request.size[axis]
+            });
+            let in_tail = matches!(mapping, MappedTexels::MipTail { .. });
+            if slice >= request.slices || tail != in_tail || !(whole || tail) {
+                return Err(Failure::named(
+                    "TileSize",
+                    format!("{mapping:?} over tiles of {tile:?}"),
+                ));
+            }
+            let in_tiles = match tail {
+                true => tile_region(&TileRect {
+                    origin: [0; 3],
+                    size: [1; 3],
+                }),
+                false => tile_region(&TileRect {
+                    origin: [0, 1, 2].map(|axis| u64::from(origin[axis] / tile[axis])),
+                    size: [0, 1, 2].map(|axis| u64::from(size[axis].div_ceil(tile[axis]))),
+                }),
+            };
+            regions.push((slice, in_tiles, origin, size));
+        }
+        if !regions.is_empty() {
+            let command_buffer = command_buffer_of(&self.queue)?;
+            let encoder = command_buffer
+                .resourceStateCommandEncoder()
+                .ok_or_else(|| {
+                    Failure::named("ResourceStateCommandEncoder", "returned nil".to_owned())
+                })?;
+            for (slice, in_tiles, _, _) in &regions {
+                // SAFETY: the region lies inside the texture's tiles, checked just above, and the
+                // command buffer is waited for below.
+                unsafe {
+                    encoder.updateTextureMapping_mode_region_mipLevel_slice(
+                        &texture,
+                        MTLSparseTextureMappingMode::Map,
+                        *in_tiles,
+                        0,
+                        *slice as usize,
+                    );
+                }
+            }
+            encoder.endEncoding();
+            command_buffer.commit();
+            waited(&command_buffer);
+            let command_buffer = command_buffer_of(&self.queue)?;
+            let blit = blit_encoder(&command_buffer)?;
+            for (slice, _, origin, size) in &regions {
+                let upload = (request.uploads.iter())
+                    .find(|upload| upload.slice == *slice)
+                    .ok_or_else(|| Failure::named("MappedTexture", format!("slice {slice}")))?;
+                let image = upload.row_pitch as usize * request.size[1] as usize;
+                let texel = (upload.row_pitch / upload.size[0]) as usize;
+                let [x, y, z] = origin.map(|axis| axis as usize);
+                let source = self.buffer(upload.bytes)?;
+                let source = Retained::from(self.held(source)?);
+                // SAFETY: the buffer holds the slice's every texel, and the region lies inside
+                // the slice, checked just above.
+                unsafe {
+                    blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                        &source,
+                        z * image + y * upload.row_pitch as usize + x * texel,
+                        upload.row_pitch as usize,
+                        image,
+                        long_size(size.map(u64::from)),
+                        &texture,
+                        *slice as usize,
+                        0,
+                        long_origin(origin.map(u64::from)),
+                    );
+                }
+            }
+            blit.endEncoding();
+            command_buffer.commit();
+            waited(&command_buffer);
+        }
+        self.heaps.push(heap);
+        Ok(keep(&mut self.textures, texture))
     }
 
     fn sparse_texture_facts(&mut self, texture: Handle) -> Answer<SparseTextureFacts> {
@@ -10641,6 +11037,19 @@ impl MetalSide {
                     }
                     blit.endEncoding();
                 }
+                RenderWork::Blit(pass) => {
+                    let blit = blit_encoder(command_buffer)?;
+                    if let Some(fence) = pass.waits {
+                        blit.waitForFence(self.held_fence(fence)?);
+                    }
+                    for step in &pass.steps {
+                        self.encode_blit_step(&blit, step)?;
+                    }
+                    if let Some(fence) = pass.updates {
+                        blit.updateFence(self.held_fence(fence)?);
+                    }
+                    blit.endEncoding();
+                }
                 RenderWork::WaitForEvent(value) => {
                     let event = event.ok_or_else(no_event)?;
                     command_buffer
@@ -10758,6 +11167,10 @@ impl MetalSide {
                         Retained::from(self.held_texture(*texture)?);
                     let mut upload = crate::texture::replacing([0, 0], *size, *row_pitch, bytes);
                     (upload.level, upload.slice) = (at.level, at.slice);
+                    if at.depth_plane > 0 {
+                        upload.origin[2] = at.depth_plane;
+                        upload.image_pitch = *row_pitch * size[1];
+                    }
                     replace(&texture, &upload)?;
                 }
                 RenderWork::SynchronizeTexture(texture) => {
@@ -10960,7 +11373,10 @@ impl MetalSide {
         library: Handle,
         spec: &ComputeStateSpec<'_>,
     ) -> Answer<Retained<MTLComputePipelineDescriptor>> {
-        let function = self.function_of(library, spec.entry)?;
+        let function = match spec.constants {
+            None => self.function_of(library, spec.entry)?,
+            constants => made_function(&*self.held_library(library)?, spec.entry, constants)?,
+        };
         let descriptor = MTLComputePipelineDescriptor::new();
         descriptor.setComputeFunction(Some(&function));
         // Set only where the case states one. `setLabel:nil` on a pipeline descriptor fails an
@@ -11003,6 +11419,7 @@ impl MetalSide {
             private,
             assigned_arrays,
             amplification,
+            linked,
         } = spec;
         let function = |stage: &StageFunction<'_>| {
             let named = stage.library.unwrap_or(library);
@@ -11013,6 +11430,24 @@ impl MetalSide {
         descriptor.setVertexFunction(Some(&*function(vertex)?));
         if let Some(fragment) = fragment {
             descriptor.setFragmentFunction(Some(&*function(fragment)?));
+        }
+        let of_library = |stage: &StageFunction<'_>, linked: &StageLinked<'_>| {
+            let named = stage.library.unwrap_or(library);
+            let functions = (linked.functions.iter())
+                .map(|name| self.function_of(named, name))
+                .collect::<Answer<Vec<_>>>()?;
+            let list = MTLLinkedFunctions::linkedFunctions();
+            list.setFunctions(Some(&NSArray::from_retained_slice(&functions)));
+            Ok(list)
+        };
+        let [of_vertex, of_fragment] = linked;
+        if let Some(linked) = of_vertex {
+            descriptor.setVertexLinkedFunctions(Some(&*of_library(vertex, linked)?));
+            descriptor.setMaxVertexCallStackDepth(linked.depth as usize);
+        }
+        if let (Some(linked), Some(fragment)) = (of_fragment, fragment) {
+            descriptor.setFragmentLinkedFunctions(Some(&*of_library(fragment, linked)?));
+            descriptor.setMaxFragmentCallStackDepth(linked.depth as usize);
         }
         // Set only where the case states one: `setLabel:nil` ends Metal's process, as the
         // compute descriptor's does.
@@ -11095,10 +11530,19 @@ impl MetalSide {
         library: Handle,
         spec: &TilePipelineSpec<'_>,
     ) -> Answer<Retained<MTLTileRenderPipelineDescriptor>> {
-        let function = self.function_of(library, spec.entry)?;
+        let made_of = self.held_library(library)?;
+        let function = made_function(&made_of, spec.entry, spec.constants)?;
         let descriptor = MTLTileRenderPipelineDescriptor::new();
         // SAFETY: the function is of this library, and the descriptor is this call's own.
         unsafe { descriptor.setTileFunction(&function) };
+        if let Some((defining, names)) = spec.linked {
+            let functions = (names.iter())
+                .map(|name| self.function_of(defining, name))
+                .collect::<Answer<Vec<_>>>()?;
+            let linked = MTLLinkedFunctions::linkedFunctions();
+            linked.setFunctions(Some(&NSArray::from_retained_slice(&functions)));
+            descriptor.setLinkedFunctions(Some(&linked));
+        }
         for (at, format) in spec.attachments.iter().enumerate() {
             // SAFETY: `at` is below the eight attachments the descriptor's array holds.
             unsafe {
@@ -11454,21 +11898,6 @@ impl MetalSide {
                 // SAFETY: as the object buffer's.
                 unsafe {
                     encoder.setMeshBuffer_offset_atIndex(
-                        Some(buffer),
-                        *offset as usize,
-                        *index as usize,
-                    )
-                };
-            }
-            MeshStep::FragmentBuffer {
-                buffer,
-                offset,
-                index,
-            } => {
-                let buffer = self.held(*buffer)?;
-                // SAFETY: as the object buffer's.
-                unsafe {
-                    encoder.setFragmentBuffer_offset_atIndex(
                         Some(buffer),
                         *offset as usize,
                         *index as usize,
@@ -12565,6 +12994,40 @@ impl MetalSide {
             RenderStep::DispatchThreadsPerTile(threads) => {
                 self.encode_tile_step(encoder, &TileStep::DispatchThreadsPerTile(*threads))?;
             }
+            RenderStep::TileFunctionTable {
+                state,
+                library,
+                names,
+                index,
+            } => {
+                let state: &ProtocolObject<dyn MTLRenderPipelineState> =
+                    &(self.render_pipelines.get(state.0 as usize))
+                        .ok_or_else(|| {
+                            Failure::named("NoSuchHandle", format!("tile pipeline {}", state.0))
+                        })?
+                        .state;
+                let wanted = MTLVisibleFunctionTableDescriptor::visibleFunctionTableDescriptor();
+                // SAFETY: the count is the case's own few entries.
+                unsafe { wanted.setFunctionCount(names.len()) };
+                let table: Retained<ProtocolObject<dyn MTLVisibleFunctionTable>> = state
+                    .newVisibleFunctionTableWithDescriptor_stage(&wanted, MTLRenderStages::Tile)
+                    .ok_or_else(|| Failure::named("NewVisibleFunctionTable", "returned nil"))?;
+                for (at, name) in names.iter().enumerate() {
+                    let function = self.function_of(*library, name)?;
+                    // SAFETY: the state links the function for its tile stage, the handle is of
+                    // the state that made the table, and `at` is below its count.
+                    unsafe {
+                        let handle = state
+                            .functionHandleWithFunction_stage(&function, MTLRenderStages::Tile);
+                        table.setFunction_atIndex(handle.as_deref(), at);
+                    }
+                }
+                // SAFETY: the encoder keeps the table, whose entries have the type the function
+                // declares at the index.
+                unsafe {
+                    encoder.setTileVisibleFunctionTable_atBufferIndex(Some(&table), *index as usize)
+                };
+            }
             RenderStep::TileThreadgroupMemory {
                 length,
                 offset,
@@ -12578,6 +13041,14 @@ impl MetalSide {
                         *offset as usize,
                         *index as usize,
                     )
+                };
+            }
+            RenderStep::ObjectThreadgroupMemory { length, index } => {
+                // SAFETY: the case keeps the length a multiple of 16 inside the device's threadgroup
+                // memory and the index among an encoder's 31.
+                unsafe {
+                    encoder
+                        .setObjectThreadgroupMemoryLength_atIndex(*length as usize, *index as usize)
                 };
             }
             RenderStep::UseResource { resource, usage } => {
@@ -13482,6 +13953,151 @@ impl MetalSide {
         (updates.map(|(fence, ..)| self.held_fence(fence))).transpose()
     }
 
+    /// One command of a blit encoder.
+    fn encode_blit_step(
+        &self,
+        blit: &ProtocolObject<dyn MTLBlitCommandEncoder>,
+        step: &BlitStep,
+    ) -> Answer<()> {
+        let origin = |place: &TexelPlace| {
+            long_origin([
+                place.origin[0].into(),
+                place.origin[1].into(),
+                place.at.depth_plane.into(),
+            ])
+        };
+        let extent = |size: &[u32; 2]| long_size([size[0].into(), size[1].into(), 1]);
+        // The rows of a copy, inside the buffer that holds them.
+        let rows = |rows: &BufferRows, size: &[u32; 2]| {
+            let buffer = self.held(rows.buffer)?;
+            let length = u64::from(rows.row_pitch) * u64::from(size[1]);
+            range_inside(buffer, rows.offset, length)?;
+            Ok::<_, Failure>((buffer, length as usize))
+        };
+        match step {
+            BlitStep::Across {
+                from,
+                from_place,
+                size,
+                into,
+                into_place,
+            } => {
+                let (from, into) = (self.held_texture(*from)?, self.held_texture(*into)?);
+                // SAFETY: both regions lie in the levels, slices and planes the case made its
+                // textures with.
+                unsafe {
+                    blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                        from,
+                        from_place.at.slice as usize,
+                        from_place.at.level as usize,
+                        origin(from_place),
+                        extent(size),
+                        into,
+                        into_place.at.slice as usize,
+                        into_place.at.level as usize,
+                        origin(into_place),
+                    );
+                }
+            }
+            BlitStep::In {
+                from,
+                size,
+                into,
+                into_place,
+                plane,
+            } => {
+                let (buffer, length) = rows(from, size)?;
+                let into = self.held_texture(*into)?;
+                // SAFETY: the buffer holds the rows, checked just above, and the region lies in the
+                // level, slice and plane the case made the texture with.
+                unsafe {
+                    blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
+                        buffer,
+                        from.offset as usize,
+                        from.row_pitch as usize,
+                        length,
+                        extent(size),
+                        into,
+                        into_place.at.slice as usize,
+                        into_place.at.level as usize,
+                        origin(into_place),
+                        crate::metal_work::option_of(*plane),
+                    );
+                }
+            }
+            BlitStep::Out {
+                from,
+                from_place,
+                size,
+                into,
+                plane,
+            } => {
+                let (buffer, length) = rows(into, size)?;
+                let from = self.held_texture(*from)?;
+                // SAFETY: as for the copy the other way.
+                unsafe {
+                    blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
+                        from,
+                        from_place.at.slice as usize,
+                        from_place.at.level as usize,
+                        origin(from_place),
+                        extent(size),
+                        buffer,
+                        into.offset as usize,
+                        into.row_pitch as usize,
+                        length,
+                        crate::metal_work::option_of(*plane),
+                    );
+                }
+            }
+            BlitStep::Bytes {
+                from,
+                from_offset,
+                into,
+                into_offset,
+                length,
+            } => {
+                let (from, into) = (self.held(*from)?, self.held(*into)?);
+                range_inside(from, *from_offset, *length)?;
+                range_inside(into, *into_offset, *length)?;
+                // SAFETY: each range lies inside its buffer, checked just above.
+                unsafe {
+                    blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        from,
+                        *from_offset as usize,
+                        into,
+                        *into_offset as usize,
+                        *length as usize,
+                    );
+                }
+            }
+            BlitStep::Fill {
+                buffer,
+                offset,
+                length,
+                value,
+            } => {
+                let buffer = self.held(*buffer)?;
+                let range = range_inside(buffer, *offset, *length)?;
+                blit.fillBuffer_range_value(buffer, range, *value);
+            }
+            BlitStep::Mipmaps(texture) => {
+                blit.generateMipmapsForTexture(self.held_texture(*texture)?);
+            }
+            BlitStep::Synchronize(StepResource::Texture(texture)) => {
+                let texture = self.held_texture(*texture)?;
+                blit.synchronizeResource(ProtocolObject::from_ref(texture));
+            }
+            BlitStep::Synchronize(StepResource::Buffer(buffer)) => {
+                blit.synchronizeResource(ProtocolObject::from_ref(self.held(*buffer)?));
+            }
+            BlitStep::Synchronize(StepResource::Commands(_)) => {
+                return Err(Failure::unavailable("synchronizeResource: of commands"));
+            }
+        }
+        Ok(())
+    }
+
     /// Encode one compute dispatch of a program into `command_buffer`.
     fn encode_dispatch(
         &self,
@@ -13598,6 +14214,12 @@ impl MetalSide {
                     let held = self.held_texture(*handle)?;
                     Ok(Retained::from(ProtocolObject::<dyn MTLResource>::from_ref(
                         held,
+                    )))
+                }
+                PassResource::Commands(handle) => {
+                    let held = self.held_commands(*handle)?;
+                    Ok(Retained::from(ProtocolObject::<dyn MTLResource>::from_ref(
+                        &*held,
                     )))
                 }
             }
@@ -13855,6 +14477,44 @@ impl MetalSide {
             ComputeStep::ImageblockSize { width, height } => {
                 encoder.setImageblockWidth_height(*width as usize, *height as usize);
             }
+            ComputeStep::FunctionTable { table, index } => {
+                let table: &Retained<ProtocolObject<dyn MTLVisibleFunctionTable>> =
+                    (self.function_tables.get(table.0 as usize)).ok_or_else(|| {
+                        Failure::named("NoSuchHandle", format!("function table {}", table.0))
+                    })?;
+                // SAFETY: the table is the bound pipeline's own, and the index is one the kernel
+                // declares a table at.
+                unsafe {
+                    encoder.setVisibleFunctionTable_atBufferIndex(Some(table), *index as usize);
+                }
+            }
+            ComputeStep::AccelerationStructure { structure, index } => {
+                let held = (self.accelerations.get(structure.0 as usize)).ok_or_else(|| {
+                    let of = format!("acceleration structure {}", structure.0);
+                    Failure::named("NoSuchHandle", of)
+                })?;
+                // SAFETY: the kernel declares an acceleration structure of this kind at the index,
+                // and the side holds each structure past the command buffer's end.
+                unsafe {
+                    encoder.setAccelerationStructure_atBufferIndex(Some(&held[0]), *index as usize);
+                }
+                for named in &held[1..] {
+                    encoder.useResource_usage(
+                        ProtocolObject::from_ref(&**named),
+                        MTLResourceUsage::Read,
+                    );
+                }
+            }
+            ComputeStep::IntersectionTable { table, index } => {
+                let held = (self.intersection_tables.get(table.0 as usize)).ok_or_else(|| {
+                    Failure::named("NoSuchHandle", format!("intersection table {}", table.0))
+                })?;
+                // SAFETY: the table is the bound pipeline's own, and the index is one the kernel
+                // declares a table at.
+                unsafe {
+                    encoder.setIntersectionFunctionTable_atBufferIndex(Some(held), *index as usize);
+                }
+            }
             ComputeStep::UseResource {
                 resource: one,
                 usage,
@@ -13877,6 +14537,19 @@ impl MetalSide {
                         MTLResourceUsage(*usage as usize),
                     );
                 }
+            }
+            ComputeStep::WaitForFence { fence } => encoder.waitForFence(self.held_fence(*fence)?),
+            ComputeStep::UpdateFence { fence } => encoder.updateFence(self.held_fence(*fence)?),
+            ComputeStep::ExecuteCommands {
+                commands,
+                first,
+                count,
+            } => {
+                let icb = self.held_commands(*commands)?;
+                let range = commands_range(&icb, *first, *count, "the buffer")?;
+                // SAFETY: the range lies in the buffer's commands, checked just above, and the case
+                // makes what they reach resident (`Residency`).
+                unsafe { encoder.executeCommandsInBuffer_withRange(&icb, range) };
             }
             ComputeStep::UseHeap { heap } => {
                 let held = self.held_heap(*heap)?;
@@ -13929,6 +14602,26 @@ impl MetalSide {
             }
             ComputeStep::DispatchThreads { grid, threads } => {
                 encoder.dispatchThreads_threadsPerThreadgroup(size(*grid), size(*threads));
+            }
+            ComputeStep::ExecuteCommandsOfRange {
+                commands,
+                range,
+                offset,
+            } => {
+                let icb = self.held_commands(*commands)?;
+                let range: Retained<ProtocolObject<dyn MTLBuffer>> =
+                    Retained::from(self.held(*range)?);
+                range_inside(&range, *offset, 8)?;
+                // SAFETY: the buffer holds the range's two 32-bit words at that offset, checked just
+                // above, which name commands of the buffer, and the case makes resident every buffer
+                // their kernels reach.
+                unsafe {
+                    encoder.executeCommandsInBuffer_indirectBuffer_indirectBufferOffset(
+                        &icb,
+                        &range,
+                        *offset as usize,
+                    );
+                }
             }
         }
         Ok(())
@@ -15163,16 +15856,18 @@ fn metal_step(
             if let Some(label) = set {
                 archive.setLabel(Some(&NSString::from_str(label)));
             }
-            Ok(Observation::Label(
-                archive.label().map(|label| label.to_string()),
-            ))
+            Ok(Observation::Label(Ok(archive
+                .label()
+                .map(|label| label.to_string()))))
         }
         Step::ArchiveDevice { archive } => {
             let Some(Some(archive)) = held.archives.get(archive) else {
                 return Ok(Observation::refused_for(step));
             };
             let archive: &Retained<ProtocolObject<dyn MTLBinaryArchive>> = archive;
-            Ok(Observation::Flag(archive.device().registryID() == registry))
+            Ok(Observation::Flag(Ok(
+                archive.device().registryID() == registry
+            )))
         }
         Step::Add { archive, what } => {
             let Some(Some(archive)) = held.archives.get(archive).cloned() else {
@@ -15374,16 +16069,18 @@ fn metal_step(
             if let Some(label) = set {
                 dynamic.setLabel(Some(&NSString::from_str(label)));
             }
-            Ok(Observation::Label(
-                dynamic.label().map(|label| label.to_string()),
-            ))
+            Ok(Observation::Label(Ok(dynamic
+                .label()
+                .map(|label| label.to_string()))))
         }
         Step::DynamicDevice { dynamic } => {
             let Some(Some(dynamic)) = held.dynamics.get(dynamic) else {
                 return Ok(Observation::refused_for(step));
             };
             let dynamic: &Retained<ProtocolObject<dyn MTLDynamicLibrary>> = dynamic;
-            Ok(Observation::Flag(dynamic.device().registryID() == registry))
+            Ok(Observation::Flag(Ok(
+                dynamic.device().registryID() == registry
+            )))
         }
         Step::SerializeDynamic { dynamic, to } => {
             let Some(Some(dynamic)) = held.dynamics.get(dynamic) else {

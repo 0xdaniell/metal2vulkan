@@ -130,6 +130,10 @@ mod serde_round_trips {
         round_trip(&LoweringInputs {
             vertex_fetch: Some(VertexFetchProjection { attributes }),
             storage_images: BTreeMap::new(),
+            storage_swizzles: BTreeMap::from([(
+                slot(Stage::Kernel, SlotClass::Texture, 2),
+                metal::TextureSwizzleChannels::DEFAULT,
+            )]),
             emulated_simdgroups: true,
             stage_input: Some({
                 let mut d = StageInputDescriptor::new();
@@ -275,6 +279,7 @@ mod serde_round_trips {
             uniform_constant_buffers: true,
             storage_constant_buffers: BTreeSet::from([slot(Stage::Kernel, SlotClass::Buffer, 3)]),
             arrayed_fetches: BTreeSet::from([1]),
+            volume_fetches: BTreeSet::from([2]),
             chroma_pairs: BTreeSet::from([slot(Stage::Fragment, SlotClass::Texture, 2)]),
             chroma_handles: true,
             two_plane_slots: BTreeSet::from([slot(Stage::Fragment, SlotClass::Texture, 3)]),
@@ -378,6 +383,7 @@ mod serde_round_trips {
             rasterization_samples: vk::SampleCountFlags::COUNT_4,
             alpha_to_coverage: true,
             alpha_to_one: false,
+            rotated_blend_color: true,
             rasterizer_discard: false,
             dynamic_states: vec![vk::DynamicState::VIEWPORT],
             max_vertex_amplification_count: 2,

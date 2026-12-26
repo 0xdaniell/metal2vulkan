@@ -32,13 +32,15 @@
 //!    recursive call passes the parameter on unchanged and the argument is defined outside every
 //!    copy, so devirtualization reads a table the root passes as the root's; or a constant every
 //!    call that reaches it passes, so a function pointer passed as a value is that function's
-//!    constant address, which devirtualization calls through the function's enter marker. The
+//!    constant address, which devirtualization calls through the function's enter marker. A
+//!    function pointer or table that differs between activations is passed as its word
+//!    ([`Passing`]). The
 //!    root call now calls the region's *root* marker. Inlining and devirtualization run over the
 //!    copies, and a root they reach there (a call into another component) gets its own region,
 //!    until no root is new.
 //! 3. **Assembly** ([`Recursion::assemble`]). Each region becomes a machine over a stack of `N`
 //!    frames, `[N x {i32, slots...}]` (`N` at least 1), and a depth, both allocated in the entry
-//!    block:
+//!    block, or over a stack and a depth for each member (*A stack for each member* below):
 //!    - The root stores depth 0 and branches to the head of the member it calls (a dispatch: a
 //!      switch on the word over the heads); its activation is frame 0's. A head's parameter
 //!      markers become PHIs.
@@ -77,14 +79,30 @@
 //! 16-byte frame. Metal's backend keeps less in some frames than AIR keeps across the call, so a
 //! component of unequal frames reaches further than Metal's, never less, on the shapes measured.
 //!
+//! **A stack for each member.** The frames of one stack hold any member's slots, so members of unequal
+//! frames make it many times Metal's: a word beside 64 of them at `k` 4 is 72 frames of 268 bytes,
+//! where Metal reserves 1152 bytes. Where they are smaller together, each member has a stack of its
+//! own frames instead, of `min(N, ceil(k H / f))` of them, `f` its reserved frame and `H` what `L`
+//! would be with every member's frame as large as the largest (Metal reserves as much, 544 bytes and
+//! not 288, for such a pair entered at the small one alone): its activations are no more than `N`,
+//! and Metal's stack holds no more of them than that. The machine then differs in this:
+//!
+//! - The root stores depth 0 for the member it calls and all ones, no activation, for the others, and
+//!   in that member's frame 0 a number no call site has.
+//! - A call asks for room on its callee's stack, one through a table on that of the member the word
+//!   names. A member's slots are in the current frame of its own stack.
+//! - A return leaves its member's frame before its return type's block, whose switch takes the
+//!   call site's number from a PHI: the root's number leads out.
+//!
 //! **Creation.** Metal refuses a pipeline whose reserved stack, `k L`, passes [`CALL_STACK_BYTES`]
 //! ("Compute pipeline exceeds available stack space"): the refusal is
 //! `LimitExceeded(CallStackBytes)`, also for linked functions that do not recurse. The stacks are
-//! the thread's Function storage, allocas like its others: selection holds the entry's private
-//! memory to what the device holds correctly (`ProfileFields::function_storage`, or for a vertex or
-//! fragment function Metal's 192 KiB, noted), and refuses a recursion past it as
-//! `Unsupported{Recursion}` needing more, since past it a driver can answer wrongly or hang with no
-//! error.
+//! allocas of the thread, like its others: past the 16 KiB of Function storage every device holds, a
+//! kernel's are in the runtime's memory (`memory::plan`, in the translator). Selection holds the
+//! Function storage of any other function to what the device holds correctly
+//! (`ProfileFields::function_storage`, or for a vertex or fragment function Metal's 192 KiB, noted),
+//! and refuses a recursion past it as `Unsupported{Recursion}` needing more, since past it a driver
+//! can answer wrongly or hang with no error.
 //!
 //! # Shared functions
 //!
@@ -121,18 +139,17 @@ use crate::ir::{IntPredicate, ModuleParts, Type, TypeId, TypeLayouts, Value};
 use super::CallStack;
 use crate::graph::{Cfg, DomTree, Graph, Sccs};
 
-use super::devirt::{constant_target, declare, FunctionWords};
+use super::devirt::{constant_target, declare, is_fn_ptr, FunctionWords};
 use super::draft::{int, Draft};
 use super::inline;
 use super::link::{Candidate, Stubs};
 use super::rewrite::{filled, hold, invariant, retarget, scoped};
 
-/// The frames of a stack at `maxCallStackDepth` `k`, the activations it holds: Metal's stack, `k`
-/// times the pipeline's linked frames `linked`, holds that many of the component's `smallest`
-/// reserved frame, and at least `k` (see the module docs).
-pub(super) fn frames(k: u32, linked: u64, smallest: u64) -> u64 {
+/// The frames of a stack at `maxCallStackDepth` `k`, the activations it holds: `k` times `linked`
+/// bytes hold that many of the reserved frame `own`, and at least `k` (see the module docs).
+fn frames(k: u32, linked: u64, own: u64) -> u64 {
     let k = u64::from(k.max(1));
-    k.saturating_mul(linked).div_ceil(smallest.max(1)).max(k)
+    k.saturating_mul(linked).div_ceil(own.max(1)).max(k)
 }
 
 /// Metal's stack at `maxCallStackDepth` `k` for the linked frames `linked`, refused past
@@ -163,6 +180,23 @@ pub(super) struct Recursion {
     groups: BTreeMap<FuncId, FuncId>,
     /// Each member, with its enter marker (`devirt::Cx::enters`).
     enters: BTreeMap<FuncId, FuncId>,
+    passing: Passing,
+}
+
+/// How a function pointer or a function table that differs between a recursion's activations is
+/// passed (`devirt::Cx::passing`): devirtualization reads such a parameter of a copy as the word it
+/// is carried as (a function's `i32`, a table's `i64` resource ID), a marker of that type in place
+/// of the pointer's, and reads what each call passes for it as a word too, which assembly hands on.
+#[derive(Debug, Default)]
+pub(super) struct Passing {
+    /// Each parameter marker whose type a function pointer or a table has, with the marker of its
+    /// word.
+    pub words: BTreeMap<FuncId, FuncId>,
+    /// Each word marker's member and parameter.
+    pub params: BTreeMap<FuncId, (FuncId, u32)>,
+    /// Each marker that calls a member with arguments: the members it may call, and the position
+    /// of the first argument it passes them.
+    pub calls: BTreeMap<FuncId, (Vec<FuncId>, usize)>,
 }
 
 /// One recursive part of the call graph.
@@ -220,11 +254,13 @@ enum Marker {
     Root { region: usize },
     /// The head of `member`'s copy in a region.
     Head { region: usize, member: FuncId },
-    /// Parameter `index` of `member`'s copy in a region, not taken from the root.
+    /// Parameter `index` of `member`'s copy in a region, not taken from the root: the word it is
+    /// carried as, where `word` ([`Passing`]).
     Param {
         region: usize,
         member: FuncId,
         index: u32,
+        word: bool,
     },
     /// A return of `member`'s copy in a region, with its value when it has one.
     Ret { region: usize, member: FuncId },
@@ -351,8 +387,8 @@ impl Named {
         }
     }
 
-    /// Read the constants named since the last read, with their elements and operands: each
-    /// function one holds the address of joins `funcs`.
+    /// Read the constants named since the last read, with their elements and operands and what the
+    /// constant globals they address hold: each function one holds the address of joins `funcs`.
     fn read(&mut self, parts: &ModuleParts, stubs: &Stubs, m: &mut Meter) -> Result<(), Error> {
         while let Some(c) = self.work.pop() {
             m.tick(1)?;
@@ -361,6 +397,12 @@ impl Named {
             };
             if let Const::FuncAddr(f) = k.value {
                 self.funcs.push(stubs.target(f));
+            }
+            if let Const::GlobalAddr(g) = k.value {
+                let held = (parts.globals.get(g)).filter(|g| g.constant);
+                if let Some(init) = held.and_then(|g| g.init) {
+                    self.name(init);
+                }
             }
             k.value.children().iter().for_each(|&c| self.name(c));
         }
@@ -623,6 +665,7 @@ fn prepare_in(
         regions: Vec::new(),
         groups: BTreeMap::new(),
         enters: BTreeMap::new(),
+        passing: Passing::default(),
     };
     // The markers: an enter marker per member, a dispatch marker per component and type a table
     // can hold.
@@ -632,6 +675,7 @@ fn prepare_in(
             let ty = fn_ty(parts, member)?;
             let marker = declare(parts, (b"recursion enter", ty), m)?;
             r.markers.insert(marker, Marker::Enter { comp: c, member });
+            r.passing.calls.insert(marker, (vec![member], 0));
             enter.insert(member, marker);
         }
         for (&ty, words) in &comp.words {
@@ -643,6 +687,8 @@ fn prepare_in(
             let dty = parts.types.function(ret, &with_word, m)?;
             let marker = declare(parts, (b"recursion dispatch", dty), m)?;
             r.markers.insert(marker, Marker::Dispatch { comp: c, ty });
+            let called = words.iter().map(|w| w.1).collect();
+            r.passing.calls.insert(marker, (called, 1));
             for &(_, member) in words {
                 r.groups.insert(member, marker);
             }
@@ -650,7 +696,7 @@ fn prepare_in(
         hold(
             m,
             held,
-            comp.members.len() * std::mem::size_of::<(FuncId, FuncId, Marker)>() * 3,
+            comp.members.len() * std::mem::size_of::<(FuncId, FuncId, Marker)>() * 6,
         )?;
     }
     // Every direct call to a member, and every call through its constant address, calls its
@@ -1036,11 +1082,13 @@ impl Recursion {
             regions: Vec::new(),
             groups: BTreeMap::new(),
             enters: BTreeMap::new(),
+            passing: Passing::default(),
         };
         let mut enter = BTreeMap::new();
         for &member in &members {
             let marker = declare(parts, (b"shared enter", fn_ty(parts, member)?), m)?;
             r.markers.insert(marker, Marker::Enter { comp: 0, member });
+            r.passing.calls.insert(marker, (vec![member], 0));
             enter.insert(member, marker);
         }
         // The entry: the call of its own body, then the return.
@@ -1108,6 +1156,11 @@ impl Recursion {
     /// The enter marker devirtualization calls for a call through a member's constant address.
     pub fn enters(&self) -> &BTreeMap<FuncId, FuncId> {
         &self.enters
+    }
+
+    /// How a function pointer or a table that differs between activations is passed.
+    pub fn passing(&self) -> &Passing {
+        &self.passing
     }
 
     /// The entry's call stack once a region has one: the `maxCallStackDepth` the stacks are
@@ -1236,6 +1289,9 @@ impl Recursion {
             let ty = fn_ty(parts, marker)?;
             let root = declare(parts, (b"recursion root", ty), m)?;
             self.markers.insert(root, Marker::Root { region });
+            if let Some(called) = self.passing.calls.get(&marker).cloned() {
+                self.passing.calls.insert(root, called);
+            }
             let args: Vec<Value> = match out.insts.get(i).map(|i| &i.kind) {
                 Some(InstKind::Call(call)) => match kind {
                     Marker::Dispatch { .. } => call.args.iter().skip(1).copied().collect(),
@@ -1384,6 +1440,12 @@ impl Recursion {
         let ret_marker = declare(parts, (b"recursion return", ret_ty), m)?;
         self.markers
             .insert(ret_marker, Marker::Ret { region, member });
+        let i32t = parts.types.intern(Type::Int(32), m)?;
+        let i64t = parts.types.intern(Type::Int(64), m)?;
+        let words = [
+            (AddrSpace::Thread, parts.types.function(i32t, &[], m)?),
+            (AddrSpace::Device, parts.types.function(i64t, &[], m)?),
+        ];
         // The value of each parameter that holds one in every activation.
         let mut given = Vec::with_capacity(params.len());
         for (j, &pty) in params.iter().enumerate() {
@@ -1414,14 +1476,23 @@ impl Recursion {
                 None => {
                     let pty_fn = parts.types.function(pty, &[], m)?;
                     let marker = declare(parts, (b"recursion parameter", pty_fn), m)?;
-                    self.markers.insert(
-                        marker,
-                        Marker::Param {
-                            region,
-                            member,
-                            index,
-                        },
-                    );
+                    let param = |word| Marker::Param {
+                        region,
+                        member,
+                        index,
+                        word,
+                    };
+                    self.markers.insert(marker, param(false));
+                    let word = match parts.types.get(pty) {
+                        Some(Type::Ptr { space }) => words.iter().find(|(s, _)| s == space),
+                        _ => None,
+                    };
+                    if let Some(&(_, ty)) = word {
+                        let word = declare(parts, (b"recursion parameter word", ty), m)?;
+                        self.markers.insert(word, param(true));
+                        self.passing.words.insert(marker, word);
+                        self.passing.params.insert(word, (member, index));
+                    }
                     let v = out.push_inst(
                         Inst {
                             ty: pty,
@@ -1516,26 +1587,57 @@ impl Recursion {
     }
 }
 
-/// What assembly keeps of one region: its frame and the places its copies' markers name.
-struct Machine {
-    /// The activations its stack holds ([`frames`]), at least 1.
+/// A region's stack: of one member's activations, or of every one's.
+#[derive(Clone)]
+struct Stack {
+    /// The activations it holds ([`frames`]), at least 1.
     frames: u64,
-    /// The frame's fields after the call site's number: the copies' allocas and stored values.
+    /// The frame's fields after the call site's number: the copy's allocas and stored values.
     fields: Vec<TypeId>,
+    /// `[frames x {i32, fields...}]`.
+    ty: TypeId,
+}
+
+/// What assembly keeps of one region: its stacks and the places its copies' markers name.
+struct Machine {
+    /// Its stacks: one, or each member's.
+    stacks: Vec<Stack>,
+    /// The position of each member's stack where each has one.
+    of: BTreeMap<FuncId, usize>,
     /// The fields of each type, which shared functions take for their values: a frame holds one
     /// function's at a time.
     shared: BTreeMap<TypeId, Vec<u32>>,
     /// The variables of shared functions, which have one activation at a time: their allocas and
     /// the pointers they store.
     cells: Vec<TypeId>,
-    /// `[frames x {i32, fields...}]`.
-    stack_ty: TypeId,
     /// Each member's head block.
     heads: BTreeMap<FuncId, BlockId>,
     /// Each parameter marker call, by member and position.
     params: BTreeMap<(FuncId, u32), InstId>,
     /// The recursive call sites, numbered by position.
     calls: Vec<InstId>,
+}
+
+impl Machine {
+    /// The position of `member`'s stack.
+    fn stack_of(&self, member: FuncId) -> usize {
+        self.of.get(&member).copied().unwrap_or(0)
+    }
+
+    fn stack(&mut self, at: usize) -> Result<&mut Stack, Error> {
+        (self.stacks.get_mut(at)).ok_or_else(|| invariant("a member without a stack"))
+    }
+
+    /// The fields of the frames of `member`'s stack.
+    fn fields(&mut self, member: FuncId) -> Result<&mut Vec<TypeId>, Error> {
+        let at = self.stack_of(member);
+        Ok(&mut self.stack(at)?.fields)
+    }
+
+    /// The number by which a member with a stack of its own returns to the root: no call site's.
+    fn root_number(&self) -> u64 {
+        self.calls.len() as u64
+    }
 }
 
 /// How a copy's value is reached at a use.
@@ -1559,6 +1661,7 @@ struct Words {
     void: TypeId,
     i1: TypeId,
     i32: TypeId,
+    i64: TypeId,
     ptr: TypeId,
     zero: Value,
     one: Value,
@@ -1569,6 +1672,7 @@ impl Words {
         let void = parts.types.intern(Type::Void, m)?;
         let i1 = parts.types.intern(Type::Int(1), m)?;
         let i32 = parts.types.intern(Type::Int(32), m)?;
+        let i64 = parts.types.intern(Type::Int(64), m)?;
         let ptr = parts.types.intern(
             Type::Ptr {
                 space: AddrSpace::Thread,
@@ -1581,6 +1685,7 @@ impl Words {
             void,
             i1,
             i32,
+            i64,
             ptr,
             zero,
             one,
@@ -1600,11 +1705,11 @@ fn zero_of(parts: &mut ModuleParts, ty: TypeId, m: &mut Meter) -> Result<Value, 
     Ok(Value::Const(c))
 }
 
-/// The bytes of a frame of a call site's number (an `i32`) and the slots `slots`, packed as
-/// Metal's frame is: the largest alignment first, so that only the end is padded, to the largest
-/// alignment. A `[3 x [2 x <4 x i32>]]` array kept beside a word is 112 bytes, as Metal reserves
-/// it, where a struct of the slots in their order is 128.
-fn frame_bytes(parts: &ModuleParts, slots: &[TypeId], m: &mut Meter) -> Result<u64, Error> {
+/// The bytes of a frame of a call site's number (an `i32`) and the slots `slots`: as the frame's
+/// struct lays them out, in their order, and packed as Metal's frame is, the largest alignment
+/// first, so that only the end is padded, to the largest alignment. A `[3 x [2 x <4 x i32>]]` array
+/// kept beside a word is 112 bytes packed, as Metal reserves it, and 128 in order.
+fn frame_bytes(parts: &ModuleParts, slots: &[TypeId], m: &mut Meter) -> Result<(u64, u64), Error> {
     let before = m.ledger();
     let layouts = TypeLayouts::new(&parts.data_layout, &parts.types, m);
     let bytes = layouts.and_then(|l| {
@@ -1619,13 +1724,17 @@ fn frame_bytes(parts: &ModuleParts, slots: &[TypeId], m: &mut Meter) -> Result<u
                 .ok_or_else(|| invariant("a frame slot without a size"))?;
             fields.push((a.max(1), size));
         }
+        let end = |fields: &[(u64, u64)]| {
+            let (mut end, mut align) = (0u64, 1u64);
+            for &(a, size) in fields {
+                end = end.div_ceil(a).saturating_mul(a).saturating_add(size);
+                align = align.max(a);
+            }
+            end.div_ceil(align).saturating_mul(align)
+        };
+        let ordered = end(&fields);
         fields.sort_by_key(|f| std::cmp::Reverse(f.0));
-        let (mut end, mut align) = (0u64, 1u64);
-        for (a, size) in fields {
-            end = end.div_ceil(a).saturating_mul(a).saturating_add(size);
-            align = align.max(a);
-        }
-        Ok(end.div_ceil(align).saturating_mul(align))
+        Ok((ordered, end(&fields)))
     });
     let spent = usize::try_from(m.ledger().saturating_sub(before)).unwrap_or(usize::MAX);
     m.release(spent);
@@ -1639,20 +1748,64 @@ impl Recursion {
         &self,
         body: Body,
         parts: &mut ModuleParts,
+        functions: (&Stubs, &FunctionWords),
         m: &mut Meter,
     ) -> Result<Body, Error> {
         if self.regions.is_empty() {
             return Ok(body);
         }
-        let out = scoped(m, |m, held| self.assemble_in(&body, parts, m, held));
+        let out = scoped(m, |m, held| {
+            self.assemble_in(&body, parts, functions, m, held)
+        });
         body.release(m);
         out
+    }
+
+    /// Give the stacks of `mc` their frames, `own` the members' reserved frames and `linked` the
+    /// pipeline's linked frames: each member its own stack where those are smaller together than one of
+    /// frames that hold any member's fields, and that one otherwise. Returns how far each member's
+    /// fields go up in it.
+    fn stacks(
+        &self,
+        parts: &ModuleParts,
+        mc: &mut Machine,
+        own: &[u64],
+        linked: u64,
+        m: &mut Meter,
+    ) -> Result<BTreeMap<FuncId, u32>, Error> {
+        let smallest = own.iter().copied().min().unwrap_or(0);
+        let largest = own.iter().copied().max().unwrap_or(0);
+        // What Metal reserves with every member's frame as large as the largest.
+        let most = (own.iter()).fold(linked, |sum, &b| sum.saturating_add(largest - b));
+        let every = frames(self.k, linked, smallest);
+        let (mut apart, mut fields) = (0u64, Vec::new());
+        let mut shifts = BTreeMap::new();
+        for ((&member, &at), &own) in mc.of.iter().zip(own) {
+            let stack = (mc.stacks.get_mut(at)).ok_or_else(|| invariant("a member's stack"))?;
+            stack.frames = frames(self.k, most, own).min(every);
+            let (bytes, _) = frame_bytes(parts, &stack.fields, m)?;
+            apart = apart.saturating_add(stack.frames.saturating_mul(bytes));
+            shifts.insert(member, position(&fields).map_or(0, |last| last + 1));
+            fields.extend(stack.fields.iter().copied());
+        }
+        let (bytes, _) = frame_bytes(parts, &fields, m)?;
+        if apart < every.saturating_mul(bytes) {
+            return Ok(BTreeMap::new());
+        }
+        mc.of.clear();
+        mc.stacks = vec![Stack {
+            frames: every,
+            fields,
+            ty: TypeId::new(0),
+        }];
+        Ok(shifts)
     }
 
     fn assemble_in(
         &self,
         body: &Body,
         parts: &mut ModuleParts,
+        functions: (&Stubs, &FunctionWords),
         m: &mut Meter,
         held: &mut usize,
     ) -> Result<Body, Error> {
@@ -1672,13 +1825,22 @@ impl Recursion {
         };
         // The places each region's markers name.
         let mut machines: Vec<Machine> = Vec::with_capacity(self.regions.len());
-        for _ in &self.regions {
-            machines.push(Machine {
+        for region in &self.regions {
+            let comp = (self.comps.get(region.comp)).ok_or_else(|| invariant("component"))?;
+            let of: BTreeMap<FuncId, usize> = match comp.shares {
+                Some(_) => BTreeMap::new(),
+                None => comp.members.iter().copied().zip(0..).collect(),
+            };
+            let stack = Stack {
                 frames: 0,
                 fields: Vec::new(),
+                ty: TypeId::new(0),
+            };
+            machines.push(Machine {
+                stacks: vec![stack; of.len().max(1)],
+                of,
                 shared: BTreeMap::new(),
                 cells: Vec::new(),
-                stack_ty: TypeId::new(0),
                 heads: BTreeMap::new(),
                 params: BTreeMap::new(),
                 calls: Vec::new(),
@@ -1700,6 +1862,7 @@ impl Recursion {
                         region,
                         member,
                         index,
+                        ..
                     }) => {
                         if let Some(mc) = machines.get_mut(region) {
                             mc.params.insert((member, index), i);
@@ -1719,7 +1882,7 @@ impl Recursion {
                 }
             }
         }
-        // How each copy's values are reached, and each region's frame.
+        // How each copy's values are reached, and its frame.
         let mut reach: BTreeMap<InstId, Reach> = BTreeMap::new();
         let mut copies: BTreeMap<(usize, FuncId), Vec<BlockId>> = BTreeMap::new();
         for (b, o) in owner.iter().enumerate() {
@@ -1735,10 +1898,10 @@ impl Recursion {
             let mc = machines
                 .get_mut(region)
                 .ok_or_else(|| invariant("region"))?;
-            let start = mc.fields.len();
+            let start = mc.fields(member)?.len();
             self.analyze(body, parts, blocks, mc, &mut reach, &island, m, held)?;
-            let slots = mc.fields.get(start..).ok_or_else(|| invariant("fields"))?;
-            let bytes = reserved(frame_bytes(parts, slots, m)?);
+            let slots = (mc.fields(member)?.get(start..)).ok_or_else(|| invariant("fields"))?;
+            let bytes = reserved(frame_bytes(parts, slots, m)?.1);
             let r = own.entry(member).or_default();
             *r = (*r).max(bytes);
         }
@@ -1748,38 +1911,50 @@ impl Recursion {
             metal_stack(self.k, linked)?;
         }
         let w = Words::new(parts, m)?;
+        // Of each region, how far a member's fields go up in the frame of a stack it shares.
+        let mut shifts: Vec<BTreeMap<FuncId, u32>> = Vec::with_capacity(machines.len());
         for (mc, region) in machines.iter_mut().zip(&self.regions) {
-            let mut fields = Vec::with_capacity(mc.fields.len() + 1);
-            fields.push(w.i32);
-            fields.extend(mc.fields.iter().copied());
-            let frame = parts.types.intern(
-                Type::Struct {
-                    fields: fields.into_boxed_slice(),
-                    packed: false,
-                    name: None,
-                },
-                m,
-            )?;
             let comp = (self.comps.get(region.comp)).ok_or_else(|| invariant("component"))?;
-            let smallest = comp
-                .members
-                .iter()
-                .filter_map(|f| own.get(f).copied())
-                .min()
-                .ok_or_else(|| invariant("a component without a copy"))?;
-            mc.frames = match comp.shares {
-                Some((_, deep)) => deep,
-                None => frames(self.k, linked, smallest),
+            let own_of = |f: &FuncId| {
+                (own.get(f).copied()).ok_or_else(|| invariant("a component without a copy"))
             };
-            mc.stack_ty = parts.types.intern(
-                Type::Array {
+            shifts.push(match comp.shares {
+                Some((_, deep)) => {
+                    mc.stack(0)?.frames = deep;
+                    BTreeMap::new()
+                }
+                None => {
+                    let own: Result<Vec<u64>, Error> = comp.members.iter().map(own_of).collect();
+                    self.stacks(parts, mc, &own?, linked, m)?
+                }
+            });
+            for stack in &mut mc.stacks {
+                let mut fields = Vec::with_capacity(stack.fields.len() + 1);
+                fields.push(w.i32);
+                fields.extend(stack.fields.iter().copied());
+                let frame = parts.types.intern(
+                    Type::Struct {
+                        fields: fields.into_boxed_slice(),
+                        packed: false,
+                        name: None,
+                    },
+                    m,
+                )?;
+                let array = Type::Array {
                     elem: frame,
-                    len: mc.frames,
-                },
-                m,
-            )?;
+                    len: stack.frames,
+                };
+                stack.ty = parts.types.intern(array, m)?;
+            }
         }
-        self.emit(body, parts, &machines, &reach, &owner, &w, m, held)
+        for (x, reach) in &mut reach {
+            let shift = island(*x).and_then(|(r, member)| shifts.get(r)?.get(&member));
+            if let (Some(shift), Reach::Slot(f) | Reach::Alloca(f)) = (shift, reach) {
+                *f += shift;
+            }
+        }
+        let given = (machines.as_slice(), &reach, owner.as_slice(), &w, functions);
+        self.emit(body, parts, given, m, held)
     }
 }
 
@@ -1877,8 +2052,9 @@ impl Recursion {
                             mc.cells.push(field);
                             Reach::Var(position(&mc.cells)?)
                         } else {
-                            mc.fields.push(field);
-                            Reach::Alloca(position(&mc.fields)? + 1)
+                            let fields = mc.fields(copy.1)?;
+                            fields.push(field);
+                            Reach::Alloca(position(fields)? + 1)
                         },
                     );
                     continue;
@@ -2060,8 +2236,9 @@ impl Recursion {
                 continue;
             }
             let field = |mc: &mut Machine| {
-                mc.fields.push(ty);
-                position(&mc.fields).map(|n| n + 1)
+                let fields = mc.fields(copy.1)?;
+                fields.push(ty);
+                position(fields).map(|n| n + 1)
             };
             if !shares {
                 let f = field(mc)?;
@@ -2113,18 +2290,47 @@ struct Rets {
     /// Every return of the type branches here; its PHI (for a non-`void` type) is the value.
     ret: BlockId,
     value: Option<Value>,
-    /// At depth above 0: the call site's continuation, by its number.
+    /// Of several members: the PHI of the number of the call each return is of.
+    number: Option<Value>,
+    /// The block that leads to each call site's continuation, by its number: one stack's at depth
+    /// above 0.
     pop: BlockId,
     /// The pop's switch, whose cases are filled last, or of a shared function the number it
     /// returns by: none of the entry's own body, which its root alone calls.
     switch: Option<u32>,
-    /// At depth 0: the root's continuation, filled last. None of a shared function, whose every
-    /// caller is in the machine.
+    /// At depth 0, or by the root's number of several members: the root's continuation, filled last.
+    /// None of a shared function, whose every caller is in the machine.
     exit: Option<BlockId>,
 }
 
 /// Which [`Rets`] a return takes: its region's, of its type, and a shared function's own.
 type RetsOf = (usize, TypeId, Option<FuncId>);
+
+/// The variables of one of a region's stacks.
+#[derive(Clone, Copy)]
+struct At {
+    /// The last frame an activation is on: of several members' stacks, all ones for none.
+    depth: Value,
+    stack: Value,
+}
+
+/// What assembly read of the body: each region's machine, how each copy's values are reached, the
+/// copy each block is in, the constants it emits with, and the functions' words.
+type Given<'a> = (
+    &'a [Machine],
+    &'a BTreeMap<InstId, Reach>,
+    &'a [Option<(usize, FuncId)>],
+    &'a Words,
+    (&'a Stubs, &'a FunctionWords),
+);
+
+/// An argument of a call of a member: its value, and the word it is carried as where a member the
+/// call may enter takes its word.
+#[derive(Clone, Copy)]
+struct Arg {
+    value: Value,
+    word: Option<Value>,
+}
 
 /// The assembly's emission state.
 struct Asm<'a> {
@@ -2134,14 +2340,14 @@ struct Asm<'a> {
     reach: &'a BTreeMap<InstId, Reach>,
     owner: &'a [Option<(usize, FuncId)>],
     w: &'a Words,
+    functions: (&'a Stubs, &'a FunctionWords),
     d: Draft,
     /// Old values the machine replaced.
     replace: BTreeMap<u32, Value>,
     /// Per old block, the draft block holding its terminator.
     tail: Vec<BlockId>,
-    /// Per region, its depth and its stack.
-    depth: Vec<Value>,
-    stack: Vec<Value>,
+    /// Per region, each of its stacks, with the depth it is at.
+    stacks: Vec<Vec<At>>,
     /// Per region, its shared functions' variables: none of a recursion's.
     cells: Vec<Vec<Value>>,
     unreach: Vec<BlockId>,
@@ -2284,27 +2490,17 @@ impl Recursion {
         &self,
         body: &Body,
         parts: &mut ModuleParts,
-        machines: &[Machine],
-        reach: &BTreeMap<InstId, Reach>,
-        owner: &[Option<(usize, FuncId)>],
-        w: &Words,
+        given: Given<'_>,
         m: &mut Meter,
         held: &mut usize,
     ) -> Result<Body, Error> {
-        let segments = self.segments(body, owner, m, held)?;
+        let segments = self.segments(body, given.2, m, held)?;
         let cfg = Cfg::build(&segments, m)?;
         let doms = DomTree::compute(&cfg, m)?;
         m.release(cfg.ledger_bytes());
         drop(cfg);
         let ledger = doms.ledger_bytes();
-        let out = self.emit_in(
-            body,
-            parts,
-            (machines, reach, owner, w),
-            (segments, &doms),
-            m,
-            held,
-        );
+        let out = self.emit_in(body, parts, given, (segments, &doms), m, held);
         m.release(ledger);
         out
     }
@@ -2313,12 +2509,7 @@ impl Recursion {
         &self,
         body: &Body,
         parts: &mut ModuleParts,
-        (machines, reach, owner, w): (
-            &[Machine],
-            &BTreeMap<InstId, Reach>,
-            &[Option<(usize, FuncId)>],
-            &Words,
-        ),
+        (machines, reach, owner, w, functions): Given<'_>,
         (segments, doms): (Segments, &DomTree<u32>),
         m: &mut Meter,
         held: &mut usize,
@@ -2337,6 +2528,7 @@ impl Recursion {
             reach,
             owner,
             w,
+            functions,
             d: Draft {
                 insts,
                 blocks: Vec::new(),
@@ -2344,8 +2536,7 @@ impl Recursion {
             },
             replace: BTreeMap::new(),
             tail: Vec::new(),
-            depth: Vec::new(),
-            stack: Vec::new(),
+            stacks: Vec::new(),
             cells: Vec::new(),
             unreach: Vec::new(),
             rets: BTreeMap::new(),
@@ -2369,7 +2560,7 @@ impl Recursion {
             }
             a.tail.push(b);
         }
-        // Each region's depth and stack, allocated first in the entry block, and its blocks.
+        // Each region's depths and stacks, allocated first in the entry block, and its blocks.
         let mut allocas = Vec::new();
         for (r, mc) in machines.iter().enumerate() {
             let mut alloca = |ty| {
@@ -2388,11 +2579,17 @@ impl Recursion {
                 allocas.push(cell);
                 cells.push(var(cell));
             }
-            let (depth, stack) = (alloca(w.i32)?, alloca(mc.stack_ty)?);
-            allocas.push(depth);
-            allocas.push(stack);
-            a.depth.push(var(depth));
-            a.stack.push(var(stack));
+            let mut stacks = Vec::new();
+            for stack in &mc.stacks {
+                let (depth, stack) = (alloca(w.i32)?, alloca(stack.ty)?);
+                allocas.push(depth);
+                allocas.push(stack);
+                stacks.push(At {
+                    depth: var(depth),
+                    stack: var(stack),
+                });
+            }
+            a.stacks.push(stacks);
             a.cells.push(cells);
             let unreach = a.d.block(m, held)?;
             a.d.push(unreach, w.void, InstKind::Unreachable, m, held)?;
@@ -2463,26 +2660,15 @@ impl Asm<'_> {
         m: &mut Meter,
         held: &mut usize,
     ) -> Result<Rets, Error> {
+        if self.several(r)? {
+            return self.numbered_rets(r, ty, m, held);
+        }
         let w = self.w;
         let ret = self.d.block(m, held)?;
         let pop = self.d.block(m, held)?;
         let exit = self.d.block(m, held)?;
-        let value = if ty == w.void {
-            None
-        } else {
-            let phi = self.d.push(
-                ret,
-                ty,
-                InstKind::Phi {
-                    incoming: Box::new([]),
-                    fmf: FastMath::NONE,
-                },
-                m,
-                held,
-            )?;
-            Some(phi)
-        };
-        let depth = *self.depth.get(r).ok_or_else(|| invariant("region"))?;
+        let value = self.returned(ret, ty, m, held)?;
+        let depth = self.at(r, 0)?.depth;
         let d = self
             .d
             .push(ret, w.i32, InstKind::load(depth, None), m, held)?;
@@ -2505,7 +2691,7 @@ impl Asm<'_> {
             m,
             held,
         )?;
-        let id = self.pop(parts, (r, d), pop, m, held)?;
+        let id = self.pop(parts, (r, 0, d), pop, m, held)?;
         let unreach = *self.unreach.get(r).ok_or_else(|| invariant("region"))?;
         let switch = self.d.push(
             pop,
@@ -2525,26 +2711,102 @@ impl Asm<'_> {
         Ok(Rets {
             ret,
             value,
+            number: None,
             pop,
             switch: Some(switch.raw()),
             exit: Some(exit),
         })
     }
 
-    /// In `b`, leave region `r`'s frame `d` for the one below: the number of the call it returns
-    /// from.
+    /// In return block `ret`, the PHI of what the returns of type `ty` answer: none of `void`.
+    fn returned(
+        &mut self,
+        ret: BlockId,
+        ty: TypeId,
+        m: &mut Meter,
+        held: &mut usize,
+    ) -> Result<Option<Value>, Error> {
+        if ty == self.w.void {
+            return Ok(None);
+        }
+        let phi = InstKind::Phi {
+            incoming: Box::new([]),
+            fmf: FastMath::NONE,
+        };
+        self.d.push(ret, ty, phi, m, held).map(Some)
+    }
+
+    /// Whether region `r` has a stack for each of several members.
+    fn several(&self, r: usize) -> Result<bool, Error> {
+        let mc = self.machines.get(r).ok_or_else(|| invariant("region"))?;
+        Ok(mc.stacks.len() > 1)
+    }
+
+    /// The return block of type `ty` in region `r` of several members: each return leaves its own
+    /// member's frame and brings the number of the call it is of, and the root's leads out.
+    fn numbered_rets(
+        &mut self,
+        r: usize,
+        ty: TypeId,
+        m: &mut Meter,
+        held: &mut usize,
+    ) -> Result<Rets, Error> {
+        let w = self.w;
+        let ret = self.d.block(m, held)?;
+        let exit = self.d.block(m, held)?;
+        let value = self.returned(ret, ty, m, held)?;
+        let phi = InstKind::Phi {
+            incoming: Box::new([]),
+            fmf: FastMath::NONE,
+        };
+        let number = self.d.push(ret, w.i32, phi, m, held)?;
+        let switch = InstKind::Switch {
+            v: number,
+            default: *self.unreach.get(r).ok_or_else(|| invariant("region"))?,
+            cases: Box::new([]),
+            hints: None,
+        };
+        let Value::Inst(switch) = self.d.push(ret, w.void, switch, m, held)? else {
+            return Err(invariant("a switch that is no instruction"));
+        };
+        let root = (self.machines.get(r)).ok_or_else(|| invariant("region"))?;
+        let ways = self.cases.entry(switch.raw()).or_default();
+        ways.push((root.root_number(), exit));
+        Ok(Rets {
+            ret,
+            value,
+            number: Some(number),
+            pop: ret,
+            switch: Some(switch.raw()),
+            exit: Some(exit),
+        })
+    }
+
+    /// The variables of stack `s` of region `r`.
+    fn at(&self, r: usize, s: usize) -> Result<At, Error> {
+        (self.stacks.get(r).and_then(|stacks| stacks.get(s)).copied())
+            .ok_or_else(|| invariant("a region's stack"))
+    }
+
+    /// The position of the stack of region `r`'s `member`.
+    fn stack_of(&self, r: usize, member: FuncId) -> Result<usize, Error> {
+        let mc = self.machines.get(r).ok_or_else(|| invariant("region"))?;
+        Ok(mc.stack_of(member))
+    }
+
+    /// In `b`, leave frame `d` of stack `s` of region `r` for the one below: the number of the call it
+    /// returns from.
     fn pop(
         &mut self,
         parts: &mut ModuleParts,
-        (r, d): (usize, Value),
+        (r, s, d): (usize, usize, Value),
         b: BlockId,
         m: &mut Meter,
         held: &mut usize,
     ) -> Result<Value, Error> {
         let w = self.w;
-        let depth = *self.depth.get(r).ok_or_else(|| invariant("region"))?;
-        let stack = *self.stack.get(r).ok_or_else(|| invariant("region"))?;
-        let at = self.field(parts, (r, stack, d), 0, b, m, held)?;
+        let depth = self.at(r, s)?.depth;
+        let at = self.field(parts, (r, s, d), 0, b, m, held)?;
         let id = self.d.push(b, w.i32, InstKind::load(at, None), m, held)?;
         let kind = InstKind::bin(BinOp::Sub, d, w.one);
         let below = self.d.push(b, w.i32, kind, m, held)?;
@@ -2565,28 +2827,20 @@ impl Asm<'_> {
     ) -> Result<Rets, Error> {
         let w = self.w;
         let ret = self.d.block(m, held)?;
-        let value = match ty == w.void {
-            true => None,
-            false => {
-                let phi = InstKind::Phi {
-                    incoming: Box::new([]),
-                    fmf: FastMath::NONE,
-                };
-                Some(self.d.push(ret, ty, phi, m, held)?)
-            }
-        };
+        let value = self.returned(ret, ty, m, held)?;
         if self.rec.sharing(r) == Some(member) {
             return Ok(Rets {
                 ret,
                 value,
+                number: None,
                 pop: ret,
                 switch: None,
                 exit: Some(ret),
             });
         }
-        let depth = *self.depth.get(r).ok_or_else(|| invariant("region"))?;
+        let depth = self.at(r, 0)?.depth;
         let d = (self.d).push(ret, w.i32, InstKind::load(depth, None), m, held)?;
-        let v = self.pop(parts, (r, d), ret, m, held)?;
+        let v = self.pop(parts, (r, 0, d), ret, m, held)?;
         let Value::Inst(switch) = v else {
             return Err(invariant("a load that is no instruction"));
         };
@@ -2595,17 +2849,18 @@ impl Asm<'_> {
         Ok(Rets {
             ret,
             value,
+            number: None,
             pop: ret,
             switch: Some(switch.raw()),
             exit: None,
         })
     }
 
-    /// The address of field `f` of frame `d` of region `r`'s stack, computed in `b`.
+    /// The address of field `f` of frame `d` of stack `s` of region `r`, computed in `b`.
     fn field(
         &mut self,
         parts: &mut ModuleParts,
-        (r, stack, d): (usize, Value, Value),
+        (r, s, d): (usize, usize, Value),
         f: u32,
         b: BlockId,
         m: &mut Meter,
@@ -2614,8 +2869,10 @@ impl Asm<'_> {
         let ty = self
             .machines
             .get(r)
-            .map(|mc| mc.stack_ty)
+            .and_then(|mc| mc.stacks.get(s))
+            .map(|stack| stack.ty)
             .ok_or_else(|| invariant("region"))?;
+        let stack = self.at(r, s)?.stack;
         let f = int(parts, self.w.i32, u64::from(f), m)?;
         self.d.push(
             b,
@@ -2631,22 +2888,22 @@ impl Asm<'_> {
         )
     }
 
-    /// The address of field `f` of the current frame of region `r`, computed in `b`.
+    /// The address of field `f` of the current frame of region `r`'s `member`, computed in `b`.
     fn current(
         &mut self,
         parts: &mut ModuleParts,
-        r: usize,
+        (r, member): (usize, FuncId),
         f: u32,
         b: BlockId,
         m: &mut Meter,
         held: &mut usize,
     ) -> Result<Value, Error> {
-        let depth = *self.depth.get(r).ok_or_else(|| invariant("region"))?;
-        let stack = *self.stack.get(r).ok_or_else(|| invariant("region"))?;
+        let s = self.stack_of(r, member)?;
+        let depth = self.at(r, s)?.depth;
         let d = self
             .d
             .push(b, self.w.i32, InstKind::load(depth, None), m, held)?;
-        self.field(parts, (r, stack, d), f, b, m, held)
+        self.field(parts, (r, s, d), f, b, m, held)
     }
 
     /// Variable `n` of region `r`'s shared functions.
@@ -2673,7 +2930,7 @@ impl Asm<'_> {
         m: &mut Meter,
         held: &mut usize,
     ) -> Result<Value, Error> {
-        let (Value::Inst(x), Some((r, _))) = (v, copy) else {
+        let (Value::Inst(x), Some((r, member))) = (v, copy) else {
             return Ok(v);
         };
         let body = self.body;
@@ -2693,11 +2950,11 @@ impl Asm<'_> {
                     .ok_or_else(|| invariant("value"))?;
                 let at = match slot {
                     Reach::Cell(_) => self.cell(r, f)?,
-                    _ => self.current(parts, r, f, b, m, held)?,
+                    _ => self.current(parts, (r, member), f, b, m, held)?,
                 };
                 self.d.push(b, ty, InstKind::load(at, None), m, held)
             }
-            Some(Reach::Alloca(f)) => self.current(parts, r, f, b, m, held),
+            Some(Reach::Alloca(f)) => self.current(parts, (r, member), f, b, m, held),
             Some(Reach::Var(f)) => return self.cell(r, f),
             Some(Reach::Remat) => {
                 // The chain down to an alloca or a value outside the copy, then up again.
@@ -2719,7 +2976,7 @@ impl Asm<'_> {
                                 at = y;
                             }
                             Some(Reach::Alloca(f)) => {
-                                break self.current(parts, r, f, b, m, held)?;
+                                break self.current(parts, (r, member), f, b, m, held)?;
                             }
                             Some(Reach::Var(f)) => break self.cell(r, f)?,
                             _ => break base,
@@ -2799,11 +3056,11 @@ impl Asm<'_> {
         m: &mut Meter,
         held: &mut usize,
     ) -> Result<(), Error> {
-        let (Some(reach), Some((r, _))) = (self.reach.get(&x).copied(), copy) else {
+        let (Some(reach), Some((r, member))) = (self.reach.get(&x).copied(), copy) else {
             return Ok(());
         };
         let at = match reach {
-            Reach::Slot(f) => self.current(parts, r, f, b, m, held)?,
+            Reach::Slot(f) => self.current(parts, (r, member), f, b, m, held)?,
             Reach::Cell(f) => self.cell(r, f)?,
             _ => return Ok(()),
         };
@@ -2936,6 +3193,13 @@ impl Asm<'_> {
                         Some(v) => Some(self.fix(parts, v, copy, cur, m, held)?),
                         None => None,
                     };
+                    if let Some(Value::Inst(number)) = rets.number {
+                        let s = self.stack_of(region, member)?;
+                        let load = InstKind::load(self.at(region, s)?.depth, None);
+                        let d = self.d.push(cur, self.w.i32, load, m, held)?;
+                        let of = self.pop(parts, (region, s, d), cur, m, held)?;
+                        (self.returns.entry(number.raw()).or_default()).push((of, cur));
+                    }
                     self.d.push(
                         cur,
                         self.w.void,
@@ -3073,12 +3337,108 @@ impl Asm<'_> {
         })
     }
 
+    /// Whether a member that a call of `marker` may enter in region `r` takes the word of the
+    /// call's argument `at` ([`Passing`]).
+    fn takes_word(&self, r: usize, marker: Marker, at: usize) -> Result<bool, Error> {
+        let (targets, skip) = self.targets(r, marker)?;
+        let mc = (self.machines.get(r)).ok_or_else(|| invariant("region"))?;
+        let Some(index) = at.checked_sub(skip) else {
+            return Ok(false);
+        };
+        let index = u32::try_from(index).map_err(|_| invariant("params"))?;
+        let word = |f: FuncId| (mc.params.get(&(f, index))).is_some_and(|&p| self.is_word(p));
+        Ok(targets.iter().any(|&(_, f)| word(f)))
+    }
+
+    /// Whether parameter marker call `param` is of a word.
+    fn is_word(&self, param: InstId) -> bool {
+        let marker = (self.body.insts.get(param)).and_then(|i| self.rec.marker(&i.kind));
+        matches!(marker, Some((_, Marker::Param { word: true, .. })))
+    }
+
+    /// The arguments `raw` of a call of `marker` into region `r`, in copy `copy`, which block `b`
+    /// ends at.
+    fn args(
+        &mut self,
+        parts: &mut ModuleParts,
+        (r, marker, raw): (usize, Marker, &[Value]),
+        copy: Option<(usize, FuncId)>,
+        b: BlockId,
+        m: &mut Meter,
+        held: &mut usize,
+    ) -> Result<Vec<Arg>, Error> {
+        hold(m, held, std::mem::size_of_val(raw) * 3)?;
+        let mut args = Vec::with_capacity(raw.len());
+        for (at, &v) in raw.iter().enumerate() {
+            let word = match self.takes_word(r, marker, at)? {
+                true => {
+                    let w = self.word(parts, v, b, m, held)?;
+                    Some(self.fix(parts, w, copy, b, m, held)?)
+                }
+                false => None,
+            };
+            let value = self.fix(parts, v, copy, b, m, held)?;
+            args.push(Arg { value, word });
+        }
+        Ok(args)
+    }
+
+    /// The word function pointer or table `v` is carried as: a function's or no function's, the
+    /// resource ID of a table the entry is given (the address of its words) or of none, or the
+    /// integer devirtualization made the pointer of. Any other is a pointer it does not know: made
+    /// of a program's integer, or merged with one that is.
+    fn word(
+        &mut self,
+        parts: &mut ModuleParts,
+        v: Value,
+        b: BlockId,
+        m: &mut Meter,
+        held: &mut usize,
+    ) -> Result<Value, Error> {
+        match v {
+            Value::Const(c) => {
+                let k = (parts.consts.get(c)).ok_or_else(|| invariant("a constant"))?;
+                let of_function = is_fn_ptr(parts, k.ty);
+                let ty = if of_function { self.w.i32 } else { self.w.i64 };
+                let word = match k.value {
+                    Const::FuncAddr(f) => {
+                        let (stubs, words) = self.functions;
+                        let f = stubs.target(f);
+                        if let Some(e) = stubs.refusal(f) {
+                            return Err(e);
+                        }
+                        words.word(f)
+                    }
+                    Const::Null | Const::Undef | Const::Poison => Some(0),
+                    _ => None,
+                };
+                if let Some(w) = word {
+                    return int(parts, ty, u64::from(w), m);
+                }
+            }
+            Value::Inst(i) => {
+                if let Some(InstKind::Cast {
+                    op: CastOp::IntToPtr,
+                    v,
+                }) = self.body.insts.get(i).map(|i| &i.kind)
+                {
+                    return Ok(*v);
+                }
+            }
+            Value::Arg(_) => {
+                let kind = InstKind::cast(CastOp::PtrToInt, v);
+                return self.d.push(b, self.w.i64, kind, m, held);
+            }
+        }
+        Err(Unsupported::not_implemented(Feature::DynamicCall).into())
+    }
+
     /// Branch from `b` into region `r`'s heads for a call of `marker` with `args`.
     fn enter(
         &mut self,
         r: usize,
         marker: Marker,
-        args: &[Value],
+        args: &[Arg],
         b: BlockId,
         m: &mut Meter,
         held: &mut usize,
@@ -3098,9 +3458,9 @@ impl Asm<'_> {
                 hints: None,
             },
             _ => {
-                let word = *args
-                    .first()
-                    .ok_or_else(|| invariant("a dispatch without a word"))?;
+                let word = (args.first())
+                    .ok_or_else(|| invariant("a dispatch without a word"))?
+                    .value;
                 let mut cases = Vec::with_capacity(targets.len());
                 for &(w, f) in &targets {
                     cases.push((w, head(f)?));
@@ -3118,9 +3478,13 @@ impl Asm<'_> {
         let mut edges = Vec::new();
         for &(_, f) in &targets {
             for (&(_, j), &param) in mc.params.range((f, 0)..=(f, u32::MAX)) {
-                let v = *args
+                let arg = args
                     .get(j as usize + skip)
                     .ok_or_else(|| invariant("an argument out of range"))?;
+                let v = match self.is_word(param) {
+                    true => (arg.word).ok_or_else(|| invariant("an argument without its word"))?,
+                    false => arg.value,
+                };
                 edges.push((param, v));
             }
         }
@@ -3154,11 +3518,7 @@ impl Asm<'_> {
             return Err(invariant("a recursive call that is no call"));
         };
         let ty = inst.ty;
-        let raw: Vec<Value> = call.args.to_vec();
-        let mut args = Vec::with_capacity(raw.len());
-        for v in raw {
-            args.push(self.fix(parts, v, copy, cur, m, held)?);
-        }
+        let args = self.args(parts, (r, marker, &call.args), copy, cur, m, held)?;
         if self.rec.sharing(r).is_some() {
             return self.shared_call(parts, (x, ty), (r, copy, cur), (marker, &args), m, held);
         }
@@ -3169,41 +3529,31 @@ impl Asm<'_> {
             .iter()
             .position(|&c| c == x)
             .ok_or_else(|| invariant("an unnumbered call"))?;
-        let frames = mc.frames;
         let w = self.w;
-        let depth = *self.depth.get(r).ok_or_else(|| invariant("region"))?;
-        let d = self
-            .d
-            .push(cur, w.i32, InstKind::load(depth, None), m, held)?;
-        let next = self
-            .d
-            .push(cur, w.i32, InstKind::bin(BinOp::Add, d, w.one), m, held)?;
-        let n = int(parts, w.i32, frames, m)?;
-        let room = self.d.push(
-            cur,
-            w.i1,
-            InstKind::icmp(IntPredicate::Ult, next, n),
-            m,
-            held,
-        )?;
-        let push = self.d.block(m, held)?;
-        let over = self.d.block(m, held)?;
-        let cont = self.d.block(m, held)?;
-        self.seg += 1;
-        self.d.push(
-            cur,
-            w.void,
-            InstKind::CondBr {
+        let (over, cont);
+        if self.several(r)? {
+            over = self.d.block(m, held)?;
+            cont = self.d.block(m, held)?;
+            self.seg += 1;
+            let of = (number as u64, Some(over));
+            self.enter_own(parts, (r, marker), &args, of, cur, m, held)?;
+        } else {
+            let next = self.below(r, 0, cur, m, held)?;
+            let room = self.room(parts, (r, 0), next, cur, m, held)?;
+            let push = self.d.block(m, held)?;
+            over = self.d.block(m, held)?;
+            cont = self.d.block(m, held)?;
+            self.seg += 1;
+            let kind = InstKind::CondBr {
                 c: room,
                 t: push,
                 f: over,
                 hints: None,
-            },
-            m,
-            held,
-        )?;
-        self.push(parts, (r, next), number as u64, push, m, held)?;
-        self.enter(r, marker, &args, push, m, held)?;
+            };
+            self.d.push(cur, w.void, kind, m, held)?;
+            self.push(parts, (r, 0, next), number as u64, push, m, held)?;
+            self.enter(r, marker, &args, push, m, held)?;
+        }
         self.d.push(
             over,
             w.void,
@@ -3241,20 +3591,115 @@ impl Asm<'_> {
         Ok(cont)
     }
 
-    /// In `b`, go on in region `r`'s frame `next`, for its call `number`.
+    /// In `b`, the frame after the current one of stack `s` of region `r`.
+    fn below(
+        &mut self,
+        r: usize,
+        s: usize,
+        b: BlockId,
+        m: &mut Meter,
+        held: &mut usize,
+    ) -> Result<Value, Error> {
+        let load = InstKind::load(self.at(r, s)?.depth, None);
+        let d = self.d.push(b, self.w.i32, load, m, held)?;
+        let next = InstKind::bin(BinOp::Add, d, self.w.one);
+        self.d.push(b, self.w.i32, next, m, held)
+    }
+
+    /// In `b`, whether stack `s` of region `r` has a frame `next`.
+    fn room(
+        &mut self,
+        parts: &mut ModuleParts,
+        (r, s): (usize, usize),
+        next: Value,
+        b: BlockId,
+        m: &mut Meter,
+        held: &mut usize,
+    ) -> Result<Value, Error> {
+        let stack = (self.machines.get(r))
+            .and_then(|mc| mc.stacks.get(s))
+            .ok_or_else(|| invariant("a region's stack"))?;
+        let n = int(parts, self.w.i32, stack.frames, m)?;
+        let kind = InstKind::icmp(IntPredicate::Ult, next, n);
+        self.d.push(b, self.w.i1, kind, m, held)
+    }
+
+    /// Branch from `b` into the heads of region `r` of several members for a call of `marker` with
+    /// `args`, each on the next frame of its own stack: one that holds no more goes to `over`, and
+    /// the root, whose activation is a stack's first, asks for no room. `number` is what the call's
+    /// return goes by.
+    fn enter_own(
+        &mut self,
+        parts: &mut ModuleParts,
+        (r, marker): (usize, Marker),
+        args: &[Arg],
+        (number, over): (u64, Option<BlockId>),
+        b: BlockId,
+        m: &mut Meter,
+        held: &mut usize,
+    ) -> Result<(), Error> {
+        let (targets, skip) = self.targets(r, marker)?;
+        let w = self.w;
+        let mut ways = Vec::with_capacity(targets.len());
+        for &(word, member) in &targets {
+            // A member called by itself is entered from `b`.
+            let way = match marker {
+                Marker::Enter { .. } => b,
+                _ => self.d.block(m, held)?,
+            };
+            ways.push((word, way));
+            let s = self.stack_of(r, member)?;
+            let (next, at) = match over {
+                Some(over) => {
+                    let next = self.below(r, s, way, m, held)?;
+                    let room = self.room(parts, (r, s), next, way, m, held)?;
+                    let push = self.d.block(m, held)?;
+                    let kind = InstKind::CondBr {
+                        c: room,
+                        t: push,
+                        f: over,
+                        hints: None,
+                    };
+                    self.d.push(way, w.void, kind, m, held)?;
+                    (next, push)
+                }
+                None => (w.zero, way),
+            };
+            self.push(parts, (r, s, next), number, at, m, held)?;
+            let called = Marker::Enter {
+                comp: self.rec.regions.get(r).map_or(0, |g| g.comp),
+                member,
+            };
+            let args = args.get(skip..).ok_or_else(|| invariant("arguments"))?;
+            self.enter(r, called, args, at, m, held)?;
+        }
+        if let Marker::Dispatch { .. } = marker {
+            let kind = InstKind::Switch {
+                v: (args.first())
+                    .ok_or_else(|| invariant("a dispatch without a word"))?
+                    .value,
+                default: *self.unreach.get(r).ok_or_else(|| invariant("region"))?,
+                cases: ways.into_boxed_slice(),
+                hints: None,
+            };
+            self.d.push(b, w.void, kind, m, held)?;
+        }
+        Ok(())
+    }
+
+    /// In `b`, go on in frame `next` of stack `s` of region `r`, for its call `number`.
     fn push(
         &mut self,
         parts: &mut ModuleParts,
-        (r, next): (usize, Value),
+        (r, s, next): (usize, usize, Value),
         number: u64,
         b: BlockId,
         m: &mut Meter,
         held: &mut usize,
     ) -> Result<(), Error> {
         let w = self.w;
-        let depth = *self.depth.get(r).ok_or_else(|| invariant("region"))?;
-        let stack = *self.stack.get(r).ok_or_else(|| invariant("region"))?;
-        let at = self.field(parts, (r, stack, next), 0, b, m, held)?;
+        let depth = self.at(r, s)?.depth;
+        let at = self.field(parts, (r, s, next), 0, b, m, held)?;
         let id = int(parts, w.i32, number, m)?;
         self.d
             .push(b, w.void, InstKind::store(id, at, None), m, held)?;
@@ -3271,7 +3716,7 @@ impl Asm<'_> {
         parts: &mut ModuleParts,
         (x, ty): (InstId, TypeId),
         (r, copy, cur): (usize, Option<(usize, FuncId)>, BlockId),
-        (marker, args): (Marker, &[Value]),
+        (marker, args): (Marker, &[Arg]),
         m: &mut Meter,
         held: &mut usize,
     ) -> Result<BlockId, Error> {
@@ -3282,12 +3727,8 @@ impl Asm<'_> {
             .ok_or_else(|| invariant("a shared function without its return"))?;
         let switch = (rets.switch).ok_or_else(|| invariant("a call of the entry's own body"))?;
         let at = self.cases.get(&switch).map_or(0, Vec::len) as u64;
-        let w = self.w;
-        let depth = *self.depth.get(r).ok_or_else(|| invariant("region"))?;
-        let d = (self.d).push(cur, w.i32, InstKind::load(depth, None), m, held)?;
-        let kind = InstKind::bin(BinOp::Add, d, w.one);
-        let next = self.d.push(cur, w.i32, kind, m, held)?;
-        self.push(parts, (r, next), at, cur, m, held)?;
+        let next = self.below(r, 0, cur, m, held)?;
+        self.push(parts, (r, 0, next), at, cur, m, held)?;
         self.enter(r, marker, args, cur, m, held)?;
         let cont = self.d.block(m, held)?;
         self.seg += 1;
@@ -3307,7 +3748,8 @@ impl Asm<'_> {
 
     /// The root call `x` of region `r` (in `cur`, inside copy `copy` or the entry's own code):
     /// it enters the machine at depth 0, and its continuation, which this returns, takes the
-    /// root's return. Its activation is the stack's first frame, which every stack has.
+    /// root's return. Its activation is a stack's first frame, which every stack has, and of several
+    /// members' stacks the others have none yet.
     fn root_call(
         &mut self,
         parts: &mut ModuleParts,
@@ -3324,22 +3766,27 @@ impl Asm<'_> {
             return Err(invariant("a root that is no call"));
         };
         let ty = inst.ty;
-        let raw: Vec<Value> = call.args.to_vec();
-        let mut args = Vec::with_capacity(raw.len());
-        for v in raw {
-            args.push(self.fix(parts, v, copy, cur, m, held)?);
-        }
         let root = self
             .rec
             .regions
             .get(r)
             .map(|g| g.root)
             .ok_or_else(|| invariant("region"))?;
+        let args = self.args(parts, (r, root, &call.args), copy, cur, m, held)?;
         let own = self.rec.sharing(r);
-        let depth = *self.depth.get(r).ok_or_else(|| invariant("region"))?;
-        let store = InstKind::store(self.w.zero, depth, None);
-        self.d.push(cur, self.w.void, store, m, held)?;
-        self.enter(r, root, &args, cur, m, held)?;
+        if self.several(r)? {
+            let none = int(parts, self.w.i32, u64::from(u32::MAX), m)?;
+            for stack in self.stacks.get(r).cloned().unwrap_or_default() {
+                let store = InstKind::store(none, stack.depth, None);
+                self.d.push(cur, self.w.void, store, m, held)?;
+            }
+            let number = (self.machines.get(r)).map_or(0, Machine::root_number);
+            self.enter_own(parts, (r, root), &args, (number, None), cur, m, held)?;
+        } else {
+            let store = InstKind::store(self.w.zero, self.at(r, 0)?.depth, None);
+            self.d.push(cur, self.w.void, store, m, held)?;
+            self.enter(r, root, &args, cur, m, held)?;
+        }
         let cont = self.d.block(m, held)?;
         let rets = *self
             .rets

@@ -345,6 +345,19 @@ pub struct LoweringInputs {
         serde(default, with = "crate::pipeline::serde_pairs")
     )]
     pub extended_range: BTreeMap<SlotRef, metal::format::ExtendedRange>,
+    /// `access::read_write` texture slots bound to a texture that reads through a swizzle (one made
+    /// with it, or a view's), each with that swizzle. Vulkan gives a storage image no component
+    /// mapping, so the function applies it: each read of such a slot takes its channels from the
+    /// texel's as the swizzle names them, after the conversion of its format, the texel past the
+    /// texture's edge among them, as a read of a sampled image takes the view's mapping. A write
+    /// stores its texel as given and an atomic updates and answers red, neither through the
+    /// swizzle. A slot of another access is ignored, and one whose texture a merge with an argument
+    /// buffer's reads is refused.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, with = "crate::pipeline::serde_pairs")
+    )]
+    pub storage_swizzles: BTreeMap<SlotRef, metal::TextureSwizzleChannels>,
     /// Colors the fragment function's render pipeline has no attachment for, by color index:
     /// plain Metal discards what the function writes there. Also the colors whose attachment takes
     /// an empty write mask in a pipeline that blends a second output, which Metal stores nothing of
@@ -518,8 +531,10 @@ pub struct LoweringInputs {
     /// viewport depth range past `[0, 1]`, which Metal takes and Vulkan does not. Under it the
     /// function stores its position's z as `znear * w + (zfar - znear) * z`, `[znear, zfar -
     /// znear]` read from `PushField::DepthRangeFold`, and stores `z` and `w - z`, of the z it
-    /// returned, as two clip distances after its own: the consumer draws it with the viewport's
-    /// depths `[0, 1]` and depth clamping enabled, so Metal's clip volume `0 <= z <= w` clips it, a
+    /// returned, as two clip distances after its own, or 0 for both under Metal's `Clamp` depth
+    /// clip mode, by the field's third word: the consumer draws it with the viewport's
+    /// depths `[0, 1]`, or for `Clamp` the range's part in it, and depth clamping enabled, so
+    /// Metal's clip volume `0 <= z <= w` clips it, a
     /// fragment function reads Metal's `[[position]].z`, and the depth stored and tested is that
     /// clamped to `[0, 1]`, as Metal's (an Apple M3 Max). The two clip distances count against
     /// `maxClipDistances` and `maxCombinedClipAndCullDistances` with the function's own
@@ -611,6 +626,14 @@ pub struct LoweringInputs {
     /// fetches any other as a 2D image; a colour it does not read is ignored.
     #[cfg_attr(feature = "serde", serde(default))]
     pub arrayed_fetches: BTreeSet<u32>,
+    /// Colour attachments a fragment function reads (`[[color(n)]]`) under the identity domains
+    /// through an element holding a 3D view of the level the pass renders depth planes of, whose
+    /// first the consumer pushes beside the element: the word's (`PushField::FetchedColor`) bits
+    /// 0-17 are the element, and its bits 18-30 the plane. The function fetches such an element at
+    /// that plane and the fragment's layer past it (Vulkan's `Layer`); a colour it does not read,
+    /// and one of a multisampled pipeline, is ignored.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub volume_fetches: BTreeSet<u32>,
     /// Texture slots bound to a texture of `GBGR422` or `BGRG422`, whose image holds the texture's
     /// bytes as `R8G8_UNORM` (`metal::format::FormatEmulation::ChromaPairs`): each read, sample
     /// and gather of a `float` 2D sampled image at such a slot under the identity domains takes
@@ -635,9 +658,8 @@ pub struct LoweringInputs {
     /// format held as its planes, each read, sample, gather and pixel fetch of a `float` 2D sampled
     /// image takes Metal's texels from both planes, converted by the surface's range and matrix,
     /// which the word holds, or the codes themselves (`lower::texture::planes`); a sample through a
-    /// sampler that may filter linearly records `PrecisionNote::PlaneSampleConversion`. A bicubic
-    /// sample of a `float` 2D colour texture at such a slot is refused
-    /// (`Feature::TwoPlaneBicubic`). A slot of another image type or access is ignored.
+    /// sampler that may filter linearly records `PrecisionNote::PlaneSampleConversion`, and a
+    /// bicubic one sums Metal's texels (`PrecisionNote::BicubicFilterArithmetic`). A slot of another image type or access is ignored.
     #[cfg_attr(feature = "serde", serde(default))]
     pub two_plane_slots: BTreeSet<SlotRef>,
     /// The function may reach a texture of a format Metal holds in two planes through a handle (an
@@ -646,7 +668,7 @@ pub struct LoweringInputs {
     /// whether its texture is held as its planes, with its format's shape and the surface's range
     /// and matrix, and each read, sample, gather and pixel fetch of a `float` 2D sampled image
     /// through a handle takes Metal's texels where it is; a bicubic sample through a handle is
-    /// refused (`Feature::TwoPlaneBicubic`). A function that reaches no
+    /// refused (`Feature::SamplerBicubicFilter`). A function that reaches no
     /// such image through a handle (`StageInterface::handle_float_images`) compiles as without it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub two_plane_handles: bool,
@@ -739,7 +761,8 @@ pub struct LoweringInputs {
     /// Under it:
     ///
     /// - a `[[color(n)]]` read of such a colour through a 2D element (not one of
-    ///   [`arrayed_fetches`](Self::arrayed_fetches)) tests bit 31 of its pushed word
+    ///   [`arrayed_fetches`](Self::arrayed_fetches) or
+    ///   [`volume_fetches`](Self::volume_fetches)) tests bit 31 of its pushed word
     ///   (`PushField::FetchedColor`): set, it reads colour `n`'s input attachment, at the
     ///   invocation's sample in a multisampled pipeline; clear, its element as without it;
     /// - a texture slot the function reads only at the fragment's own pixel

@@ -32,9 +32,10 @@
 //!    an unsupplied constant that the entry's own entry block makes certain is refused as SCCP
 //!    would refuse it. **Devirtualization** then reads each member of a struct value that holds a
 //!    pointer as the value inserted into it (`members`), makes the inlined body's calls through
-//!    constant function addresses direct, reads visible-function tables as buffers of words, and
-//!    makes each call through a table a switch over the functions it may call; the direct calls this
-//!    makes are inlined in turn, round after round, until none is made.
+//!    constant function addresses direct, reads visible-function tables as buffers of words and the
+//!    function pointers a program-scope constant holds as the words its addresses become
+//!    (`function_words`), and makes each call through one a switch over the functions it may call;
+//!    the direct calls this makes are inlined in turn, round after round, until none is made.
 //! 7. **SCCP** over the inlined entry, including `air.is_function_constant_defined`, loads of
 //!    bound constants, loads of the integer and pointer fields of a constant global whose value is
 //!    its initializer (`const_loads`), the integer `llvm.*`
@@ -46,7 +47,8 @@
 //!    it (a load of an aggregate that holds a pointer excepted), and removes an allocation no read
 //!    is left of, with its stores: a lambda's closure of captured addresses, and a struct passed
 //!    to a function by pointer, leave the captured objects' own addresses, and a pointer's bits
-//!    read back and turned back into its pointer are the pointer (`forward`). A scalar or vector
+//!    read back and turned back into its pointer are the pointer (`forward`). A copy into such an
+//!    allocation is first made of the fields its loads read (`copies`). A scalar or vector
 //!    field several stores write is then read as the value of the store the run passed last, a PHI
 //!    where ways with different stores meet (`promote`), and where such PHIs choose among structs of one
 //!    constant buffer, one PHI chooses the struct's offset and its members are loaded once
@@ -103,17 +105,18 @@
 //!    from a `constant T&` parameter's object, at an offset fixed at translation time, is made in
 //!    the entry block where nothing on any path before it may write device memory and no other
 //!    root shares the parameter's pointer, marked speculative, as a speculated arm's load is
-//!    (`const_hoist`). **Interpolants chosen at run time**: in a fragment function, an
-//!    interpolation function whose interpolant is a `select` or a PHI of the entry's, or loaded from
-//!    thread memory that holds them, reads each it may be, and a `select` over which it is takes the
-//!    answer (`interpolant_choice`).
-//!    **Program-scope bindings**: each load of the pointer or handle the
-//!    global of a bound buffer, texture, sampler or threadgroup memory holds becomes a read of the
-//!    entry's parameter of that argument, its own or one appended (`global_binding`). **Global built-in
-//!    variables**: each `air.get_*` read of a program-scope built-in becomes a read of a built-in
-//!    parameter appended to the entry (`global_builtin`); in OpenCL mode, first, the entry takes
-//!    the three hidden buffers, each OpenCL C work-item read becomes a read of its built-in or of
-//!    the first buffer, and each image format query a read of the third ([`opencl`]).
+//!    (`const_hoist`). **Addresses in constant expressions**: an operand worked out from the
+//!    integer of a program-scope object's address becomes the instructions it stands for
+//!    (`addresses`). **Interpolants chosen at run time**: in a fragment function, an interpolation
+//!    function whose interpolant is a `select` or a PHI of the entry's, or loaded from thread
+//!    memory that holds them, reads each it may be, and a `select` over which it is takes the
+//!    answer (`interpolant_choice`). **Program-scope bindings**: each load of the pointer or handle
+//!    the global of a bound buffer, texture, sampler or threadgroup memory holds becomes a read of
+//!    the entry's parameter of that argument, its own or one appended (`global_binding`). **Global
+//!    built-in variables**: each `air.get_*` read of a program-scope built-in becomes a read of a
+//!    built-in parameter appended to the entry (`global_builtin`); in OpenCL mode, first, the entry
+//!    takes the three hidden buffers, each OpenCL C work-item read becomes a read of its built-in
+//!    or of the first buffer, and each image format query a read of the third ([`opencl`]).
 //! 10. **ABI resolution and pruning**: predicate-gated parameters and outputs that are off
 //!     disappear from the entry point, a read of an absent argument takes its absent value (the
 //!     null reference of a resource argument) or is refused, global-valued ABI integers become
@@ -125,6 +128,7 @@
 //! which per-function SCCP could not, and deletes the callees' dead paths with the caller's.
 
 mod adapt;
+mod addresses;
 mod aggregates;
 mod async_copy;
 mod block_read;
@@ -133,6 +137,7 @@ mod choices;
 mod const_hoist;
 mod const_loads;
 mod const_tables;
+mod copies;
 mod devirt;
 #[cfg(test)]
 mod devirt_tests;
@@ -147,6 +152,7 @@ mod fc;
 mod fold;
 mod forward;
 pub mod function_table;
+mod function_words;
 mod generic;
 mod global_binding;
 mod global_builtin;
@@ -207,10 +213,11 @@ use crate::error::{Error, Feature, MissingInput, RequestError, Unsupported};
 use crate::graph::{Cfg, DomTree};
 use crate::intrinsics::{self, AirIntrinsic};
 use crate::ir::{AddrSpace, BlockId, Body, Callee, DataLayout, FuncId, GlobalId, Idx};
+use crate::ir::{CastOp, InstKind, Module, TypeLayouts};
 use crate::ir::{Const, ConstTable, ModuleParts, Type, TypeId, TypeTable, Value};
-use crate::ir::{InstKind, Module, TypeLayouts};
 use crate::metal::DataType;
 
+pub use global_binding::program_scope;
 pub use link::{imports_dynamically, DynamicLinks, DynamicModule};
 use link::{Item, Stub, Stubs};
 pub use link::{LinkedModule, LinkedName};
@@ -326,6 +333,10 @@ pub struct Entry {
     /// words: `ep` states each as a read-only device `Buffer`, and the interface says the slot
     /// holds a table.
     pub function_tables: BTreeSet<u32>,
+    /// The parameters of `ep` that program-scope bindings became, its own module's and its linked
+    /// functions': the entry binds them all, and Metal's reflection of its pipeline lists what its
+    /// own code reads ([`program_scope`]).
+    pub bound_at_program_scope: BTreeSet<u32>,
     /// The call stack of the entry's recursion through visible functions: `None` when the entry has
     /// none.
     pub call_stack: Option<CallStack>,
@@ -518,7 +529,7 @@ pub fn specialize_dynamic(
                 Err(_) => true,
             })
     });
-    let (mut parts, mut stubs, linked_samplers, candidates) = link::link(
+    let (mut parts, mut stubs, linked_samplers, candidates, linked_bindings) = link::link(
         module.into_parts(),
         abi,
         (linked, dynamic),
@@ -632,20 +643,28 @@ pub fn specialize_dynamic(
             name: &name,
             groups: &groups,
             enters: &enters,
+            passing: &recursion::Passing::default(),
             words: &words,
             fcs: &fcs,
         };
-        let (mut body, mut rewritten) = inline_rounds(body, &mut parts, &mut stubs, &round, m)?;
+        let mut body = inline_rounds(body, &mut parts, &mut stubs, &round, m)?;
         // Each root of a recursive part gets its copies, inlined and devirtualized in turn, until
         // no root is new; then each becomes its machine.
         if let Some(rec) = recursion.as_mut() {
             let params = entry_params(&parts, func)?.to_vec();
             while let Some(next) = rec.islands(&body, &mut parts, (&params, &emap), m)? {
                 body.release(m);
-                (body, rewritten) = reinline(next, &mut parts, &mut stubs, &round, m)?;
+                let round = Round {
+                    passing: rec.passing(),
+                    ..round
+                };
+                body = reinline(next, &mut parts, &mut stubs, &round, m)?;
             }
-            body = rec.assemble(body, &mut parts, m)?;
+            body = rec.assemble(body, &mut parts, (&stubs, &words), m)?;
         }
+        // The functions' addresses a program-scope constant holds are the words the loads read.
+        function_words::in_constants(&mut parts, &stubs, &words, m)?;
+        let rewritten = read_as_words(&body, &tables, m)?;
         Ok((body, rewritten))
     });
     m.release(emap.len() * std::mem::size_of::<crate::ir::ConstId>());
@@ -710,37 +729,49 @@ pub fn specialize_dynamic(
     };
 
     // SCCP. The body it read is freed as soon as it has run.
-    let body = solve(body, &mut parts, (&fcs, &name), &mut undefined_reads, m)?;
-    // Thread-memory fields that one store wrote, read as its value, and the objects no read is
-    // left of removed: a closure's captured addresses are the captured objects' own (`forward`).
-    // It runs over the body SCCP specialized to the constants, whose size is the variant's, not
-    // the whole function's; SCCP runs again over a body it changed, to fold what the values it
-    // read decide.
+    let mut body = solve(body, &mut parts, (&fcs, &name), &mut undefined_reads, m)?;
+    // The constant tables that hold samplers, whose addresses have no bytes.
+    let samplers = (abi.static_samplers.iter())
+        .chain(linked_samplers.groups.iter().flat_map(|(group, _)| group))
+        .map(|sampler| sampler.global)
+        .collect();
+    let tables = const_tables::of_samplers(&parts, &samplers, m)?;
     let params = entry_params(&parts, func)?.to_vec();
-    // The fields several stores write are read as values too, with a PHI where different ones meet
-    // (`promote`), and the choices among constant loads that leaves, each as one load (`choices`).
-    let (forwarded, read) = forward::forward(body, &mut parts, &params, m)?;
-    let forwarded = match read.values {
-        true => one_load(forwarded, &mut parts, &params, m)?,
-        false => forwarded,
-    };
-    let body = if read.changed {
-        solve(
-            forwarded,
-            &mut parts,
-            (&fcs, &name),
-            &mut undefined_reads,
-            m,
-        )?
-    } else {
-        forwarded
-    };
+    loop {
+        // Thread-memory fields that one store wrote, read as its value, and the objects no read is
+        // left of removed: a closure's captured addresses are the captured objects' own (`forward`).
+        // It runs over the body SCCP specialized to the constants, whose size is the variant's, not
+        // the whole function's; SCCP runs again over a body it changed, to fold what the values it
+        // read decide.
+        // The fields several stores write are read as values too, with a PHI where different ones
+        // meet (`promote`), and the choices among constant loads that leaves, each as one load
+        // (`choices`).
+        let (forwarded, read) = forward::forward(body, &mut parts, &params, m)?;
+        let forwarded = match read.values {
+            true => one_load(forwarded, &mut parts, &params, m)?,
+            false => forwarded,
+        };
+        body = match read.changed {
+            true => {
+                let reads = &mut undefined_reads;
+                solve(forwarded, &mut parts, (&fcs, &name), reads, m)?
+            }
+            false => forwarded,
+        };
+        // A copy of an element of a table of samplers, whose address may be one just read, is its
+        // members' loads and stores, whose values are read as the others are.
+        let (split, changed) = const_tables::copied(body, &mut parts, &tables, m)?;
+        body = split;
+        if !changed {
+            break;
+        }
+    }
     // A pointer loaded from a constant table at an index only the run knows is the `select` chain
     // over the table's elements: a `constexpr` sampler table read at a dynamic index, through the
     // table's own address or one `forward` read back from thread memory. SCCP runs again over a
     // body that changed, to fold what the elements decide.
-    let (tabled, changed) = const_tables::fold(body, &mut parts, func, m)?;
-    let mut body = if changed {
+    let (tabled, changed) = const_tables::fold(body, &mut parts, func, &tables, m)?;
+    body = if changed {
         solve(tabled, &mut parts, (&fcs, &name), &mut undefined_reads, m)?
     } else {
         tabled
@@ -836,6 +867,8 @@ pub fn specialize_dynamic(
     let body = aggregates::expand(body, &mut parts, func, m)?;
     // Threadgroup pointers kept in memory threads share, held there as integers.
     let body = shared_pointers::expand(body, &mut parts, &params, m)?;
+    // The address of a program-scope object that a constant expression makes an integer.
+    let body = addresses::expand(body, &mut parts, m)?;
     // A kernel's plain loads of its constant references, made in its entry block where nothing
     // before them may write device memory.
     let body = if matches!(ep.stage, Stage::Kernel { .. }) {
@@ -873,7 +906,8 @@ pub fn specialize_dynamic(
     };
     // Program-scope bindings: each load of a bound argument's pointer or handle becomes a read of
     // the entry's own parameter of that argument, or of one added to it.
-    let (body, bound) = global_binding::expand(body, &mut parts, ep, &abi.global_bindings, m)?;
+    let bindings = (&abi.global_bindings[..], &linked_bindings[..]);
+    let (body, bound) = global_binding::expand(body, &mut parts, ep, bindings, m)?;
     // Global built-in variables: each read becomes a read of a built-in parameter added to the
     // entry, but one Metal refuses in the entry's stage.
     let (body, global_builtins) = global_builtin::expand(body, &mut parts, func, &ep.stage, m)?;
@@ -908,6 +942,7 @@ pub fn specialize_dynamic(
     }
     // The parameters the program-scope bindings' reads became, each at a slot no other
     // parameter binds.
+    let bound_at_program_scope = bound.iter().map(|p| p.param).collect();
     global_binding::shared_slot(&ep.name, &ep.params, &bound)?;
     ep.params.extend(bound);
     // The built-in parameters the global built-ins' reads became.
@@ -947,9 +982,11 @@ pub fn specialize_dynamic(
     }
     // A program-scope binding whose global the entry still reaches was read other than as a
     // parameter.
-    global_binding::left(&ep.name, &abi.global_bindings, |g| {
-        pruned.gmap.get(g.index()).copied().flatten().is_some()
-    })?;
+    for bindings in [&abi.global_bindings, &linked_bindings] {
+        global_binding::left(&ep.name, bindings, |g| {
+            pruned.gmap.get(g.index()).copied().flatten().is_some()
+        })?;
+    }
     // A constant that takes its value from outside the module, which nothing here gives.
     if let Some(e) = external(abi, |g| {
         pruned.gmap.get(g.index()).copied().flatten().is_some()
@@ -1026,6 +1063,7 @@ pub fn specialize_dynamic(
         undefined_reads: undefined_reads.into_iter().collect(),
         opencl_math,
         function_tables,
+        bound_at_program_scope,
         call_stack,
         unmeasured_speculation,
         module,
@@ -1208,6 +1246,7 @@ fn erased(
 }
 
 /// What the rounds of devirtualization and inlining work on.
+#[derive(Clone, Copy)]
 struct Round<'a> {
     func: FuncId,
     emap: &'a [crate::ir::ConstId],
@@ -1219,6 +1258,8 @@ struct Round<'a> {
     groups: &'a BTreeMap<FuncId, FuncId>,
     /// The enter markers of recursive functions.
     enters: &'a BTreeMap<FuncId, FuncId>,
+    /// How recursive functions pass a function pointer that differs between their activations.
+    passing: &'a recursion::Passing,
     /// The words of the functions whose address is taken.
     words: &'a devirt::FunctionWords,
     /// The function constants as SCCP sees them (devirtualization asks SCCP what they decide of a
@@ -1234,7 +1275,7 @@ fn reinline(
     stubs: &mut Stubs,
     r: &Round<'_>,
     m: &mut Meter,
-) -> Result<(Body, Vec<u32>), Error> {
+) -> Result<Body, Error> {
     let body = inlined_again(body, parts, r, m)?;
     inline_rounds(body, parts, stubs, r, m)
 }
@@ -1273,8 +1314,7 @@ fn inlined_entry(
 
 /// Devirtualize the inlined, erased entry `body`, inline the direct calls that makes, and repeat
 /// until a round makes none, each round over the body whose members of struct values are read as
-/// the values inserted ([`members`]). Returns the body and the table parameters every use of which
-/// was rewritten into word loads.
+/// the values inserted ([`members`]). Returns the body.
 ///
 /// Each round's new calls lie in code the round before inlined, so a chain of rounds longer than
 /// the module's defined functions calls some function from within its own inlined body: a round
@@ -1285,7 +1325,7 @@ fn inline_rounds(
     stubs: &mut Stubs,
     r: &Round<'_>,
     m: &mut Meter,
-) -> Result<(Body, Vec<u32>), Error> {
+) -> Result<Body, Error> {
     let defined = parts.funcs.values().filter(|f| f.body.is_some()).count();
     let params = entry_params(parts, r.func)?.to_vec();
     let cx = devirt::Cx {
@@ -1295,6 +1335,7 @@ fn inline_rounds(
         params: &params,
         groups: r.groups,
         enters: r.enters,
+        passing: r.passing,
         words: r.words,
         fcs: r.fcs,
         name: r.name,
@@ -1306,6 +1347,9 @@ fn inline_rounds(
         body.release(m);
         body = pass.body;
         if !pass.calls {
+            if pass.passes {
+                continue;
+            }
             break;
         }
         rounds += 1;
@@ -1315,9 +1359,18 @@ fn inline_rounds(
         body = inlined_again(body, parts, r, m)?;
         body = members::read(body, parts, &params, r.tables, m)?;
     }
-    // A table parameter keeps its role when anything but a word load or its address uses it.
+    Ok(body)
+}
+
+/// The parameters among `tables` that `body` uses for nothing but their words and their address:
+/// one that anything else uses keeps its role.
+fn read_as_words(
+    body: &Body,
+    tables: &[devirt::TableParam],
+    m: &mut Meter,
+) -> Result<Vec<u32>, Error> {
     let mut rewritten = Vec::new();
-    for t in r.tables {
+    for t in tables {
         let arg = Value::Arg(crate::ir::ArgIdx::new(t.arg));
         let mut words_only = true;
         for inst in body.insts.values() {
@@ -1328,6 +1381,12 @@ fn inline_rounds(
                 InstKind::Gep { base, indices, .. } => {
                     *base == arg && !indices.iter().copied().any(uses)
                 }
+                // Its resource ID, and the same eight bytes stored.
+                InstKind::Cast {
+                    op: CastOp::PtrToInt,
+                    ..
+                }
+                | InstKind::Store { .. } => true,
                 _ => false,
             };
             let mut named = false;
@@ -1341,7 +1400,7 @@ fn inline_rounds(
             rewritten.push(t.arg);
         }
     }
-    Ok((body, rewritten))
+    Ok(rewritten)
 }
 
 /// `Recursion` at the first direct call to a defined function left in `body`, naming its callee.
@@ -1541,8 +1600,8 @@ fn post_check(
     control_points: &[(u32, FuncId)],
     m: &mut Meter,
 ) -> Result<(), Error> {
-    if stubs.imports_variables() {
-        rewrite::scoped(m, |m, held| declared_imports(body, parts, stubs, m, held))?;
+    if stubs.imports_variables() || stubs.unresolved() {
+        rewrite::scoped(m, |m, held| unresolved_names(body, parts, stubs, m, held))?;
     }
     for (b, block) in body.blocks.iter() {
         for i in block.inst_ids() {
@@ -1700,9 +1759,10 @@ fn external(abi: &AirAbi, reaches: impl Fn(GlobalId) -> bool) -> Option<Unsuppor
     Some(refusal.naming(read.name.clone()))
 }
 
-/// Refuse the first use in `body` of a variable import that is still a declaration: no dynamic
-/// library supplied it.
-fn declared_imports(
+/// Refuse the first use in `body` of a name nothing resolved: a variable import that is still a
+/// declaration, as no dynamic library supplied it, and a program-scope constant that holds the
+/// address of a visible function no linked function resolves, as Metal refuses the pipeline.
+fn unresolved_names(
     body: &Body,
     parts: &ModuleParts,
     stubs: &Stubs,
@@ -1710,17 +1770,18 @@ fn declared_imports(
     held: &mut usize,
 ) -> Result<(), Error> {
     let mut seen = BTreeSet::new();
+    // Each constant, and whether it lies in a global's initializer.
     let mut stack = Vec::new();
     for inst in body.insts.values() {
         m.tick(1)?;
         inst.kind.for_each_value(|v| {
             if let Value::Const(c) = v {
-                stack.push(c);
+                stack.push((c, false));
             }
         });
-        while let Some(c) = stack.pop() {
+        while let Some((c, held_by_global)) = stack.pop() {
             m.tick(1)?;
-            if !seen.insert(c) {
+            if !seen.insert((c, held_by_global)) {
                 continue;
             }
             let Some(k) = parts.consts.get(c) else {
@@ -1729,8 +1790,13 @@ fn declared_imports(
             hold(
                 m,
                 held,
-                std::mem::size_of::<crate::ir::ConstId>() * (k.value.children().len() + 3),
+                std::mem::size_of::<(crate::ir::ConstId, bool)>() * (k.value.children().len() + 3),
             )?;
+            if let (Const::FuncAddr(f), true) = (&k.value, held_by_global) {
+                if let Some(e) = stubs.refusal(*f) {
+                    return Err(e);
+                }
+            }
             if let Const::GlobalAddr(g) = k.value {
                 let declared = parts.globals.get(g).filter(|g| g.init.is_none());
                 if let Some(global) = declared {
@@ -1739,8 +1805,10 @@ fn declared_imports(
                         return Err(e);
                     }
                 }
+                let constant = parts.globals.get(g).filter(|g| g.constant);
+                stack.extend(constant.and_then(|g| g.init).map(|c| (c, true)));
             }
-            stack.extend_from_slice(k.value.children());
+            stack.extend(k.value.children().iter().map(|&c| (c, held_by_global)));
         }
     }
     Ok(())

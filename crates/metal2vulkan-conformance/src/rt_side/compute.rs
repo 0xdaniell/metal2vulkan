@@ -54,6 +54,9 @@ impl RtSide<'_> {
         Ok(match named {
             PassResource::Buffer(handle) => rt::Resource::Buffer(self.held(*handle)?),
             PassResource::Texture(handle) => rt::Resource::Texture(self.held_texture(*handle)?),
+            PassResource::Commands(handle) => {
+                rt::Resource::IndirectCommandBuffer(self.held_commands(*handle)?)
+            }
         })
     }
 
@@ -136,6 +139,15 @@ impl RtSide<'_> {
             ComputeStep::ImageblockSize { width, height } => {
                 (encoder.set_imageblock_size(*width, *height)).map_err(of_rt)
             }
+            ComputeStep::FunctionTable { table, index } => {
+                let table = (self.function_tables.get(table.0 as usize)).ok_or_else(|| {
+                    Failure::named("NoSuchHandle", format!("function table {}", table.0))
+                })?;
+                (encoder.set_visible_function_table(Some(table), *index)).map_err(of_rt)
+            }
+            ComputeStep::AccelerationStructure { .. } | ComputeStep::IntersectionTable { .. } => {
+                Err(Failure::unavailable(step.call()))
+            }
             ComputeStep::UseResource {
                 resource,
                 usage: bits,
@@ -175,6 +187,15 @@ impl RtSide<'_> {
             .map_err(of_rt),
             ComputeStep::DispatchThreads { grid, threads } => {
                 (encoder.dispatch_threads(*grid, *threads)).map_err(of_rt)
+            }
+            ComputeStep::ExecuteCommandsOfRange {
+                commands,
+                range,
+                offset,
+            } => {
+                let (commands, range) = (self.held_commands(*commands)?, self.held(*range)?);
+                (encoder.execute_commands_in_buffer_with_range(commands, range, *offset))
+                    .map_err(of_rt)
             }
             ComputeStep::BufferWithStride {
                 buffer,
@@ -222,6 +243,22 @@ impl RtSide<'_> {
                 .set_stage_in_region_with_indirect_buffer(self.held(*buffer)?, *offset))
             .map_err(of_rt),
             ComputeStep::UseHeap { heap } => self.use_heap(encoder, *heap),
+            ComputeStep::WaitForFence { fence } => {
+                (encoder.wait_for_fence(self.held_fence(*fence)?)).map_err(of_rt)
+            }
+            ComputeStep::UpdateFence { fence } => {
+                (encoder.update_fence(self.held_fence(*fence)?)).map_err(of_rt)
+            }
+            ComputeStep::ExecuteCommands {
+                commands,
+                first,
+                count,
+            } => {
+                let range = super::states::command_range(*first, *count);
+                encoder
+                    .execute_commands_in_buffer(self.held_commands(*commands)?, range)
+                    .map_err(of_rt)
+            }
             ComputeStep::UseHeaps { heaps } => {
                 (heaps.iter()).try_for_each(|heap| self.use_heap(encoder, *heap))
             }

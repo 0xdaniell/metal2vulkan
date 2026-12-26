@@ -95,7 +95,7 @@ use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::Value as SValue;
 use crate::spirv::ir::{
-    Constant, ConvOp, Dim, ImageOperands, ImageUsage, MemAccess, Type as SType,
+    BinOp, Constant, ConvOp, Dim, ImageOperands, ImageUsage, MemAccess, Type as SType,
 };
 
 use super::not_lowered;
@@ -247,7 +247,7 @@ pub(crate) fn plan_fetch(
         let texels = class.sampled_type;
         cx.push.insert(PushField::FetchedColor { color, texels });
         cx.families.fragment.fetch_coord = Some(stage_io::frag_coord(cx));
-        if class.arrayed {
+        if class.arrayed || class.dim == ImageDim::D3 {
             cx.families.fragment.fetch_layer = stage_io::layer(cx);
         }
     }
@@ -256,7 +256,8 @@ pub(crate) fn plan_fetch(
     // set 2 keeps its colour in the feedback loop too.
     let class = cx.families.fragment.texture_fetches.get(&color).copied();
     if let (Some(class), Some(&input)) = (class, cx.inputs.input_attachments.get(&color)) {
-        if !class.arrayed && plane != Some(AlphaPlane::Element) && class.sampled_type == input {
+        let flat = !class.arrayed && class.dim == ImageDim::D2;
+        if flat && plane != Some(AlphaPlane::Element) && class.sampled_type == input {
             let alpha_in_red = matches!(
                 cx.inputs.held(color).form,
                 ColorForm::Rotated {
@@ -323,8 +324,9 @@ pub(super) fn note_reads(cx: &mut SelectCx<'_>) {
 /// alpha plane: a read of an `RGB10A8_2P_XR10` attachment that may use its alpha lane. An integer
 /// read is Metal's pipeline error. An alpha read needs both inputs of the subpass or the
 /// attachment feedback loop, and is not implemented
-/// through a 2D array view (`LoweringInputs::arrayed_fetches`, naming
-/// `FormatCause::TwoPlaneAlphaRead`): the second-plane array's elements are 2D views.
+/// through a 2D array view or a 3D one (`LoweringInputs::arrayed_fetches`,
+/// `LoweringInputs::volume_fetches`, naming `FormatCause::TwoPlaneAlphaRead`): the second-plane
+/// array's elements are 2D views.
 fn extended_unorm_read(
     cx: &mut SelectCx<'_>,
     b: &ParamBinding,
@@ -357,14 +359,14 @@ fn extended_unorm_read(
 /// Where a read of `RGB10A8_2P_XR10` attachment `e`, color `color`, takes its alpha: from the
 /// second-plane array's element where the profile has the feedback loop, else from the alpha
 /// plane's input attachment beside the color's. Refused without either, and through a 2D array
-/// view, as the array's elements are 2D views.
+/// view or a 3D one, as the array's elements are 2D views.
 pub(crate) fn alpha_plane(
     cx: &SelectCx<'_>,
     color: u32,
     e: ExtendedUnormColor,
 ) -> Result<AlphaPlane, Error> {
     let at = |refused: Unsupported| refused.at_attachment(Attachment::Color(color)).into();
-    if cx.inputs.arrayed_fetches.contains(&color) {
+    if cx.inputs.arrayed_fetches.contains(&color) || cx.inputs.volume_fetches.contains(&color) {
         return Err(at(Unsupported::format_use(FormatCause::TwoPlaneAlphaRead)));
     }
     let looped = VkFeature::AttachmentFeedbackLoopLayout;
@@ -465,7 +467,8 @@ enum Taken {
 /// The set-1 class of the element a color input of `form` reads attachment `color` through
 /// (`PushField::FetchedColor`): a sampled 2D image, multisampled in a
 /// multisampled pipeline, arrayed for a colour of `LoweringInputs::arrayed_fetches` (an element
-/// holding a 2D array view, which Vulkan reads through an arrayed image alone), of `float` texels
+/// holding a 2D array view, which Vulkan reads through an arrayed image alone), 3D for one of
+/// `LoweringInputs::volume_fetches`, of `float` texels
 /// for a float read and of the attachment's own integer class for an integer one (`int` for a
 /// signed-integer attachment, `LoweringInputs::signed_color_attachments`), which the element's
 /// view of the attachment's format takes (`VUID-vkCmdDraw-format-07753`).
@@ -478,10 +481,15 @@ fn texture_class(cx: &SelectCx<'_>, color: u32, form: Form) -> ImageHandleClass 
         (false, true) => SampledType::Sint,
         (false, false) => SampledType::Uint,
     };
+    let multisampled = cx.inputs.multisampled;
+    let volume = !multisampled && cx.inputs.volume_fetches.contains(&color);
     ImageHandleClass {
-        dim: ImageDim::D2,
-        arrayed: cx.inputs.arrayed_fetches.contains(&color),
-        multisampled: cx.inputs.multisampled,
+        dim: match volume {
+            true => ImageDim::D3,
+            false => ImageDim::D2,
+        },
+        arrayed: !volume && cx.inputs.arrayed_fetches.contains(&color),
+        multisampled,
         sampled_type,
         depth_compare: false,
         access: ImageAccess::Sampled,
@@ -492,7 +500,10 @@ fn texture_class(cx: &SelectCx<'_>, color: u32, form: Form) -> ImageHandleClass 
 /// The image declaration of a fetched color's element of `class` ([`texture_class`]).
 pub(crate) fn texture_decl(class: ImageHandleClass) -> ImageDecl {
     ImageDecl {
-        dim: Dim::D2,
+        dim: match class.dim {
+            ImageDim::D3 => Dim::D3,
+            _ => Dim::D2,
+        },
         arrayed: class.arrayed,
         multisampled: class.multisampled,
         depth: false,
@@ -508,6 +519,7 @@ pub(crate) fn texture_decl(class: ImageHandleClass) -> ImageDecl {
         level_views: None,
         extended: None,
         x_channel: false,
+        swizzle: None,
     }
 }
 
@@ -617,9 +629,14 @@ pub(crate) fn input_texel<'c>(
     super::input::color_texel(cx, fb, (color, word), (alpha_in_red, signed), pushed)
 }
 
+/// Where a word of `PushField::FetchedColor` holds the first plane a pass renders of a 3D texture
+/// (`LoweringInputs::volume_fetches`), above its element's bits.
+const VOLUME_PLANE_SHIFT: u32 = 18;
+
 /// The texel of color `color` read through the sampled-texture array's element the consumer pushes
 /// for it (`PushField::FetchedColor`), an element of `class`: a fetch at level 0 of the integer
-/// part of the invocation's `FragCoord`, its own pixel, at its own `Layer` of an arrayed element, and
+/// part of the invocation's `FragCoord`, its own pixel, at its own `Layer` of an arrayed element, at
+/// the plane the word names past which its `Layer` counts of a 3D one, and
 /// at its `SampleId` for a per-sample function, a signed-integer texel's bits as `uint`s. The
 /// element is uniform over the draw.
 fn pushed_texel(
@@ -634,11 +651,29 @@ fn pushed_texel(
         )));
     };
     let texels = class.sampled_type;
-    let element = cx.push_field(fb, PushField::FetchedColor { color, texels })?;
+    let word = cx.push_field(fb, PushField::FetchedColor { color, texels })?;
+    let volume = class.dim == ImageDim::D3;
+    let element = match volume {
+        true => {
+            let mask = fb.u32_value((1 << VOLUME_PLANE_SHIFT) - 1)?;
+            fb.binary(BinOp::BitwiseAnd, word, mask)?
+        }
+        false => word,
+    };
     let base = fb.module().global_value(g)?;
     let p = fb.access_chain(base, &[element])?;
     let img = fb.load(p, MemAccess::default())?;
-    let coord = super::fetch::pixel(cx, fb, class.arrayed)?;
+    let coord = super::fetch::pixel(cx, fb, class.arrayed || volume)?;
+    let coord = match volume {
+        true => {
+            let shift = fb.u32_value(VOLUME_PLANE_SHIFT)?;
+            let first = fb.binary(BinOp::ShiftRightLogical, word, shift)?;
+            let layer = fb.composite_extract(coord, &[2])?;
+            let plane = fb.binary(BinOp::IAdd, first, layer)?;
+            fb.composite_insert(plane, coord, &[2])?
+        }
+        false => coord,
+    };
     let ops = match super::fetch::sample(cx, fb)? {
         Some(sample) => ImageOperands {
             sample: Some(sample),

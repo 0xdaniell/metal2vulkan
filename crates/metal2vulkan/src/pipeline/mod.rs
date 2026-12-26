@@ -98,9 +98,9 @@ pub(crate) mod testing;
 pub(crate) mod vertex;
 
 pub use artifact::{
-    ComputePipeline, ComputePipelineMetalInfo, KernelBuffers, ModuleStats, PrecisionNote,
-    RenderPipeline, RuntimeDependency, SpecConstant, SpecializationLayout, StageModule,
-    StrategyCensus, StrategyUse,
+    ComputePipeline, ComputePipelineMetalInfo, ConstantData, KernelBuffers, ModuleStats,
+    PrecisionNote, RenderPipeline, RuntimeDependency, SpecConstant, SpecializationLayout,
+    StageModule, StrategyCensus, StrategyUse,
 };
 pub use descriptor::{
     ColorAttachmentDescriptor, ComputePipelineDescriptor, DynamicLibraries, FunctionDescriptor,
@@ -135,7 +135,7 @@ pub use lower_inputs::{
 };
 pub use own::{
     own_draw, own_kernel, own_level_draw, own_ycbcr_draw, AstcDecodeBlock, ConvertedLayout, ConvertedPlanes,
-    ExecutionCounts, LevelBlock, LevelSource, OwnDrawModules, OwnKernel, RangeDispatches,
+    ExecutionCounts, LevelBlock, LevelSource, LevelTexels, OwnDrawModules, OwnKernel, RangeDispatches,
     SampleAspect, SampleBytes, SampleWrite, TexelBytes, TexelOrder, VisibilityResults, YCbCrDraw,
     YCbCrStoreBlock,
 };

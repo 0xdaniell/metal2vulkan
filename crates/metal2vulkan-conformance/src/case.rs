@@ -594,6 +594,14 @@ impl Failure {
         )
     }
 
+    /// Whether the failure says what the side cannot do, and nothing of what Metal would answer: a
+    /// call it lacks, a form the runtime has not built, or a feature the device lacks.
+    pub fn is_a_gap(&self) -> bool {
+        self.lacks.is_some()
+            || matches!(&self.error, Value::Variant { name, .. }
+                if name == "Unavailable" || name == "Error::Unsupported")
+    }
+
     /// A failure of `variant` with `detail`, for a side whose call failed outside the runtime's
     /// typed errors.
     pub fn named(variant: &str, detail: impl Into<String>) -> Self {
@@ -967,6 +975,16 @@ side! { pub trait Side {
         constants: &[crate::function_facts::ConstantValue],
     ) -> Answer<Handle>;
 
+    /// [`Side::compute_pipeline_with_constants`] of a kernel whose stage input the descriptor's
+    /// `stageInputDescriptor`, `stage_input`, lays out.
+    fn compute_pipeline_with_constants_and_stage_input(
+        &mut self,
+        library: Handle,
+        entry: &str,
+        constants: &[crate::function_facts::ConstantValue],
+        stage_input: &StageInput,
+    ) -> Answer<Handle>;
+
     /// `newComputePipelineStateWithDescriptor:options:reflection:error:` of the library's `entry`,
     /// whose `linkedFunctions` are the visible functions `linking` names, in the handle space of
     /// [`Side::compute_pipeline`].
@@ -975,6 +993,35 @@ side! { pub trait Side {
         library: Handle,
         entry: &str,
         linking: &Linking<'_>,
+    ) -> Answer<Handle>;
+
+    /// `newVisibleFunctionTableWithDescriptor:` of a compute pipeline state of
+    /// [`Side::compute_pipeline_linking`], of as many entries as `entries` holds, then
+    /// `setFunction:atIndex:` of each entry's handle (`functionHandleWithFunction:`): a function of
+    /// the library `functions` the state links, by name, or nil. A handle space of its own, which
+    /// [`ComputeStep::FunctionTable`](crate::compute_pass::ComputeStep) takes.
+    fn function_table(
+        &mut self,
+        pipeline: Handle,
+        functions: Handle,
+        entries: &[Option<&str>],
+    ) -> Answer<Handle>;
+
+    /// `newAccelerationStructureWithSize:` of the size the device states for the structure, and
+    /// its build (`buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:`) in a
+    /// command buffer of its own, waited for. A handle space of its own, which
+    /// [`ComputeStep::AccelerationStructure`](crate::compute_pass::ComputeStep) takes.
+    fn acceleration_structure(
+        &mut self,
+        spec: &crate::ray_tracing::AccelerationSpec,
+    ) -> Answer<Handle>;
+
+    /// A table of intersection functions ([`crate::ray_tracing::IntersectionTable`]). A handle
+    /// space of its own, which
+    /// [`ComputeStep::IntersectionTable`](crate::compute_pass::ComputeStep) takes.
+    fn intersection_table(
+        &mut self,
+        table: &crate::ray_tracing::IntersectionTable<'_>,
     ) -> Answer<Handle>;
 
     /// `newComputePipelineStateWithDescriptor:options:reflection:error:` of the kernel `caller`
@@ -1194,6 +1241,14 @@ side! { pub trait Side {
         entry: &str,
         buffer_index: u32,
     ) -> Answer<Handle>;
+
+    /// `encodedLength` of the encoder [`Side::argument_encoder`] makes.
+    fn argument_buffer_length(
+        &mut self,
+        library: Handle,
+        entry: &str,
+        buffer_index: u32,
+    ) -> Answer<u64>;
 
     /// `newArgumentEncoderWithArguments:` of the descriptors `arguments` states: the encoder of a
     /// layout a program describes itself rather than taking from a function.
@@ -2162,6 +2217,17 @@ side! { pub trait Side {
         spec: &crate::sparse_query::SparseTextureSpec,
     ) -> Answer<Handle>;
 
+    /// The one-level texture of `request` from a sparse heap of its own, with exactly `mapped`
+    /// mapped before anything reads it, and the uploads' texels of those regions copied in.
+    ///
+    /// A region that is not whole tiles of the device answers a typed failure before anything is
+    /// mapped. No upload reaches a texel nothing maps.
+    fn mapped_texture(
+        &mut self,
+        request: &crate::texture::TextureRequest<'_>,
+        mapped: &[crate::sparse_query::MappedTexels],
+    ) -> Answer<Handle>;
+
     /// What a sparse texture answers of its tiles
     /// ([`crate::sparse_query::SparseTextureFacts`]).
     fn sparse_texture_facts(
@@ -2842,6 +2908,11 @@ pub struct TilePipelineSpec<'a> {
     pub max_total_threads_per_threadgroup: u32,
     /// `threadgroupSizeMatchesTileSize`.
     pub threadgroup_size_matches_tile_size: bool,
+    /// The values the function is made with (`newFunctionWithName:constantValues:error:`), or
+    /// `None` for one made by its name.
+    pub constants: Option<&'a [crate::function_facts::ConstantValue]>,
+    /// `linkedFunctions`: the visible functions of another library the state links, by name.
+    pub linked: Option<(Handle, &'a [&'a str])>,
 }
 
 impl<'a> TilePipelineSpec<'a> {
@@ -2853,6 +2924,8 @@ impl<'a> TilePipelineSpec<'a> {
             attachments,
             max_total_threads_per_threadgroup: limit,
             threadgroup_size_matches_tile_size: false,
+            constants: None,
+            linked: None,
         }
     }
 
@@ -2872,6 +2945,13 @@ impl<'a> TilePipelineSpec<'a> {
         }
         out.extend(self.max_total_threads_per_threadgroup.to_le_bytes());
         out.push(u8::from(self.threadgroup_size_matches_tile_size));
+        out.extend(
+            (self.constants.iter().copied().flatten())
+                .flat_map(crate::function_facts::ConstantValue::words),
+        );
+        for name in self.linked.iter().flat_map(|(_, names)| names.iter()) {
+            out.extend(name.as_bytes());
+        }
         out
     }
 }
@@ -3103,12 +3183,12 @@ pub struct MappedCoordinates {
 /// depth is kept because Metal's is 1 where its own documentation says 0.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RateMapFacts {
-    pub label: Option<String>,
+    pub label: Field<Option<String>>,
     pub screen_size: [u64; 3],
     pub physical_granularity: [u64; 3],
     pub layer_count: u64,
     /// `physicalSizeForLayer:` of each index the case asked about, in that order.
-    pub physical_sizes: Vec<[u64; 3]>,
+    pub physical_sizes: Vec<Field<[u64; 3]>>,
     pub parameter_size: u64,
     pub parameter_align: u64,
 }
@@ -3123,7 +3203,7 @@ impl RateMapFacts {
                 ("depth", Value::Uint(axes[2])),
             ])
         };
-        let label = match &self.label {
+        let label = |label: &Option<String>| match label {
             Some(label) => Value::Variant {
                 name: "Some".to_owned(),
                 payload: Box::new(Value::Lines(vec![label.clone()])),
@@ -3131,7 +3211,7 @@ impl RateMapFacts {
             None => Value::unit_variant("None"),
         };
         let mut node = Node::branch(name, Vec::new())
-            .with(Node::leaf("label", Observed::value(label)))
+            .with(Node::leaf("label", field(&self.label, label)))
             .with(Node::leaf(
                 "screen_size",
                 Observed::value(size(&self.screen_size)),
@@ -3155,7 +3235,7 @@ impl RateMapFacts {
         for (at, axes) in self.physical_sizes.iter().enumerate() {
             node = node.with(Node::leaf(
                 format!("physical_size_for_layer/{at}"),
-                Observed::value(size(axes)),
+                field(axes, size),
             ));
         }
         node
@@ -3214,9 +3294,34 @@ pub struct SurfaceTexture {
     pub length: u64,
     /// The plane the texture covers, whose format and extent it takes.
     pub plane: u32,
+    /// Whether render passes attach the texture too: `MTLTextureUsageRenderTarget` beside
+    /// `MTLTextureUsageShaderRead`.
+    pub rendered: bool,
+    /// `MTLTextureUsagePixelFormatView` beside the usages above: the texture may be viewed as other
+    /// formats of its bytes a texel.
+    pub viewed: bool,
     /// The route the runtime's side makes the surface by. Metal's side lays it as the case states
     /// and reads nothing of it, so it is not one of the case's inputs.
     pub route: SurfaceRoute,
+}
+
+impl SurfaceTexture {
+    /// The bytes that state its layout as a case's input: the surface's and each plane's.
+    pub fn layout(&self) -> Vec<u8> {
+        let mut layout = vec![u8::from(self.planar)];
+        layout.extend(self.length.to_le_bytes());
+        layout.extend(self.plane.to_le_bytes());
+        for plane in &self.planes {
+            layout.extend(plane.format.as_raw().to_le_bytes());
+            for word in plane.size {
+                layout.extend(word.to_le_bytes());
+            }
+            for word in [plane.texel, plane.offset, plane.bytes_per_row] {
+                layout.extend(word.to_le_bytes());
+            }
+        }
+        layout
+    }
 }
 
 /// How the runtime's consumer makes a [`SurfaceTexture`]'s surface for one decoder
@@ -3655,12 +3760,6 @@ pub enum MeshStep {
         offset: u64,
         index: u32,
     },
-    /// `setFragmentBuffer:offset:atIndex:`.
-    FragmentBuffer {
-        buffer: Handle,
-        offset: u64,
-        index: u32,
-    },
     /// `setMeshBytes:length:atIndex:`.
     MeshBytes { bytes: Vec<u8>, index: u32 },
     /// `setObjectBufferOffset:atIndex:`.
@@ -3736,7 +3835,6 @@ impl MeshStep {
             MeshStep::ObjectBytes { .. } => "setObjectBytes",
             MeshStep::ObjectThreadgroupMemoryLength { .. } => "setObjectThreadgroupMemoryLength",
             MeshStep::MeshBuffer { .. } => "setMeshBuffer",
-            MeshStep::FragmentBuffer { .. } => "setFragmentBuffer",
             MeshStep::MeshBytes { .. } => "setMeshBytes",
             MeshStep::ObjectBufferOffset { .. } => "setObjectBufferOffset",
             MeshStep::MeshBufferOffset { .. } => "setMeshBufferOffset",

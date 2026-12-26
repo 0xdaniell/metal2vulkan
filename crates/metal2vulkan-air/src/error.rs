@@ -750,7 +750,8 @@ pub enum Feature {
     DereferenceLoadedPointer,
     /// A resource handle used as a byte pointer, or conflicting handle provenance.
     HandleAsPointer,
-    /// A constant global whose address escapes.
+    /// A program-scope constant that holds what has no bytes: a function's address read as data, or a
+    /// constant expression other than the address of another constant.
     ConstantGlobalEscaping,
     /// Threadgroup memory above the device limit.
     ThreadgroupMemorySize,
@@ -775,8 +776,6 @@ pub enum Feature {
     /// A pixel or vertex format not supported for the required use; a use the format alone does not
     /// name, such as a blend or a read of a colour attachment, names its cause (`FormatCause`).
     Format,
-    /// Divergent implicit-LOD sampling or LOD query through a multi-candidate handle.
-    DivergentImplicitLod,
     /// `min_lod_clamp` without `shaderResourceMinLod`.
     MinLodClamp,
     /// A texel offset the device cannot apply: outside its range, dynamic without the features
@@ -784,11 +783,6 @@ pub enum Feature {
     TexelOffset,
     /// Gather with non-constant offsets or components.
     GatherExtended,
-    /// A bicubic sample of a texture of a format Metal holds in two planes (`YCBCR10_420_2P`,
-    /// `RGB10A8_2P_XR10`), at a slot `LoweringInputs::two_plane_slots` names or through a handle
-    /// in a function lowered under `LoweringInputs::two_plane_handles`: the filter over the
-    /// converted texels is not built.
-    TwoPlaneBicubic,
     /// Multisampled storage images.
     StorageImageMultisample,
     /// Storage images in the vertex stage.
@@ -1046,17 +1040,12 @@ pub enum Feature {
     /// ([`PrivateRenderField`]). Metal's answer for each was measured; building it is open work.
     PrivateRenderState(PrivateRenderField),
     /// An argument bound at program scope (MSL 3.2's `!air.global_bindings`) at a slot that a
-    /// parameter of the entry, or another binding it reads, binds with another role or type. Metal takes it: on an Apple M3 Max under macOS
-    /// 27.0.1, a `device float *` and a `constant uint *` bound at one index read the one buffer
-    /// bound there.
+    /// parameter of the entry, or another binding it reads, binds with another role or type. The
+    /// language allows one index for several names of one type alone (MSL 4.1 §5.9); on an Apple M3
+    /// Max under macOS 27.0.1, a `device float *` and a `constant uint *` bound at one index read
+    /// the one buffer bound there.
     /// Basis: metal-takes (an Apple M3 Max under macOS 27.0.1)
     ProgramScopeSharedSlot,
-    /// A program-scope binding in the module of a function a pipeline links (a visible function,
-    /// or a dynamic library's). Metal takes it: on an Apple M3 Max under macOS 27.0.1, a kernel's
-    /// pipeline links another library's visible function, which reads the buffer the kernel's
-    /// stage binds at the global's index.
-    /// Basis: metal-takes (an Apple M3 Max under macOS 27.0.1)
-    ProgramScopeLinked,
     /// A read of an argument bound at program scope other than a load of the pointer or handle its
     /// global holds (`xcrun metal` 32023.928 writes every read as one, `&p` and a copied array of
     /// textures included), a read of an acceleration structure or a function table bound there, and
@@ -1146,8 +1135,8 @@ pub enum LowerFamily {
 #[non_exhaustive]
 pub enum GenericPointer {
     /// Pointers of two address spaces reach it, as the run picks, and something reads it that
-    /// taking it apart into a pointer of each does not cover: it is stored, held in an aggregate,
-    /// passed to a call, made an integer or ordered against another.
+    /// taking it apart into a pointer of each does not cover: it is stored in memory other than the
+    /// thread's own, held in an aggregate or passed to a call.
     TwoSpaces,
     /// It is loaded from thread memory other than an allocation whose every use the translation
     /// sees and whose generic pointers no other write may overlap, or from shared memory a copy of
@@ -1159,8 +1148,9 @@ pub enum GenericPointer {
     /// is [`GenericPointer::Memory`], a call's [`GenericPointer::Call`]), a part taken from a
     /// constant aggregate, or a constant expression in an aggregate constant.
     Aggregate,
-    /// It crosses a call, alone or in an aggregate: a call's argument or result (other than a
-    /// space query's pointer), a parameter, or the returned value.
+    /// It crosses a call, alone or in an aggregate: a call's argument or result (other than the
+    /// pointer of a space query, of an atomic or of a copy or a fill of memory), a parameter, or the
+    /// returned value.
     Call,
     /// It is made from an integer (`inttoptr`), or is a constant that is no address space's
     /// pointer made generic.
@@ -1352,8 +1342,6 @@ pub enum LinkProblem {
 pub enum Limit {
     /// Instructions after inlining.
     InlinedInstructions,
-    /// Structurizer output blocks, `4(n+e)+1024`.
-    OutputBlocks,
     /// Irreducible nesting depth.
     IrreducibleDepth,
     /// Emitted SPIR-V words.

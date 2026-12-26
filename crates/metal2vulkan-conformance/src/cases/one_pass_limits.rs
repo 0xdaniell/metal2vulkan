@@ -11,6 +11,8 @@
 //!   viewports that a vertex function chooses from.
 //! - `color-fetched-from-a-level-slice-or-plane`: `[[color(0)]]` of an attachment past its
 //!   texture's first level, slice or plane.
+//! - `color-fetched-from-a-cubes-face`: the same of a cube's first and last face, and of a face of its
+//!   second level.
 //! - `interpolated-at-samples-of-custom-positions`.
 //! - `eight-colors-one-of-two-planes`: a pass of Metal's eight colours, the first of them of the
 //!   two-plane extended-range format, whose alpha lies in a plane of its own.
@@ -53,7 +55,7 @@ use crate::values::{LoadAction, SamplePosition, StoreAction};
 use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
 use metal2vulkan::metal::{
     CompareFunction, DepthClipMode, PixelFormat, PrimitiveTopologyClass, PrimitiveType,
-    TessellationFactorStepFunction, TextureUsage,
+    TessellationFactorStepFunction, TextureType, TextureUsage,
 };
 
 /// Every case of the family.
@@ -62,6 +64,8 @@ pub fn all() -> Vec<Scene> {
         Scene::new("depth-at-custom-positions", depth_at_positions),
         Scene::new("depth-ranges-past-the-viewport", ranges),
         Scene::new("color-fetched-from-a-level-slice-or-plane", fetched)
+            .announcing(&[Degradation::UnorderedFetchWithinDraw]),
+        Scene::new("color-fetched-from-a-cubes-face", fetched_face)
             .announcing(&[Degradation::UnorderedFetchWithinDraw]),
         Scene::new("interpolated-at-samples-of-custom-positions", at_samples),
         Scene::new("eight-colors-one-of-two-planes", eight_colors),
@@ -77,14 +81,14 @@ pub fn all() -> Vec<Scene> {
     ]
 }
 
-const FIXTURE: &str = "shader_programs/attachment_texels";
+pub(super) const FIXTURE: &str = "shader_programs/attachment_texels";
 const COLOR: PixelFormat = PixelFormat::RGBA16Float;
 const DEPTH: PixelFormat = PixelFormat::Depth32Float;
 const SIZE: [u32; 2] = [16, 8];
 
 const WHOLE: [f32; 4] = [-1.0, -1.0, 1.0, 1.0];
-const LEFT: [f32; 4] = [-1.0, -1.0, 0.0, 1.0];
-const RIGHT: [f32; 4] = [0.0, -1.0, 1.0, 1.0];
+pub(super) const LEFT: [f32; 4] = [-1.0, -1.0, 0.0, 1.0];
+pub(super) const RIGHT: [f32; 4] = [0.0, -1.0, 1.0, 1.0];
 
 const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
 const NOTHING: [f64; 4] = [0.0; 4];
@@ -99,7 +103,7 @@ fn place(b: &mut Bench<'_>, edges: [f32; 4], depths: [f32; 2]) -> Result<Handle,
 }
 
 /// A draw of one box at `depth` in `color`.
-fn boxed(
+pub(super) fn boxed(
     b: &mut Bench<'_>,
     edges: [f32; 4],
     depth: f32,
@@ -279,6 +283,14 @@ fn ranges(b: &mut Bench<'_>) {
     }
 }
 
+/// One row of a fetch: the texture's shape, the part its first pass and its last passes render, and
+/// the part each is shown by with that part's size.
+struct FetchedRow {
+    name: &'static str,
+    shape: TargetShape,
+    parts: [(AttachmentPlace, ReadAt, [u32; 2]); 2],
+}
+
 fn fetched(b: &mut Bench<'_>) {
     type Placed = fn(u32) -> AttachmentPlace;
     let places: [(_, _, Placed); 3] = [
@@ -287,34 +299,79 @@ fn fetched(b: &mut Bench<'_>) {
         ("plane", TargetShape::volume(2), AttachmentPlace::plane),
     ];
     for (name, shape, placed) in places {
-        b.row(name, |b| {
-            let texture = b.target(&TargetSpec::read(COLOR, SIZE).shaped(shape))?;
-            let colors = [Some(ColorState::new(COLOR))];
-            let spec = RenderPipelineSpec::new("at_box", "at_fetched", &colors);
-            let mut steps = vec![RenderStep::Pipeline(b.pipeline(FIXTURE, &spec)?)];
-            steps.extend(boxed(b, LEFT, 0.5, RED)?);
-            let laid = |at, color| {
-                let color = PassColor::cleared(texture, color).placed(placed(at));
-                whole(RenderPass::clearing(vec![color]))
+        let part = |at| {
+            let (read, size) = match name {
+                "level" => (ReadAt::new(at, 0), TargetShape::level_size(SIZE, at)),
+                "slice" => (ReadAt::new(0, at), SIZE),
+                _ => (ReadAt::depth_plane(at), SIZE),
             };
-            let color = PassColor::loaded(texture).placed(placed(1));
-            b.render(&[
-                laid(0, BLUE),
-                laid(1, [0.25, 0.5, 0.75, 0.0]),
-                whole(RenderPass::clearing(vec![color]).drawing(steps)),
-            ])?;
-            for at in 0..2 {
-                let (read, size) = match name {
-                    "level" => (ReadAt::new(at, 0), TargetShape::level_size(SIZE, at)),
-                    "slice" => (ReadAt::new(0, at), SIZE),
-                    _ => (ReadAt::depth_plane(at), SIZE),
-                };
-                let texels = b.texels_at(texture, (read, Plane::Whole), size, Element::F16, 4)?;
-                b.shows(&format!("{name}-{at}"), texels, Element::F16, 4 * size[0]);
-            }
-            Ok(())
-        });
+            (placed(at), read, size)
+        };
+        let parts = [part(0), part(1)];
+        fetched_row(b, &FetchedRow { name, shape, parts });
     }
+}
+
+fn fetched_face(b: &mut Bench<'_>) {
+    let cube = TargetShape {
+        texture_type: TextureType::Cube,
+        levels: 2,
+        array_length: 1,
+        depth: 1,
+    };
+    // The face the draw's pass renders beside another of its level.
+    for (name, level, [other, face]) in [
+        ("first-face", 0, [1, 0]),
+        ("last-face", 0, [4, 5]),
+        ("third-face-of-level-1", 1, [0, 2]),
+    ] {
+        let part = |slice| {
+            let place = AttachmentPlace {
+                level,
+                ..AttachmentPlace::slice(slice)
+            };
+            let size = TargetShape::level_size([SIZE[0]; 2], level);
+            (place, ReadAt::new(level, slice), size)
+        };
+        let parts = [part(other), part(face)];
+        let shape = cube;
+        fetched_row(b, &FetchedRow { name, shape, parts });
+    }
+}
+
+/// Clears the row's two parts, then loads the second and draws the left half of it, each pixel from
+/// the colour under it, and shows both.
+fn fetched_row(b: &mut Bench<'_>, row: &FetchedRow) {
+    let &FetchedRow { name, shape, parts } = row;
+    b.row(name, |b| {
+        let size = match shape.texture_type {
+            TextureType::Cube => [SIZE[0]; 2],
+            _ => SIZE,
+        };
+        let texture = b.target(&TargetSpec::read(COLOR, size).shaped(shape))?;
+        let colors = [Some(ColorState::new(COLOR))];
+        let spec = RenderPipelineSpec::new("at_box", "at_fetched", &colors);
+        let mut steps = vec![RenderStep::Pipeline(b.pipeline(FIXTURE, &spec)?)];
+        steps.extend(boxed(b, LEFT, 0.5, RED)?);
+        let [first, second] = parts;
+        let laid = |(place, ..): (AttachmentPlace, ReadAt, [u32; 2]), color| {
+            whole(RenderPass::clearing(vec![PassColor::cleared(
+                texture, color,
+            )
+            .placed(place)]))
+        };
+        let color = PassColor::loaded(texture).placed(second.0);
+        b.render(&[
+            laid(first, BLUE),
+            laid(second, [0.25, 0.5, 0.75, 0.0]),
+            whole(RenderPass::clearing(vec![color]).drawing(steps)),
+        ])?;
+        for (at, (_, read, size)) in parts.into_iter().enumerate() {
+            let texels = b.texels_at(texture, (read, Plane::Whole), size, Element::F16, 4)?;
+            b.shows(&format!("{name}-{at}"), texels, Element::F16, 4 * size[0]);
+        }
+        Ok(())
+    });
 }
 
 fn at_samples(b: &mut Bench<'_>) {
@@ -519,7 +576,7 @@ fn read_shared(b: &mut Bench<'_>) {
         let target = b.texture(&request)?;
         let depth = b.target(&TargetSpec::plain(DEPTH, SIZE))?;
         let depth = PassDepth::cleared(depth, 1.0).stored(StoreAction::DontCare);
-        let steps = read_left(b, target, FORMAT, Some(DEPTH))?;
+        let steps = read_left(b, target, &[FORMAT], Some(DEPTH))?;
         b.render(&[whole(
             RenderPass::clearing(vec![PassColor::loaded(target)])
                 .with_depth(depth)
@@ -553,7 +610,7 @@ fn read_shared(b: &mut Bench<'_>) {
                 conversion: Some((YCbCrRange::Full, YCbCrMatrix::Bt601)),
             },
         )?;
-        let steps = read_left(b, target, FORMAT, None)?;
+        let steps = read_left(b, target, &[FORMAT], None)?;
         b.render(&[whole(
             RenderPass::clearing(vec![PassColor::loaded(target)]).drawing(steps),
         )])?;
@@ -561,14 +618,17 @@ fn read_shared(b: &mut Bench<'_>) {
     });
 }
 
-/// The steps of a draw of `target`'s right half in the colours of its left one.
-fn read_left(
+/// The steps of a draw of `target`'s right half in the colours of its left one, in a pass of
+/// attachments of `formats`.
+pub(super) fn read_left(
     b: &mut Bench<'_>,
     target: Handle,
-    format: PixelFormat,
+    formats: &[PixelFormat],
     depth: Option<PixelFormat>,
 ) -> Result<Vec<RenderStep>, Abort> {
-    let colors = [Some(ColorState::new(format))];
+    let colors: Vec<_> = (formats.iter())
+        .map(|&format| Some(ColorState::new(format)))
+        .collect();
     let spec = RenderPipelineSpec::new("at_box", "at_texel", &colors).depth_stencil(depth, None);
     let mut steps = vec![
         RenderStep::Pipeline(b.pipeline(FIXTURE, &spec)?),

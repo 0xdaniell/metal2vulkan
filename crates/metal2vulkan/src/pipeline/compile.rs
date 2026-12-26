@@ -51,7 +51,9 @@ use crate::library::{
 use crate::lower::dispatch::LocalSizeForm;
 use crate::lower::insert_sorted;
 use crate::lower::select::{LowerInputs, Plan};
-use crate::pipeline::artifact::{KernelBuffers, PrecisionNote, StrategyCensus, StrategyUse};
+use crate::pipeline::artifact::{
+    ConstantData, KernelBuffers, PrecisionNote, StrategyCensus, StrategyUse,
+};
 use crate::pipeline::compile::key::{DynamicKey, LinkedKey};
 use crate::pipeline::descriptor::{
     ColorAttachmentDescriptor, DynamicLibraries, FunctionDescriptor, LinkedFunction,
@@ -654,6 +656,8 @@ pub(crate) fn argument_buffer_layout(
                 let (decoded, req) = opened(r, m)?;
                 let decoded_layout = {
                     let ep = air::canon::select(&decoded.module, &decoded.abi, &req.entry)?;
+                    let ep = std::borrow::Cow::Borrowed(ep);
+                    let ep = reflection::with_program_scope(ep, &decoded.module, &decoded.abi, m)?;
                     argument_buffer::entry_layout(&ep.params, &decoded.abi.structs, index, m)
                 };
                 match decoded_layout {
@@ -733,6 +737,7 @@ pub(crate) fn stage_reflection(
                     && !reflection::specialization_decides_reads(&decoded.abi)
                 {
                     let ep = bound_entry(&decoded.module, ep, req.open_cl_mode)?;
+                    let ep = reflection::with_program_scope(ep, &decoded.module, &decoded.abi, m)?;
                     return Ok(reflection::StageReflection {
                         bindings: reflection::bindings(
                             &ep,
@@ -743,7 +748,7 @@ pub(crate) fn stage_reflection(
                         attributes: reflection::read_attributes(&ep)?,
                     });
                 }
-                let before = reflection::UnspecializedReads::of(&decoded.module, &decoded.abi, ep);
+                let before = reflection::UnspecializedReads::of(&decoded, ep, m)?;
                 let spec = specialize_request(decoded, &req, r, m)?;
                 let read = reflection::specialized_reads(&spec, &before)?;
                 Ok(reflection::StageReflection {
@@ -1636,7 +1641,7 @@ pub(crate) fn specialized_properties(
                 {
                     return reflection::entry_properties(ep);
                 }
-                let before = reflection::UnspecializedReads::of(&decoded.module, &decoded.abi, ep);
+                let before = reflection::UnspecializedReads::of(&decoded, ep, m)?;
                 let spec = air::specialize_linked(decoded, &req, &[], m)?;
                 reflection::entry_properties(&reflection::specialized_reads(&spec, &before)?)
             },
@@ -2907,6 +2912,7 @@ impl Specialized {
             undefined_reads,
             opencl_math,
             function_tables,
+            bound_at_program_scope,
             call_stack,
             unmeasured_speculation,
         } = spec;
@@ -2935,6 +2941,7 @@ impl Specialized {
             && *undefined_reads == o.undefined_reads
             && *opencl_math == o.opencl_math
             && *function_tables == o.function_tables
+            && *bound_at_program_scope == o.bound_at_program_scope
             && *call_stack == o.call_stack
             && *unmeasured_speculation == o.unmeasured_speculation
             && *module == o.module
@@ -2953,11 +2960,13 @@ fn specialize_unweighed(r: &Request<'_>, m: &mut Meter) -> Result<Specialized, E
     #[cfg(test)]
     tests::inject::panic_if_armed();
     let (decoded, req) = opened(r, m)?;
-    // Only a module that declares function constants needs them; specialization selects the
-    // entry the same way.
-    let before = if reflection::specialization_decides_reads(&decoded.abi) {
+    // Only a module that declares function constants, or that binds at program scope, needs them;
+    // specialization selects the entry the same way.
+    let before = if reflection::specialization_decides_reads(&decoded.abi)
+        || !decoded.abi.global_bindings.is_empty()
+    {
         let ep = air::canon::select(&decoded.module, &decoded.abi, &req.entry)?;
-        reflection::UnspecializedReads::of(&decoded.module, &decoded.abi, ep)
+        reflection::UnspecializedReads::of(&decoded, ep, m)?
     } else {
         reflection::UnspecializedReads::default()
     };
@@ -3524,7 +3533,7 @@ fn lower_bounded<K>(
         reflection,
         constant_data: (plan.families.access.blob.as_ref())
             .filter(|b| b.device)
-            .map(|b| b.bytes.clone()),
+            .map(|b| ConstantData::new(b.bytes.clone(), b.addresses.clone())),
     });
     Ok((artifact, plan, kept))
 }

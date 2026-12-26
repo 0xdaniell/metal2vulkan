@@ -258,7 +258,7 @@ const WRITES: &[(&str, &str, Ordered)] = &[
         Ordered::Marked,
     ),
     ("render_encoder.rs", "resolve_loaded", Ordered::Marked),
-    ("render_encoder.rs", "resolve_planes", Ordered::Marked),
+    ("render_encoder.rs", "resolve_behind", Ordered::Marked),
     ("render_encoder.rs", "shadow_copies", Ordered::Closed),
     ("render_encoder.rs", "store_converted", Ordered::Marked),
     ("visibility.rs", "write", Ordered::Marked),
@@ -274,7 +274,15 @@ const WRITES: &[(&str, &str, Ordered)] = &[
     ("indirect.rs", "command_buffer", Ordered::Caller),
     ("indirect.rs", "template", Ordered::Caller),
     ("submit.rs", "restore", Ordered::Caller),
+    ("texture.rs", "copy", Ordered::Caller),
+    ("replaces.rs", "record", Ordered::Caller),
     ("texture.rs", "record", Ordered::Caller),
+    // The CPU's accesses of a surface's plane in the copy form: `replace_region`'s bytes go into the
+    // block in the uploads' command buffer (`Work::write`), ahead of the next submission's command
+    // buffers, and the last upload of a submission ends with that barrier; `read`'s copy goes out to
+    // staging in the same command buffer, ends with the host's barrier, and the call waits for it.
+    ("texture.rs", "replace_region", Ordered::Caller),
+    ("texture.rs", "read", Ordered::Caller),
     ("contents.rs", "export_samples", Ordered::Caller),
     ("contents.rs", "import_samples", Ordered::Caller),
     ("contents.rs", "record_contents", Ordered::Caller),

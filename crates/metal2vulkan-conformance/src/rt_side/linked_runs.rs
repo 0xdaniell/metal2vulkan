@@ -5,7 +5,7 @@ use super::states::refuses_as_metal;
 use super::{waited_for, RtDevice, RtSide, WAIT};
 use crate::case::{Answer, Failure, Handle, Side};
 use crate::function_facts::constant_values;
-use crate::linked_runs::{word_bytes, LinkedOutcome, LinkedRun, MadeBy, Ran, Second};
+use crate::linked_runs::{texels, word_bytes, LinkedOutcome, LinkedRun, MadeBy, Ran, Second};
 use crate::transcript::{Negative, Value};
 use metal2vulkan::error::{Error, RuntimeInput};
 use metal2vulkan::pipeline::LinkedFunctions;
@@ -94,6 +94,10 @@ impl RtSide<'_> {
                 false => linked = linked.with_function(function),
             }
         }
+        for (name, of) in &run.groups {
+            let functions = of.iter().map(|at| held[*at].clone()).collect();
+            linked.groups.insert((*name).to_owned(), functions);
+        }
         let entry = (caller.function(run.entry)).map_err(|error| on.translation_failure(&error))?;
         let mut entry = rt::FunctionDescriptor::new(entry).with_linked(linked);
         match &run.made {
@@ -147,7 +151,7 @@ impl RtSide<'_> {
         let length = run.words as usize * 4;
         let out = self.zeroed_buffer(length)?;
         let second = match &run.second {
-            Second::Unbound | Second::Table(_) => None,
+            Second::Unbound | Second::Table(_) | Second::Texels(_) => None,
             Second::Output => Some(self.zeroed_buffer(length)?),
             Second::Words(words) => Some(self.buffer(&word_bytes(words))?),
             Second::TableIds { at, tables: ids } => {
@@ -158,6 +162,10 @@ impl RtSide<'_> {
                 }
                 Some(self.buffer(&bytes)?)
             }
+        };
+        let sampled = match &run.second {
+            Second::Texels(words) => Some(texels(self, words)?),
+            _ => None,
         };
         let depths = match &run.recursion {
             Some(recursion) => Some(self.buffer(&word_bytes(&recursion.depths))?),
@@ -173,6 +181,9 @@ impl RtSide<'_> {
         }
         if let Second::Table(at) = run.second {
             (encoder.set_visible_function_table(Some(&tables[at]), 1)).map_err(of_rt)?;
+        }
+        if let Some(sampled) = sampled {
+            (encoder.set_texture(Some(self.held_texture(sampled)?), 0)).map_err(of_rt)?;
         }
         if let Some(depths) = depths {
             (encoder.set_buffer(Some(self.held(depths)?), 0, 2)).map_err(of_rt)?;

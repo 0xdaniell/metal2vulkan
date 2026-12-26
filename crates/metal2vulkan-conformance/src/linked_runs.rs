@@ -10,9 +10,11 @@
 //! pipelines as the function is made and some as the state is made, and what a program sees of
 //! either is that it has no pipeline.
 
-use crate::case::{Answer, Failure};
+use crate::case::{Answer, Failure, Handle, Side};
 use crate::function_facts::ConstantValue;
+use crate::texture::{TextureRequest, Upload};
 use crate::transcript::{ByteLayout, Element, Node, NodeName, Observed, Value};
+use metal2vulkan::metal::PixelFormat;
 
 /// Which library a linked function comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +116,8 @@ pub enum Second {
     Words(Vec<u32>),
     /// The table of this number.
     Table(usize),
+    /// Nothing; at texture index 0 a one-row `RGBA32Float` texture of these values.
+    Texels(Vec<u32>),
     /// An argument buffer holding the resource IDs of two tables from byte `at` on, the null
     /// table's, 0, for `None`. The tables are resident.
     TableIds {
@@ -131,6 +135,8 @@ pub struct LinkedRun {
     pub made: MadeBy,
     /// `MTLLinkedFunctions`' `functions` and `binaryFunctions`, each list in this order.
     pub linked: Vec<Linked>,
+    /// `groups`: each name and the functions of it, by their numbers in `linked`.
+    pub groups: Vec<(&'static str, Vec<usize>)>,
     /// The binary functions added to the made state
     /// (`newComputePipelineStateWithAdditionalBinaryFunctions:error:`), a call for each list, each
     /// of the state the last one made. A function that is not [`Linked::binary`] is one made by
@@ -171,6 +177,7 @@ impl LinkedRun {
             entry,
             made: MadeBy::Name,
             linked: Vec::new(),
+            groups: Vec::new(),
             added: Vec::new(),
             tables: Vec::new(),
             second: Second::Unbound,
@@ -201,6 +208,9 @@ impl LinkedRun {
         out.extend(format!("{:?}{:?}", self.tables, self.second).into_bytes());
         out.extend(self.threads.to_le_bytes());
         out.extend(self.words.to_le_bytes());
+        if !self.groups.is_empty() {
+            out.extend(format!("groups {:?}", self.groups).into_bytes());
+        }
         if let Some(recursion) = &self.recursion {
             out.extend(format!("{recursion:?}").into_bytes());
         }
@@ -211,6 +221,16 @@ impl LinkedRun {
 /// `words` as a buffer holds them.
 pub fn word_bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+/// The texture of [`Second::Texels`]' `words`, made on `side`.
+pub(crate) fn texels(side: &mut dyn Side, words: &[u32]) -> Answer<Handle> {
+    let bytes = word_bytes(words);
+    let width = words.len() as u32 / 4;
+    let upload = [Upload::level_0([width, 1], 16 * width, 1, &bytes)];
+    let mut request = TextureRequest::read_2d(PixelFormat::RGBA32Float.as_raw(), width, 1);
+    request.uploads = &upload;
+    side.texture(&request)
 }
 
 /// What a [`LinkedRun`] came to.

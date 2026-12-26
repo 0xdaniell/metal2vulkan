@@ -12,9 +12,9 @@ use crate::case::{Answer, Failure, Handle, PassOutcome, Side};
 use crate::compute_pass::{ComputePass, ComputeStep};
 use crate::function_facts::{ConstantAt, ConstantValue};
 use crate::render::{
-    let_go, AttachmentPlace, CommitsAt, MeshPipelineSpec, NewFunctions, NewPipelines, Queued,
-    Released, RenderPass, RenderPipelineSpec, RenderStep, RenderWork, ScissorBox, StageFunction,
-    StepResource, TargetSpec, ViewportRect,
+    let_go, AttachmentPlace, BlitStep, BufferRows, CommitsAt, MeshPipelineSpec, NewFunctions,
+    NewPipelines, Queued, Released, RenderPass, RenderPipelineSpec, RenderStep, RenderWork,
+    ScissorBox, StageFunction, StageLinked, StepResource, TargetSpec, TexelPlace, ViewportRect,
 };
 use crate::transcript::{Negative, Value};
 use crate::values::{
@@ -22,7 +22,8 @@ use crate::values::{
     StoreActionOptions, VisibilityResultMode, VisibilityResultType,
 };
 use crate::work::Plane;
-use metal2vulkan::metal::{DataType, PrimitiveType, TriangleFillMode};
+use metal2vulkan::metal::{DataType, PixelFormat, PrimitiveType, TriangleFillMode};
+use metal2vulkan::pipeline::LinkedFunctions;
 use metal2vulkan_runtime as rt;
 
 /// A typed error of the runtime as the failure it records.
@@ -36,6 +37,24 @@ fn flat_place(origin: [u32; 2]) -> rt::TexturePlace {
         slice: 0,
         level: 0,
         origin: [origin[0], origin[1], 0],
+    }
+}
+
+/// The runtime's place for a case's.
+const fn texel_place(place: &TexelPlace) -> rt::TexturePlace {
+    rt::TexturePlace {
+        slice: place.at.slice,
+        level: place.at.level,
+        origin: [place.origin[0], place.origin[1], place.at.depth_plane],
+    }
+}
+
+/// The runtime's layout of rows of `size` texels in a buffer.
+fn rows_layout(rows: &BufferRows, size: [u32; 2]) -> rt::BufferLayout {
+    rt::BufferLayout {
+        offset: rows.offset,
+        bytes_per_row: rows.row_pitch.into(),
+        bytes_per_image: u64::from(rows.row_pitch) * u64::from(size[1]),
     }
 }
 
@@ -60,8 +79,11 @@ fn written_by_the_host(piece: &RenderWork) -> bool {
     )
 }
 
-/// What a committed command buffer ended with, waited for within [`WAIT`].
-fn ended(command_buffer: &rt::CommandBuffer, refused: Vec<Option<Failure>>) -> PassOutcome {
+/// What a committed command buffer ended with, waited for within [`WAIT`]. Behind the pieces'
+/// refusals come those of the executions it left for its commit, which had answered `Ok`.
+fn ended(command_buffer: &rt::CommandBuffer, mut refused: Vec<Option<Failure>>) -> PassOutcome {
+    let late = command_buffer.take_refused_executions();
+    refused.extend(late.iter().map(|error| Some(Failure::of_rt(error))));
     let Some(word) = waited_for(command_buffer, WAIT) else {
         return PassOutcome {
             refused,
@@ -364,13 +386,27 @@ impl RtSide<'_> {
     }
 
     /// The function `stage` names, of `library` where it names none of its own.
-    fn stage_source(&self, library: Handle, stage: &StageFunction<'_>) -> Answer<rt::StageSource> {
+    fn stage_source(
+        &self,
+        library: Handle,
+        stage: &StageFunction<'_>,
+        linked: Option<StageLinked<'_>>,
+    ) -> Answer<rt::StageSource> {
         let named = stage.library.unwrap_or(library);
         let function = (self.held_library(named)?.function(stage.entry))
             .map_err(|error| self.on.translation_failure(&error))?;
         let mut function = rt::FunctionDescriptor::new(function);
         if let Some(constants) = stage.constants {
             function.constants = crate::function_facts::constant_values(constants);
+        }
+        if let Some(linked) = linked {
+            let mut functions = LinkedFunctions::new();
+            for name in linked.functions {
+                let linked = (self.held_library(named)?.function(name))
+                    .map_err(|error| self.on.translation_failure(&error))?;
+                functions = functions.with_function(linked);
+            }
+            function = function.with_linked(functions);
         }
         Ok(rt::StageSource::Function(function))
     }
@@ -382,21 +418,107 @@ impl RtSide<'_> {
         library: Handle,
         spec: &MeshPipelineSpec<'_>,
     ) -> Answer<Handle> {
-        let stage = |stage: &StageFunction<'_>| self.stage_source(library, stage);
+        let stage = |stage: &StageFunction<'_>| self.stage_source(library, stage, None);
         let mut descriptor = rt::MeshPipelineDescriptor::new(stage(&spec.mesh)?);
         descriptor.object = spec.object.as_ref().map(stage).transpose()?;
         descriptor.fragment = spec.fragment.as_ref().map(stage).transpose()?;
         for (at, color) in spec.colors.iter().enumerate() {
             let slot = (descriptor.color_attachments.get_mut(at))
                 .ok_or_else(|| Failure::named("NoSuchAttachment", format!("color {at}")))?;
-            *slot = Some(super::fields::color_descriptor(color));
+            // Metal's own `MTLPixelFormatInvalid`, an attachment the state has none of.
+            if color.format != PixelFormat::Invalid {
+                *slot = Some(super::fields::color_descriptor(color));
+            }
         }
         descriptor.max_vertex_amplification_count = spec.max_amplification;
+        descriptor.rasterization_enabled = spec.rasterization;
+        descriptor.support_indirect_command_buffers = spec.indirect_commands;
+        descriptor.raster_sample_count = spec.samples;
+        descriptor.depth_format = spec.depth_format;
+        descriptor.stencil_format = spec.stencil_format;
         let on = self.on;
         let state = (on.device)
             .new_mesh_render_pipeline_state(&descriptor, |samplers| Ok(on.sampler_ids(samplers)))
             .map_err(|error| on.failure(&error))?;
         Ok(keep(&mut self.render_pipelines, state))
+    }
+
+    /// One command of a blit encoder.
+    fn encode_blit_step(&self, blit: &mut rt::BlitCommandEncoder, step: &BlitStep) -> Answer<()> {
+        let whole = |size: &[u32; 2]| [size[0], size[1], 1];
+        let done = match step {
+            BlitStep::Across {
+                from,
+                from_place,
+                size,
+                into,
+                into_place,
+            } => blit.copy_from_texture(
+                self.held_texture(*from)?,
+                texel_place(from_place),
+                whole(size),
+                self.held_texture(*into)?,
+                texel_place(into_place),
+            ),
+            BlitStep::In {
+                from,
+                size,
+                into,
+                into_place,
+                plane,
+            } => blit.copy_from_buffer_with_options(
+                self.held(from.buffer)?,
+                rows_layout(from, *size),
+                whole(size),
+                self.held_texture(*into)?,
+                texel_place(into_place),
+                option_of(*plane)?,
+            ),
+            BlitStep::Out {
+                from,
+                from_place,
+                size,
+                into,
+                plane,
+            } => blit.copy_from_texture_to_buffer_with_options(
+                self.held_texture(*from)?,
+                texel_place(from_place),
+                whole(size),
+                self.held(into.buffer)?,
+                rows_layout(into, *size),
+                option_of(*plane)?,
+            ),
+            BlitStep::Bytes {
+                from,
+                from_offset,
+                into,
+                into_offset,
+                length,
+            } => blit.copy_from_buffer_to_buffer(
+                self.held(*from)?,
+                *from_offset,
+                self.held(*into)?,
+                *into_offset,
+                *length,
+            ),
+            BlitStep::Fill {
+                buffer,
+                offset,
+                length,
+                value,
+            } => blit.fill_buffer(self.held(*buffer)?, *offset..*offset + *length, *value),
+            BlitStep::Mipmaps(texture) => blit.generate_mipmaps(self.held_texture(*texture)?),
+            BlitStep::Synchronize(resource) => blit.synchronize_resource(match resource {
+                StepResource::Texture(texture) => {
+                    rt::Resource::Texture(self.held_texture(*texture)?)
+                }
+                StepResource::Buffer(buffer) => rt::Resource::Buffer(self.held(*buffer)?),
+                StepResource::Commands(_) => {
+                    return Err(Failure::unavailable("synchronizeResource: of commands"));
+                }
+            }),
+        };
+        done.map_err(|error| Failure::of_rt(&error))
     }
 
     /// `newRenderPipelineStateWithDescriptor:error:` of the descriptor the spec states, but for the
@@ -420,9 +542,18 @@ impl RtSide<'_> {
         library: Handle,
         spec: &RenderPipelineSpec<'_>,
     ) -> Answer<rt::RenderPipelineDescriptor> {
-        let stage = |stage: &StageFunction<'_>| self.stage_source(library, stage);
-        let mut descriptor = rt::RenderPipelineDescriptor::new(stage(&spec.vertex)?);
-        descriptor.fragment = spec.fragment.as_ref().map(stage).transpose()?;
+        let [vertex, fragment] = spec.linked;
+        let mut descriptor =
+            rt::RenderPipelineDescriptor::new(self.stage_source(library, &spec.vertex, vertex)?);
+        descriptor.fragment = (spec.fragment.as_ref())
+            .map(|stage| self.stage_source(library, stage, fragment))
+            .transpose()?;
+        if let Some(linked) = vertex {
+            descriptor.max_vertex_call_stack_depth = linked.depth;
+        }
+        if let Some(linked) = fragment {
+            descriptor.max_fragment_call_stack_depth = linked.depth;
+        }
         let apart = super::fields::pipeline_fields(spec)?;
         descriptor.color_attachments = apart.color_attachments;
         descriptor.depth_format = apart.depth_format;
@@ -627,7 +758,7 @@ impl RtSide<'_> {
                 } => (|| {
                     let texture = self.held_texture(*texture)?.clone();
                     let region = rt::Region {
-                        origin: [0; 3],
+                        origin: [0, 0, at.depth_plane],
                         size: [size[0], size[1], 1],
                     };
                     let place = (region, at.level, at.slice);
@@ -749,6 +880,20 @@ impl RtSide<'_> {
                     );
                     blit.end_encoding();
                     copied.map_err(of_rt)
+                })(),
+                RenderWork::Blit(pass) => (|| {
+                    let mut blit = command_buffer.blit_command_encoder().map_err(of_rt)?;
+                    if let Some(fence) = pass.waits {
+                        blit.wait_for_fence(self.held_fence(fence)?)
+                            .map_err(of_rt)?;
+                    }
+                    let encoded = (pass.steps.iter())
+                        .try_for_each(|step| self.encode_blit_step(&mut blit, step));
+                    if let Some(fence) = pass.updates {
+                        blit.update_fence(self.held_fence(fence)?).map_err(of_rt)?;
+                    }
+                    blit.end_encoding();
+                    encoded
                 })(),
                 RenderWork::WaitForEvent(value) => (event.ok_or_else(no_event)).and_then(|event| {
                     (command_buffer.encode_wait_for_event(event.as_event(), *value)).map_err(of_rt)
@@ -1188,6 +1333,9 @@ impl RtSide<'_> {
                 offset,
                 index,
             } => (encoder.set_mesh_buffer(Some(buffer(*held)?), *offset, *index)).map_err(of_rt),
+            RenderStep::ObjectThreadgroupMemory { length, index } => {
+                (encoder.set_object_threadgroup_memory_length(*length, *index)).map_err(of_rt)
+            }
             RenderStep::ObjectTexture { texture, index } => {
                 let texture = self.held_texture(*texture)?;
                 (encoder.set_object_texture(Some(texture), *index)).map_err(of_rt)
@@ -1632,6 +1780,7 @@ impl RtSide<'_> {
             }
             RenderStep::TileBuffer { .. }
             | RenderStep::TileTexture { .. }
+            | RenderStep::TileFunctionTable { .. }
             | RenderStep::TileThreadgroupMemory { .. }
             | RenderStep::VertexAmplification(_)
             | RenderStep::DispatchThreadsPerTile(_) => Err(Failure::unavailable(step.call())),

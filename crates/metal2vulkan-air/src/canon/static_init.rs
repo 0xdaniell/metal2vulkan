@@ -37,9 +37,10 @@
 //! Any other arithmetic (`frem`, a maths function, a conversion with a suffix) has an **opaque**
 //! result, which taints what it flows into like an undefined value and leaves the globals it reaches
 //! unknown. So have a load, as one value, of several leaves of a global that an initializer wrote one
-//! of, and an access of an `alloca`'s object in a block that ran before. A store of one value over
-//! several leaves of a global and a copy or a fill of a global's bytes leave those bytes unknown, and
-//! a store into an `alloca`'s object in a block that ran before leaves that object so. An
+//! of, and an access, in a block that ran before, of an `alloca`'s object other than a single scalar
+//! (one that is, code compiled without optimization keeps a loop's count in, and it is followed). A
+//! store of one value over several leaves of a global and a copy or a fill of a global's bytes leave
+//! those bytes unknown, and a store into such an object in a block that ran before leaves it so. An
 //! initializer the interpreter cannot follow (one that runs past [`STEP_LIMIT`], recursion, a branch
 //! on an opaque value, an access of bytes no leaf holds) leaves unknown every global it stores to,
 //! where its instructions state which ones those are ([`Code::stored`]). An entry that reads an
@@ -52,9 +53,9 @@
 //!
 //! A branch on an unsupplied constant takes its false way, a `select` on one is its false arm, and an
 //! `and` with zero, an `or` with all ones and a `mul` by zero are that constant whatever the other
-//! operand holds, as SCCP's are, and a branch on `undef` is `UndefCondition`. A scalar integer
-//! division or remainder by zero, whose result the IR leaves undefined, is undefined the same way
-//! ([`Undefined::Ir`]), naming no constant. Metal makes the pipeline and drops its kernel's stores of
+//! operand holds, as SCCP's are, and a branch on `undef` is `UndefCondition`. An integer division or
+//! remainder by zero, or of the least number by -1, whose value MSL leaves unspecified, is undefined
+//! the same way ([`Undefined::Ir`]), naming no constant, each lane of a vector by itself. Metal makes the pipeline and drops its kernel's stores of
 //! the quotient and of a value computed from it, and every store of a kernel whose loop a quotient
 //! computed from it bounds (an Apple M3 Max under macOS 27.0.1, `static_init_division.m`).
 //!
@@ -72,10 +73,10 @@
 //! reads it as any constant global and names the constant. So is a value: an `insertelement`,
 //! `insertvalue` or `shufflevector` of an undefined operand and of constants, or a load of several
 //! leaves, is undefined only in the lanes or members the undefined one fills, and reads zero there
-//! ([`SVal::Part`]). An operation that has no evaluation over that zero (a division by it) is
-//! undefined whole.
+//! ([`SVal::Part`]), as is a quotient in the lanes that zero divides.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::budget::Meter;
 use crate::error::{CanonError, DiagName, InputError, InputErrorKind, Location};
@@ -298,8 +299,11 @@ pub(super) fn evaluate(
 }
 
 /// The static initializers in the order Metal runs them, and whether that order is stated:
-/// `llvm.global_ctors` order (ascending priority, stable), which must list exactly the
-/// `air.static_init` functions. A lone initializer needs no list. Several initializers without a
+/// `llvm.global_ctors` order (ascending priority, stable), which must list `air.static_init`
+/// functions, each once. One it does not list runs where a listed one calls it: without
+/// optimization Apple's compiler writes a function for each constant and lists one that calls them
+/// all. One that nothing listed reaches has no stated run, and refuses the module. A lone
+/// initializer needs no list. Several initializers without a
 /// list come in definition order, unstated: evaluation then accepts them only when no order could
 /// change what they compute ([`Eval::commute`]).
 fn initializers(parts: &ModuleParts) -> Result<(Vec<FuncId>, bool), Error> {
@@ -354,8 +358,28 @@ fn initializers(parts: &ModuleParts) -> Result<(Vec<FuncId>, bool), Error> {
     let mut sorted = order.clone();
     sorted.sort();
     sorted.dedup();
-    if sorted != section || sorted.len() != order.len() {
+    if sorted.len() != order.len() || !sorted.iter().all(|f| section.contains(f)) {
         return Err(not_evaluable(Location::module()));
+    }
+    if sorted != section {
+        // Every function the listed ones reach, by direct calls.
+        let mut next = sorted;
+        let mut reached: HashSet<FuncId> = next.iter().copied().collect();
+        while let Some(f) = next.pop() {
+            let body = parts.funcs.get(f).and_then(|f| f.body.as_ref());
+            for inst in body.iter().flat_map(|body| body.insts.values()) {
+                if let InstKind::Call(call) = &inst.kind {
+                    if let Callee::Direct(callee) = call.callee {
+                        if reached.insert(callee) {
+                            next.push(callee);
+                        }
+                    }
+                }
+            }
+        }
+        if !section.iter().all(|f| reached.contains(f)) {
+            return Err(not_evaluable(Location::module()));
+        }
     }
     order.shrink_to_fit();
     Ok((order, true))
@@ -776,6 +800,11 @@ impl<'a> Eval<'a> {
                     {
                         SVal::Fc(Undefined::Ir)
                     }
+                    (SVal::C(x), SVal::C(d))
+                        if matches!(op, BinOp::UDiv | BinOp::SDiv | BinOp::URem | BinOp::SRem) =>
+                    {
+                        self.quotient(op, ty, (x, d), m)?
+                    }
                     _ => self.pure2(a, b, &at, m, |f, x, y, m| {
                         f.lanewise(ty, x, y, m, |f, t, x, y, m| f.binop(op, t, x, y, m))
                     })?,
@@ -1089,6 +1118,43 @@ impl<'a> Eval<'a> {
         }
     }
 
+    /// An integer quotient or remainder of type `ty`, each lane's own: one with no value (of a
+    /// division by zero, or of the least number by -1), whose value MSL leaves unspecified, is
+    /// undefined ([`Undefined::Ir`]) and leaves the others theirs.
+    fn quotient(
+        &mut self,
+        op: BinOp,
+        ty: TypeId,
+        (x, d): (ConstId, ConstId),
+        m: &mut Meter,
+    ) -> Result<SVal, Error> {
+        let (Some(x), Some(d)) = (self.folder.defined(x, m)?, self.folder.defined(d, m)?) else {
+            return Ok(self.unevaluated());
+        };
+        let (held, lost) = (Cell::new(false), Cell::new(false));
+        let folded = self.folder.lanewise(ty, x, d, m, |f, t, x, d, m| {
+            let of = f.int(x).zip(f.int(d));
+            let lane = f.binop(op, t, x, d, m)?;
+            match lane {
+                None if of.is_some() => {
+                    lost.set(true);
+                    let value = Const::Null;
+                    f.consts.intern(Constant { ty: t, value }, m).map(Some)
+                }
+                lane => {
+                    held.set(true);
+                    Ok(lane)
+                }
+            }
+        })?;
+        Ok(match (folded, lost.get()) {
+            (Some(c), false) => SVal::C(c),
+            (Some(c), true) if held.get() => SVal::Part(c, Undefined::Ir),
+            (Some(_), true) => SVal::Fc(Undefined::Ir),
+            (None, _) => self.unevaluated(),
+        })
+    }
+
     /// An operation that only places parts (`insertelement`, `insertvalue`, `shufflevector`) over
     /// `ops`, each with its type: an undefined operand beside constants leaves only the parts it
     /// fills undefined ([`Folder::parts`]).
@@ -1246,6 +1312,19 @@ impl<'a> Eval<'a> {
             Object::Global(g) => self.fcs.get(&g).copied(),
             Object::Local(_) => None,
         }
+    }
+
+    /// Whether the running instruction reads and writes `object` as if nothing were known of it: a
+    /// table, a structure or a vector a function keeps, in a block that ran before, where Metal's
+    /// compiler does not follow it either. A single scalar is followed there: a loop's count and its
+    /// sums, which code compiled without optimization has in memory.
+    fn stale(&self, object: Object) -> bool {
+        let scalar = |t: &Touched| {
+            t.cells.len() == 1 && t.cells.values().all(|&(ty, _)| self.lanes(ty).is_none())
+        };
+        self.again
+            && matches!(object, Object::Local(_))
+            && !self.mem.get(&object).is_some_and(scalar)
     }
 
     /// A new object of type `ty`, what an `alloca` makes: what it holds before a store is opaque.
@@ -1426,7 +1505,7 @@ impl<'a> Eval<'a> {
         if let Some(state) = self.constant(g).filter(|s| s.decl && !s.supplied) {
             return Ok(SVal::Fc(state.index));
         }
-        if self.again && matches!(g, Object::Local(_)) {
+        if self.stale(g) {
             return Ok(SVal::Opaque);
         }
         self.cells(g, at, m)?;
@@ -1960,7 +2039,7 @@ impl<'a> Eval<'a> {
         let size = (self.layouts.store_size(ty)).ok_or_else(|| not_evaluable(at.clone()))?;
         let end = (off.checked_add(size)).ok_or_else(|| not_evaluable(at.clone()))?;
         self.writes(g, (off, end), at, m)?;
-        if self.again && matches!(g, Object::Local(_)) {
+        if self.stale(g) {
             self.unknown(g, (0, u64::MAX));
             return Ok(());
         }

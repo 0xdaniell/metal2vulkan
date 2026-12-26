@@ -19,18 +19,24 @@
 //! to them in thread memory, as Apple's compiler passes one: the address each load reads is built
 //! again from that parameter, with the same indices.
 //!
+//! A function linking imports ([`super::link`]) reads the bindings of its own module the same way:
+//! the argument table is the calling stage's, whose reflection does not list a binding that such a
+//! function alone reads.
+//!
 //! What stays refused, each where it is found: an added parameter whose slot another parameter of
 //! the entry binds ([`shared_slot`]), and, through what pruning keeps, any read of a binding that
 //! did not become a parameter ([`left`]): an array whose address goes elsewhere than to a load, a
 //! read of a pointer's bits, or a binding of another role.
 
-use crate::abi::{AbiInt, EntryPoint, GlobalBinding, ParamBinding, ParamRole, Slot};
+use crate::abi::{AbiInt, AirAbi, EntryPoint, GlobalBinding, ParamBinding, ParamRole, Slot};
 use crate::budget::Meter;
 use crate::error::{DiagName, Error, Feature, Location, Unsupported};
 use crate::ir::{AddrSpace, ArgIdx, Body, CastOp, Const, ConstExpr, ConstId, GlobalId};
-use crate::ir::{Inst, InstKind, ModuleParts, Type, TypeId, Value};
+use crate::ir::{Idx, Inst, InstKind, Module, ModuleParts, Type, TypeId, Value};
 
 use super::interface;
+use super::link::Item;
+use super::renumber::reached;
 use super::rewrite::{append_params, entry_params, expand as rebuild, invariant, Becomes, Renamed};
 
 /// What the global of a binding that `expand` makes a parameter holds.
@@ -214,14 +220,16 @@ fn address(
 
 /// Make each load of a binding's global in the entry `ep`'s `body` a read of a parameter (see the
 /// module), returning the new body and the parameters added for them (none, and `body` unchanged,
-/// when it loads none).
+/// when it loads none). The bindings are the entry's module's and then the `linked` functions'.
 pub(super) fn expand(
     body: Body,
     parts: &mut ModuleParts,
     ep: &EntryPoint,
-    bindings: &[GlobalBinding],
+    (own_bindings, linked): (&[GlobalBinding], &[GlobalBinding]),
     m: &mut Meter,
 ) -> Result<(Body, Vec<ParamBinding>), Error> {
+    let bindings = [own_bindings, linked].concat();
+    let bindings = &bindings[..];
     if bindings.is_empty() {
         return Ok((body, Vec::new()));
     }
@@ -249,7 +257,10 @@ pub(super) fn expand(
             Some(Holds::Handles(_)) => thread,
             _ => inst.ty,
         };
-        if own(parts, ep, b, ty)?.is_none() && !added.iter().any(|(a, _)| alike(a, b)) {
+        if own(parts, ep, b, ty)?.is_some() {
+            continue;
+        }
+        if !added.iter().any(|(a, _)| alike(a, b)) {
             m.reserve(&mut added, 1)?;
             added.push((b, ty));
         }
@@ -325,6 +336,41 @@ pub(super) fn expand(
         })
         .collect();
     Ok((body, params))
+}
+
+/// The program-scope bindings of `abi`, the ABI of `module`, that its entry `ep` reads: those whose
+/// globals its code names, or that of a function it calls. They come by the symbols of their
+/// globals, the order Apple's linker writes a function's in.
+pub fn program_scope<'a>(
+    module: &Module,
+    abi: &'a AirAbi,
+    ep: &EntryPoint,
+    m: &mut Meter,
+) -> Result<Vec<&'a GlobalBinding>, Error> {
+    if abi.global_bindings.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ModuleParts {
+        funcs,
+        globals,
+        consts,
+        ..
+    } = module.parts();
+    let mut held = 0;
+    let found = reached(
+        (funcs, globals, consts),
+        Item::Func(ep.func),
+        true,
+        m,
+        &mut held,
+    );
+    m.release(held);
+    let (_, read) = found?;
+    let mut bound: Vec<&GlobalBinding> = (abi.global_bindings.iter())
+        .filter(|b| read.keep.get(b.global.index()).copied().unwrap_or(false))
+        .collect();
+    bound.sort_by_key(|b| (globals.get(b.global)).and_then(|g| module.symbols().get(g.name)));
+    Ok(bound)
 }
 
 /// Whether bindings `a` and `b` bind one argument: one role and one type.

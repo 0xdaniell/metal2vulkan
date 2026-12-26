@@ -5,6 +5,7 @@
 //! |---|---|
 //! | [`BY_NAME`] | calls resolved by name, a linked function calling another of the kernel's library; a pipeline that leaves a reference unresolved, which Metal refuses |
 //! | [`OF_OTHER_TYPES`] | functions declared with one type and defined with another, where Metal passes each argument by position |
+//! | [`THAT_SAMPLES`] | a function that samples the kernel's texture by a sampler its own library states |
 //! | [`UNDER_ANOTHER_NAME`] | functions linked under `specializedName`, with a constant's value and without one, and one no reference names |
 //! | [`COMPILED_TO_A_BINARY`] | functions linked in `binaryFunctions`: a table calls them beside and in place of the ones of `functions`, a function both lists hold and two of one name have a handle each, and a reference calls none of them, so one only they resolve is refused |
 //! | [`ADDED_TO_A_STATE`] | binary functions added to a made state, once and twice, beside a function of `functions` and one of `binaryFunctions`: one the state links already, one of a linked function's name, none; and one not compiled to a binary, which Metal refuses |
@@ -13,16 +14,22 @@
 //! | [`HELD_IN_STRUCTS`] | a function pointer and a table a linked function returns inside a struct, and a null table |
 //! | [`PASSED_ON`] | a table and a function pointer an argument buffer gives, passed as arguments to a function called through another table |
 //! | [`CHOSEN`] | functions called through pointers a kernel chose at run time among their addresses and a table's entries: by a select, a branch and a loop, out of thread and threadgroup arrays, compared, converted to an integer and back, and recursing; and the same of functions that are not visible |
+//! | [`ON_DEEP_STACKS`] | a function that calls itself with 64 words live across each call, seven deep at most, on a stack of 8 calls and on one of 96 |
+//! | [`IN_CONSTANTS`] | functions called through pointers a program-scope constant holds, at an index the run knows: an array of linked functions and one of functions that are not visible, structs with a function beside a number, arrays in structs, and an array with nulls, compared |
+//! | [`PASSED_DOWN`] | functions that recurse and pass on another function pointer each time: one chosen by the depth, two that change places, and one read from a thread's array that holds none in one place; the same of two tables that change places, one of them the null table, and a table chosen between a bound one and none |
+//! | [`KEPT_IN_A_COPY`] | a table called through a copy of it, by a kernel compiled without optimization |
+//! | [`ENTRY_KEPT`] | a table's entry kept in a variable, and in a struct passed by value, by kernels compiled without optimization |
 //! | [`UNSET_CONSTANTS`] | a kernel made with constant values that hold none of its own: the constant is undefined, and the argument it gates is absent; and the same kernels with a value |
 //! | [`OVERLAPPING_SLOTS`] | a constant that puts two textures on one slot, which Metal refuses, and one that does not |
 //! | [`OVERLAPPING_ARGUMENTS`] | two arguments at overlapping indices, each there by a constant: buffers, an argument buffer or a function table beside a buffer, samplers, a texture in an array's range, threadgroup memory, two no code uses; refused where both are there, made with either alone or none; arguments of four tables at one index; and a buffer whose index a constant sets, or no value does |
+//! | [`BY_GROUP`] | calls through a table that name the groups of functions they may reach (MSL's `[[function_groups]]`): a statement of one group, one of two, a call of none; with the groups stated in `MTLLinkedFunctions` and without them |
 //! | [`UNREAD_ARGUMENTS`] | functions of a library whose metadata marks the arguments they do not read, as one built for macOS 12 does, each listed as a Core Image kernel too: an unread argument before, between and after the ones a function reads, a structure's address among them, and a function that reads none |
 //!
 //! No run makes a pipeline of a kernel that declares constants and was made by
 //! `newFunctionWithName:`, where Metal ends the process.
 //!
-//! Every kernel runs at most eight threads, its loops four steps, and no table is called past its
-//! entries.
+//! Every kernel runs at most eight threads, its loops four steps but for 64 over a call's own words,
+//! and no table is called past its entries.
 
 use crate::case::{call, Abort, Case, Input, MetalSource, Side};
 use crate::fixture::Fixture;
@@ -35,6 +42,7 @@ use metal2vulkan::metal::DataType;
 /// The cases' names.
 pub const BY_NAME: &str = "linked-functions-by-name";
 pub const OF_OTHER_TYPES: &str = "linked-functions-of-other-types";
+pub const THAT_SAMPLES: &str = "linked-functions-that-sample";
 pub const UNDER_ANOTHER_NAME: &str = "linked-functions-under-another-name";
 pub const COMPILED_TO_A_BINARY: &str = "linked-functions-compiled-to-a-binary";
 pub const ADDED_TO_A_STATE: &str = "linked-functions-added-to-a-state";
@@ -44,10 +52,15 @@ pub const TABLES_IN_ARGUMENT_BUFFERS: &str = "function-tables-in-argument-buffer
 pub const HELD_IN_STRUCTS: &str = "functions-returned-in-structs";
 pub const PASSED_ON: &str = "functions-passed-to-functions";
 pub const CHOSEN: &str = "functions-chosen-at-run-time";
+pub const ON_DEEP_STACKS: &str = "linked-functions-on-deep-stacks";
+pub const IN_CONSTANTS: &str = "functions-held-in-program-scope-constants";
+pub const PASSED_DOWN: &str = "functions-passed-down-a-recursion";
+pub const KEPT_IN_A_COPY: &str = "function-table-kept-in-a-copy";
+pub const ENTRY_KEPT: &str = "function-table-entry-kept-in-memory";
 pub const UNSET_CONSTANTS: &str = "function-constants-left-unset";
 pub const OVERLAPPING_SLOTS: &str = "function-constants-overlapping-slots";
 pub const OVERLAPPING_ARGUMENTS: &str = "function-constants-overlapping-arguments";
-
+pub const BY_GROUP: &str = "linked-functions-by-group";
 pub const UNREAD_ARGUMENTS: &str = "linked-functions-with-unread-arguments";
 
 /// The threads of a dispatch, but for the kernels that write two words from one thread.
@@ -65,7 +78,7 @@ pub struct LinkedFunctions {
 }
 
 /// The family.
-pub fn all() -> [LinkedFunctions; 15] {
+pub fn all() -> [LinkedFunctions; 22] {
     [
         LinkedFunctions {
             name: BY_NAME,
@@ -80,6 +93,13 @@ pub fn all() -> [LinkedFunctions; 15] {
             functions: "linked_signature_functions",
             another: None,
             runs: of_other_types,
+        },
+        LinkedFunctions {
+            name: THAT_SAMPLES,
+            caller: "linked_visible_caller",
+            functions: "linked_visible_functions",
+            another: None,
+            runs: that_samples,
         },
         LinkedFunctions {
             name: UNDER_ANOTHER_NAME,
@@ -145,6 +165,41 @@ pub fn all() -> [LinkedFunctions; 15] {
             runs: chosen_at_run_time,
         },
         LinkedFunctions {
+            name: ON_DEEP_STACKS,
+            caller: "fpc_frames",
+            functions: "fpc_frames",
+            another: None,
+            runs: on_deep_stacks,
+        },
+        LinkedFunctions {
+            name: IN_CONSTANTS,
+            caller: "fpc_constant_tables",
+            functions: "fpc_pointer_functions",
+            another: None,
+            runs: held_in_constants,
+        },
+        LinkedFunctions {
+            name: PASSED_DOWN,
+            caller: "fpc_passed_pointers",
+            functions: "fpc_passed_pointers",
+            another: None,
+            runs: passed_down,
+        },
+        LinkedFunctions {
+            name: KEPT_IN_A_COPY,
+            caller: "unoptimized_locals",
+            functions: "fpc_pointer_functions",
+            another: None,
+            runs: kept_in_a_copy,
+        },
+        LinkedFunctions {
+            name: ENTRY_KEPT,
+            caller: "unoptimized_structs",
+            functions: "fpc_pointer_functions",
+            another: None,
+            runs: entry_kept,
+        },
+        LinkedFunctions {
             name: UNSET_CONSTANTS,
             caller: "unspecialized_stage_functions",
             functions: "unspecialized_stage_functions",
@@ -171,6 +226,13 @@ pub fn all() -> [LinkedFunctions; 15] {
             functions: "linked/exported_unread_functions",
             another: None,
             runs: unread_arguments,
+        },
+        LinkedFunctions {
+            name: BY_GROUP,
+            caller: "shader_programs/called_by_group",
+            functions: "shader_programs/called_by_group",
+            another: None,
+            runs: by_group,
         },
     ]
 }
@@ -204,7 +266,7 @@ fn by_name() -> Vec<(String, LinkedRun)> {
 /// The functions Metal calls whose declarations differ from their definitions, where every
 /// parameter it reads has its bits: arguments past the parameters dropped, parameters past the
 /// arguments that nothing reads, and values passed as their bits.
-const OTHER_TYPES: [(&str, &str); 12] = [
+const OTHER_TYPES: [(&str, &str); 13] = [
     ("k_extra", "extra"),
     ("k_extra_two", "extra_two"),
     ("k_extra_pointer", "extra_pointer"),
@@ -217,7 +279,21 @@ const OTHER_TYPES: [(&str, &str); 12] = [
     ("k_pair_for_floats", "pair_for_floats"),
     ("k_uints_for_floats", "uints_for_floats"),
     ("k_bytes_extra", "bytes_extra"),
+    ("k_void_for_value", "void_for_value"),
 ];
+
+/// `linked_sample` reads between the last texel and the first, which its sampler wraps to, and
+/// between each two that follow.
+fn that_samples() -> Vec<(String, LinkedRun)> {
+    let texels = (0..4).flat_map(|x| [x as f32 * 2.0, 1.0, 8.0 - x as f32 * 4.0, 0.5]);
+    let run = LinkedRun {
+        linked: vec![Linked::named("linked_sample")],
+        second: Second::Texels(texels.map(f32::to_bits).collect()),
+        words: 16,
+        ..LinkedRun::new("linked_visible_sampling", 4)
+    };
+    vec![("a-row".to_owned(), run)]
+}
 
 fn of_other_types() -> Vec<(String, LinkedRun)> {
     let arguments: Vec<u32> = [2.0f32, 3.0, 4.0, 5.0].map(f32::to_bits).to_vec();
@@ -274,6 +350,10 @@ fn under_another_name() -> Vec<(String, LinkedRun)> {
             ),
         ),
         (
+            "plain-by-its-own-name",
+            run("linked_specialized_free", "plain_fn", MadeBy::Name),
+        ),
+        (
             "made-by-name-with-its-constant-unset",
             run("linked_specialized_guarded", "guarded_fn", MadeBy::Name),
         ),
@@ -302,6 +382,25 @@ fn unread_arguments() -> Vec<(String, LinkedRun)> {
         ("exported_unread_all", "unread_all"),
     ]
     .map(run)
+    .to_vec()
+}
+
+/// The group `sums` holds the functions at entries 0 and 1 of the table, `products` the one at 2.
+fn by_group() -> Vec<(String, LinkedRun)> {
+    let linked = ["group_add", "group_less", "group_times"].map(Linked::named);
+    let run = |groups| LinkedRun {
+        linked: linked.to_vec(),
+        groups,
+        tables: vec![vec![Some(0), Some(1), Some(2)]],
+        second: Second::Table(0),
+        ..LinkedRun::new("called_by_group", THREADS)
+    };
+    let stated = vec![("sums", vec![0, 1]), ("products", vec![2])];
+    [
+        ("groups-stated", run(stated)),
+        ("no-groups", run(Vec::new())),
+    ]
+    .map(|(site, run)| (site.to_owned(), run))
     .to_vec()
 }
 
@@ -575,6 +674,105 @@ fn chosen_at_run_time() -> Vec<(String, LinkedRun)> {
     .to_vec()
 }
 
+/// `frames_nest88` over depths of 0 to 7, on a stack that holds eight calls and on one that holds 96.
+/// Each call keeps an array of 256 bytes, so the second stack is past 24 KiB a thread.
+fn on_deep_stacks() -> Vec<(String, LinkedRun)> {
+    [8, 96]
+        .map(|call_stack| {
+            let run = LinkedRun {
+                linked: vec![Linked::named("fr_nest88")],
+                recursion: Some(Recursion {
+                    call_stack,
+                    depths: (0..THREADS).collect(),
+                }),
+                ..LinkedRun::new("frames_nest88", THREADS)
+            };
+            (format!("{call_stack}-calls"), run)
+        })
+        .to_vec()
+}
+
+/// The kernel that calls a table's functions through a copy of the table.
+fn kept_in_a_copy() -> Vec<(String, LinkedRun)> {
+    let run = LinkedRun {
+        linked: ["fpc_inc", "fpc_dbl", "fpc_sq"].map(Linked::named).to_vec(),
+        tables: vec![vec![Some(0), Some(1), Some(2)]],
+        second: Second::Table(0),
+        ..LinkedRun::new("abl_table", THREADS)
+    };
+    vec![(run.entry.to_owned(), run)]
+}
+
+/// The kernels that keep a table's entry in thread memory, and call it from there.
+fn entry_kept() -> Vec<(String, LinkedRun)> {
+    let run = |entry: &'static str| LinkedRun {
+        linked: ["fpc_inc", "fpc_dbl", "fpc_sq"].map(Linked::named).to_vec(),
+        tables: vec![vec![Some(0), Some(1), Some(2)]],
+        second: Second::Table(0),
+        ..LinkedRun::new(entry, THREADS)
+    };
+    ["abs_entry", "abs_entry_in_struct"]
+        .map(|entry| (entry.to_owned(), run(entry)))
+        .to_vec()
+}
+
+/// Each kernel that starts a recursion through functions that pass on a function pointer or two
+/// tables, three calls deep at most on a stack of eight, and the one that chooses a table.
+fn passed_down() -> Vec<(String, LinkedRun)> {
+    let run = |entry, recursive, second| LinkedRun {
+        tables: vec![vec![Some(0), Some(1), Some(2)], vec![Some(2), Some(0)]],
+        second,
+        linked: ["fpp_inc", "fpp_dbl", "fpp_sq", recursive]
+            .map(Linked::named)
+            .to_vec(),
+        recursion: Some(Recursion {
+            call_stack: 8,
+            depths: (0..THREADS).map(|tid| tid / 2).collect(),
+        }),
+        ..LinkedRun::new(entry, THREADS)
+    };
+    [
+        run("fpp_walk_dispatch", "fpp_walk", Second::Unbound),
+        run("fpp_swap_dispatch", "fpp_swap", Second::Unbound),
+        run("fpp_pick_dispatch", "fpp_pick", Second::Unbound),
+        run(
+            "fpp_tables_dispatch",
+            "fpp_tables",
+            Second::TableIds {
+                at: 0,
+                tables: [Some(0), Some(1)],
+            },
+        ),
+        run("fpp_table_or_none_dispatch", "fpp_tables", Second::Table(0)),
+        LinkedRun {
+            recursion: None,
+            ..run("fpp_either_table", "fpp_tables", Second::Table(0))
+        },
+    ]
+    .map(|run| (run.entry.to_owned(), run))
+    .to_vec()
+}
+
+/// Each kernel that calls through a pointer a program-scope constant holds: of linked functions, and
+/// of the module's own, which link nothing.
+fn held_in_constants() -> Vec<(String, LinkedRun)> {
+    let linked = ["fpc_inc", "fpc_dbl", "fpc_sq"].map(Linked::named);
+    let of_linked = |entry| LinkedRun {
+        linked: linked.to_vec(),
+        ..LinkedRun::new(entry, THREADS)
+    };
+    [
+        of_linked("fpc_constant_table"),
+        of_linked("fpc_constant_steps"),
+        LinkedRun::new("fpc_own_constant_table", THREADS),
+        LinkedRun::new("fpc_own_constant_pairs", THREADS),
+        LinkedRun::new("fpc_own_constant_gaps", THREADS),
+        LinkedRun::new("fpc_own_constant_matches", THREADS),
+    ]
+    .map(|run| (run.entry.to_owned(), run))
+    .to_vec()
+}
+
 /// The word thread `tid` finds in the buffer the constant of `unspecialized_gate` gates.
 fn extra() -> Vec<u32> {
     (0..THREADS).map(|tid| 0x100 + tid).collect()
@@ -785,9 +983,19 @@ mod tests {
                     "half2_param" => 0x4084_0000,
                     "uint2_param" | "uints_for_floats" => 0x4f00_4000,
                     "bytes_extra" => 0x4040_0000,
+                    "void_for_value" => 7,
                     _ => 0x40a0_0000,
                 };
                 Some(vec![word, 0x5e47])
+            }
+            (THAT_SAMPLES, _) => {
+                let sampled = [
+                    [3.0, 1.0, 2.0, 0.5],
+                    [1.0, 1.0, 6.0, 0.5],
+                    [3.0, 1.0, 2.0, 0.5],
+                    [5.0, 1.0, -2.0, 0.5],
+                ];
+                Some(sampled.concat().into_iter().map(f32::to_bits).collect())
             }
             (UNDER_ANOTHER_NAME, "base-of-3" | "of-3-by-its-own-name") => {
                 floats(|x| (x + 5.0) * 3.0 + 1.0)
@@ -795,7 +1003,7 @@ mod tests {
             (UNDER_ANOTHER_NAME, "derived-of-3") => floats(|x| (x + 5.0) * 6.0),
             (UNDER_ANOTHER_NAME, "guarded-of-3") => floats(|x| (x + 5.0) * 3.0),
             (UNDER_ANOTHER_NAME, "guarded-unset") => floats(|x| x + 4.0),
-            (UNDER_ANOTHER_NAME, "plain") => floats(|x| x + 7.0),
+            (UNDER_ANOTHER_NAME, "plain" | "plain-by-its-own-name") => floats(|x| x + 7.0),
             (UNDER_ANOTHER_NAME, _) => None,
             (COMPILED_TO_A_BINARY, "table/beside-a-function" | "table/two-of-one-name") => {
                 each(|x| if x % 2 == 0 { x + 3 } else { x * 3 })
@@ -850,9 +1058,37 @@ mod tests {
                 }
             }),
             (CHOSEN, _) => each(|x| chosen(site, buffer, x)),
+            // `called_by_group`, whose groups change no answer.
+            (BY_GROUP, _) => each(|x| {
+                let call = |entry: u32, a: u32, b: u32| match entry {
+                    0 => a.wrapping_add(b),
+                    1 => a.wrapping_sub(b),
+                    _ => a.wrapping_mul(b),
+                };
+                let word = call(x & 1, x * 100, 3).wrapping_add(x * 1000);
+                let word = word ^ (call(x % 3, word, 7).wrapping_add(1) << 1);
+                word.wrapping_add(call((x >> 1) % 3, word, x))
+            }),
             (UNREAD_ARGUMENTS, "unread_between") => each(|x| x * 3 + 205),
             (UNREAD_ARGUMENTS, "unread_level") => each(|x| x * 203 + 206),
             (UNREAD_ARGUMENTS, _) => each(|x| x + 41),
+            (ON_DEEP_STACKS, _) => each(|x| {
+                // `fr_nest88`: each call's words, of its own depth, times their places.
+                (0..=x).fold(0, |sum, n| {
+                    (0..64).fold(sum, |sum: u32, j| {
+                        let word = n * 64 + ((j * 7 + n) & 7) * 8 + ((j * 5 + n) & 7);
+                        sum.wrapping_add(word * (j + 1))
+                    })
+                })
+            }),
+            (IN_CONSTANTS, _) => each(|x| in_constants(site, x)),
+            (KEPT_IN_A_COPY, _) | (ENTRY_KEPT, "abs_entry") => each(|x| op(x % 3, x)),
+            (ENTRY_KEPT, _) => each(|x| op(x % 3, x) + 100 * (x & 1)),
+            (PASSED_DOWN, "fpp_either_table") => each(|x| match x % 2 {
+                0 => 90 + x,
+                _ => op(x % 3, x),
+            }),
+            (PASSED_DOWN, _) => each(|x| passed_on(site, x / 2, x % 2)),
             (UNSET_CONSTANTS, "guarded/unset") => each(|_| 7),
             (UNSET_CONSTANTS, "guarded/set") => each(|_| 5),
             (UNSET_CONSTANTS, "gate/set") => Some(extra()),
@@ -860,13 +1096,79 @@ mod tests {
         }
     }
 
-    /// What thread `x` of a [`CHOSEN`] kernel writes.
-    fn chosen(site: &str, buffer: &str, x: u32) -> u32 {
-        let op = |function: u32, x: u32| match function {
+    /// What `fpc_inc`, `fpc_dbl` or `fpc_sq`, by `function`, returns.
+    fn op(function: u32, x: u32) -> u32 {
+        match function {
             0 => x + 1,
             1 => x * 2,
             _ => x * x,
-        };
+        }
+    }
+
+    /// What thread `x` of an [`IN_CONSTANTS`] kernel writes.
+    fn in_constants(site: &str, x: u32) -> u32 {
+        match site {
+            "fpc_constant_steps" => op(x % 3, x) + (x / 2 % 3 + 1) * 100,
+            "fpc_own_constant_pairs" => match x >> 1 & 1 {
+                0 => op(x & 1, x) + 10,
+                // The second pair holds `own_sq` and `own_inc`; Metal calls the first at either
+                // index (known-gaps-rt.tsv).
+                _ => op(2, x) + 20,
+            },
+            "fpc_own_constant_gaps" => match x & 3 {
+                0 => op(0, x) + 2000,
+                2 => op(2, x),
+                _ => 1000,
+            },
+            // The table's function and the one the gaps hold, and two functions that differ.
+            "fpc_own_constant_matches" => {
+                u32::from(matches!((x % 3, x >> 1 & 3), (0, 0) | (2, 2))) + 2
+            }
+            _ => op(x % 3, x),
+        }
+    }
+
+    /// What a [`PASSED_DOWN`] kernel's thread writes that starts at depth `n`, `odd` for an odd
+    /// thread.
+    fn passed_on(site: &str, n: u32, odd: u32) -> u32 {
+        let start = 2 - 2 * odd;
+        match site {
+            "fpp_walk_dispatch" => {
+                // Each call's function, and what it calls it with: the depth, and 5 at the end.
+                let called = |depth: u32| if depth == n { start } else { (depth + 1) % 3 };
+                (1..=n).fold(op(called(0), 5), |rest, depth| {
+                    op(called(depth), depth) + 3 * rest
+                })
+            }
+            "fpp_swap_dispatch" => {
+                let called = |depth: u32| if (n - depth) % 2 == 0 { 1 } else { start };
+                let last = op(called(0), 3) + if called(0) == 1 { 1000 } else { 0 };
+                (1..=n).fold(last, |rest, depth| op(called(depth), depth) + 7 * rest)
+            }
+            "fpp_tables_dispatch" => (0..=n).fold(0, |rest, depth| {
+                let function = match (n - depth) % 2 {
+                    0 => depth % 3,
+                    _ => [2, 0][depth as usize % 2],
+                };
+                op(function, depth) + 3 * rest
+            }),
+            "fpp_table_or_none_dispatch" => (0..=n).fold(0, |rest, depth| match (n - depth) % 2 {
+                0 => op(depth % 3, depth) + 3 * rest,
+                _ => 40 + 3 * rest,
+            }),
+            _ => match n {
+                0 => op(1, 0),
+                // The first call finds no function for the next at depth 1, and `fpp_inc` at 2,
+                // whose call finds none; at 3 it finds `fpp_sq`.
+                1 => op(1, 1) + 5 * 500,
+                2 => op(1, 2) + 5 * (op(0, 1) + 5 * 500),
+                _ => op(1, 3) + 5 * (op(2, 2) + 5 * (op(0, 1) + 5 * 500)),
+            },
+        }
+    }
+
+    /// What thread `x` of a [`CHOSEN`] kernel writes.
+    fn chosen(site: &str, buffer: &str, x: u32) -> u32 {
         let even = |other: u32| if x % 2 == 1 { 0 } else { other };
         match site {
             "fpc_select" | "fpc_own_select" => op(even(1), x),

@@ -21,7 +21,7 @@ use crate::hazard::{Access, Dependency, Hazards, Marked, OVER};
 use crate::indirect::IndirectCommandBuffer;
 use crate::indirect::UNCHECKED_BOUNDS;
 use crate::kept::{Handle, Lent, Loan, Uncounted};
-use crate::kernel_map::{Aliases, Chroma, Kinds, MadeFor};
+use crate::kernel_map::{Aliases, Chroma, Kinds, MadeFor, SlotForm};
 use crate::memory::BlockId;
 use crate::over::{self, Reached, Sides, Span, Through};
 use crate::past::{Past, Slots, KERNEL_BUFFER_SLOTS};
@@ -139,12 +139,12 @@ pub(crate) fn check_usage(
     }
 }
 
-/// [`Gap::SwizzledReadWrite`] where `texture`, bound at texture slot `slot`, which a function reads
-/// as storage, is swizzled.
+/// [`Gap::SwizzledReadWrite`] where `texture`, bound at texture slot `slot`, which a function that
+/// is not lowered for it reads as storage, is swizzled.
 pub(crate) fn check_read_write(slot: u32, texture: &Arc<TextureInner>) -> Result<(), Error> {
-    match texture.swizzled() {
-        false => Ok(()),
-        true => Err(Error::Unsupported(Gap::SwizzledReadWrite { slot })),
+    match texture.storage_swizzle() {
+        None => Ok(()),
+        Some(_) => Err(Error::Unsupported(Gap::SwizzledReadWrite { slot })),
     }
 }
 
@@ -312,7 +312,7 @@ pub struct ComputeCommandEncoder {
     declared: DeclaredResources,
     /// A heap was declared ([`ComputeCommandEncoder::use_heap`]): a handle a dispatch reads may
     /// name a texture made in it after the dispatch is encoded (`Kernel::binds_words`).
-    heaps: bool,
+    pub(crate) heaps: bool,
     /// The module, workgroup size and `VkPipeline` of the last dispatch, while the state, the
     /// threadgroup memory lengths and the imageblock size are unchanged.
     pub(crate) last: Option<Last>,
@@ -657,23 +657,41 @@ impl CommandBuffer {
         let mut building = self.open_encoder()?;
         building.settle_pass();
         building.shadow_levels = None;
-        // SAFETY: the encoder holds `building`, whose device handle keeps the core, until it ends;
-        // nothing uses the borrow after that.
-        let core = unsafe { Uncounted::of(building.device.core()) };
         building.count(Metric::Passes);
         if dispatch_type == DispatchType::Concurrent {
             // Its dispatches take no barrier among themselves, so whatever earlier encoders read
             // or wrote is ordered before its first dispatch.
             building.owe_if_touched();
         }
+        Ok(ComputeCommandEncoder::over(
+            self,
+            building,
+            dispatch_type == DispatchType::Serial,
+        ))
+    }
+}
+
+impl ComputeCommandEncoder {
+    /// An encoder, `serial` or concurrent, that records into `building`, of `command_buffer`, which
+    /// is open.
+    // Inlined: a program's encoder is made and ended with no call between.
+    #[inline(always)]
+    pub(crate) fn over(
+        command_buffer: &CommandBuffer,
+        mut building: Box<Building>,
+        serial: bool,
+    ) -> ComputeCommandEncoder {
+        // SAFETY: the encoder holds `building`, whose device handle keeps the core, until it ends;
+        // nothing uses the borrow after that.
+        let core = unsafe { Uncounted::of(building.device.core()) };
         let kept = building.gpu_kept();
         let tables = Loan::new(kept.tables.take().unwrap_or_default());
         let parameters = Loan::new(kept.parameters.take().unwrap_or_default());
-        Ok(ComputeCommandEncoder {
-            command_buffer: self.clone(),
+        ComputeCommandEncoder {
+            command_buffer: command_buffer.clone(),
             core,
             building: Some(building),
-            serial: dispatch_type == DispatchType::Serial,
+            serial,
             pipeline: None,
             tables,
             past: Past::default(),
@@ -689,11 +707,9 @@ impl CommandBuffer {
             over: false,
             facts: DispatchFacts::default(),
             stage_in_region: StageIn::Words(Region::default()),
-        })
+        }
     }
-}
 
-impl ComputeCommandEncoder {
     pub(crate) fn building(&mut self) -> &mut Building {
         recording(&mut self.building)
     }
@@ -1484,26 +1500,41 @@ impl ComputeCommandEncoder {
     }
 
     fn end(&mut self) {
-        if let Some(mut building) = self.building.take() {
-            if self.wrote {
-                building.owe(Owed::EncoderEnd);
-            }
-            // The images its dispatches sampled go home. The segment that moved them records
-            // still, but where a later dispatch began another and the device had no memory for it:
-            // that dispatch answered the error, and nothing can record here either.
-            let back: Vec<_> = self.away.back().collect();
-            let _ = building.move_images(&back);
-            self.tables[0].clear();
-            if !self.past.is_empty() {
-                self.past.clear();
-            }
-            // SAFETY: an encoder ends once, `building` taken above, and uses neither after it.
-            let (tables, parameters) =
-                unsafe { (self.tables.give_back(), self.parameters.give_back()) };
-            let kept = building.gpu_kept();
-            (kept.tables, kept.parameters) = (Some(tables), Some(parameters));
+        if let Some(building) = self.ended() {
             self.command_buffer.close_encoder(building);
         }
+    }
+
+    /// Ends the encoder, of the executions left (`crate::deferred`), and answers what it recorded
+    /// into. The end of each one's segment ordered what it wrote.
+    pub(crate) fn into_building(mut self) -> Box<Building> {
+        self.wrote = false;
+        self.ended().expect("an open encoder")
+    }
+
+    /// Ends the encoder. What it recorded into, `None` where it had ended.
+    // Inlined: a program's encoder is made and ended with no call between.
+    #[inline(always)]
+    fn ended(&mut self) -> Option<Box<Building>> {
+        let mut building = self.building.take()?;
+        if self.wrote {
+            building.owe(Owed::EncoderEnd);
+        }
+        // The images its dispatches sampled go home. The segment that moved them records
+        // still, but where a later dispatch began another and the device had no memory for it:
+        // that dispatch answered the error, and nothing can record here either.
+        let back: Vec<_> = self.away.back().collect();
+        let _ = building.move_images(&back);
+        self.tables[0].clear();
+        if !self.past.is_empty() {
+            self.past.clear();
+        }
+        // SAFETY: an encoder ends once, `building` taken above, and uses neither after it.
+        let (tables, parameters) =
+            unsafe { (self.tables.give_back(), self.parameters.give_back()) };
+        let kept = building.gpu_kept();
+        (kept.tables, kept.parameters) = (Some(tables), Some(parameters));
+        Some(building)
     }
 
     /// The slot of buffer index `index`.
@@ -1513,6 +1544,19 @@ impl ComputeCommandEncoder {
         } else {
             Err(Error::Refused(Refusal::BufferIndex { index }))
         }
+    }
+
+    /// Whether an execution may be recorded at the commit (`crate::deferred`): nothing the encoder
+    /// declared orders its commands against others or moves an image for them, but as the end of a
+    /// segment does.
+    pub(crate) fn may_defer(&mut self) -> bool {
+        let declared = &self.declared;
+        let plain = !declared.samples_away
+            && declared.unstored_write.is_none()
+            && self.away.back().next().is_none();
+        let copies = self.core.counters.live(Gauge::ManagedOvers) > 0;
+        let building = recording(&mut self.building);
+        plain && !copies && !building.aliased() && !building.copies_over()
     }
 
     /// Dispatches `grid` at threadgroup size `size`: where `COMMANDS`, it is commands of an
@@ -1580,11 +1624,6 @@ impl ComputeCommandEncoder {
             (self.facts.looked, self.facts.module) = (true, None);
             let (nil, words) = check_alignments(&self.core, table, &inner.whole.interface, true)?;
             self.facts.nil = nil;
-            for &slot in &inner.whole.interface.storage_reads {
-                if let Some(texture) = table.texture(slot) {
-                    check_read_write(slot, texture)?;
-                }
-            }
             let interface = &inner.whole.interface;
             // Each texture the kernel's slots reach, of the usage its access there asks.
             for (slot, usage) in asked(table, interface, &interface.usages) {
@@ -1618,7 +1657,8 @@ impl ComputeCommandEncoder {
             // What the kernel's content depends on in the textures bound, in one walk:
             // - the texture slots the kernel writes, or reads as storage, that are bound to a
             //   texture written through its storage alias, which its variant declares as the alias
-            //   and converts at; with the first's gap, where the state has no variant;
+            //   and converts at, or that it reads as storage where the texture is swizzled, whose
+            //   swizzle its variant applies; with the first's gap, where the state has no variant;
             let mut aliases = Vec::new();
             let mut first = None;
             // - the texture slots bound to a 4:2:2 texture, to one held in two planes or to one of
@@ -1641,8 +1681,19 @@ impl ComputeCommandEncoder {
                 };
                 let read = interface.storage_reads.contains(&slot);
                 if access != Access::Read || read {
-                    if let Some(alias) = texture.alias() {
-                        aliases.push((slot, alias.form));
+                    let alias = texture.alias();
+                    let form = SlotForm {
+                        slot,
+                        alias: alias.map(|alias| alias.form),
+                        swizzle: texture.storage_swizzle().filter(|_| read),
+                    };
+                    if form.swizzle.is_some() {
+                        first.get_or_insert(Error::Unsupported(Gap::SwizzledReadWrite { slot }));
+                    }
+                    if form.alias.is_some() || form.swizzle.is_some() {
+                        aliases.push(form);
+                    }
+                    if alias.is_some() {
                         first = first.or_else(|| {
                             (texture.storage_gap(true, false)).map(|gap| gap.refused(Some(slot)))
                         });
@@ -1657,7 +1708,11 @@ impl ComputeCommandEncoder {
                         }
                     }
                 } else if let Some(codes) = texture.sampled_codes() {
-                    aliases.push((slot, codes));
+                    aliases.push(SlotForm {
+                        slot,
+                        alias: Some(codes),
+                        swizzle: None,
+                    });
                     first.get_or_insert_with(|| texture.conversion_gap());
                 }
                 let srgb = texture.xr_srgb();
@@ -3606,6 +3661,7 @@ impl<const COMMANDS: bool> Accesses<'_, COMMANDS> {
         written: bool,
     ) -> impl Iterator<Item = (Reached<'b>, Access)> + 'b {
         let kept = move |access: Access| !written || access.writes();
+        let storage = COMMANDS || interface.unbound_storage;
         let slots = (interface.buffers.iter())
             .filter(move |&&(_, access)| buffers && kept(access))
             .filter_map(move |&(slot, access)| {
@@ -3625,7 +3681,7 @@ impl<const COMMANDS: bool> Accesses<'_, COMMANDS> {
             .filter(|_| buffers && !written)
             .map(|(.., span, _)| (Reached::Buffer(span), Access::Read));
         (slots.chain(textures))
-            .chain(declared::overs(self.declared, buffers, written))
+            .chain(declared::overs(self.declared, buffers, (written, storage)))
             .chain(indirect)
     }
 

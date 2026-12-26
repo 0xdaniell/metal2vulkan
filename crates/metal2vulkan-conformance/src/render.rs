@@ -1175,6 +1175,17 @@ pub struct RenderPipelineSpec<'a> {
     pub assigned_arrays: bool,
     /// `maxVertexAmplificationCount`: 1 is Metal's default.
     pub amplification: u32,
+    /// `vertexLinkedFunctions` with `maxVertexCallStackDepth`, and `fragmentLinkedFunctions` with
+    /// `maxFragmentCallStackDepth`; `None` leaves a stage's two at Metal's defaults.
+    pub linked: [Option<StageLinked<'a>>; 2],
+}
+
+/// The visible functions of a stage's own library that its pipeline links, and how deep the stage's
+/// calls go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageLinked<'a> {
+    pub functions: &'a [&'a str],
+    pub depth: u32,
 }
 
 /// The private fixed-function state of `MTLRenderPipelineDescriptor` OpenGL on Metal sets: Apple
@@ -1312,6 +1323,7 @@ impl<'a> RenderPipelineSpec<'a> {
             private: PrivateState::NONE,
             assigned_arrays: false,
             amplification: 1,
+            linked: [None; 2],
         }
     }
 
@@ -1326,6 +1338,13 @@ impl<'a> RenderPipelineSpec<'a> {
     #[must_use]
     pub const fn assigning_arrays(mut self) -> Self {
         self.assigned_arrays = true;
+        self
+    }
+
+    /// The pipeline whose vertex and fragment stages link these functions.
+    #[must_use]
+    pub const fn linking(mut self, vertex: StageLinked<'a>, fragment: StageLinked<'a>) -> Self {
+        self.linked = [Some(vertex), Some(fragment)];
         self
     }
 
@@ -1485,6 +1504,15 @@ impl<'a> RenderPipelineSpec<'a> {
             bytes.push(0xf5);
             bytes.extend(self.amplification.to_le_bytes());
         }
+        for (marker, linked) in [0xf4, 0xf3].into_iter().zip(self.linked) {
+            let Some(linked) = linked else { continue };
+            bytes.push(marker);
+            bytes.extend(linked.depth.to_le_bytes());
+            for name in linked.functions {
+                bytes.extend(name.as_bytes());
+                bytes.push(0);
+            }
+        }
         bytes
     }
 }
@@ -1502,6 +1530,16 @@ pub struct MeshPipelineSpec<'a> {
     pub colors: &'a [ColorState],
     /// `maxVertexAmplificationCount`, 1 by default.
     pub max_amplification: u32,
+    /// `isRasterizationEnabled`: false for functions whose answer is what they write.
+    pub rasterization: bool,
+    /// `supportIndirectCommandBuffers`.
+    pub indirect_commands: bool,
+    /// `rasterSampleCount`.
+    pub samples: u32,
+    /// `depthAttachmentPixelFormat`, where the state has one.
+    pub depth_format: Option<PixelFormat>,
+    /// `stencilAttachmentPixelFormat`, where it has one.
+    pub stencil_format: Option<PixelFormat>,
 }
 
 impl<'a> MeshPipelineSpec<'a> {
@@ -1517,13 +1555,55 @@ impl<'a> MeshPipelineSpec<'a> {
             fragment: Some(fragment),
             colors,
             max_amplification: 1,
+            rasterization: true,
+            indirect_commands: false,
+            samples: 1,
+            depth_format: None,
+            stencil_format: None,
         }
+    }
+
+    /// The pipeline of `mesh` alone, whose draws rasterize nothing.
+    pub const fn writing(mesh: StageFunction<'a>) -> Self {
+        Self {
+            object: None,
+            mesh,
+            fragment: None,
+            colors: &[],
+            max_amplification: 1,
+            rasterization: false,
+            indirect_commands: false,
+            samples: 1,
+            depth_format: None,
+            stencil_format: None,
+        }
+    }
+
+    /// The pipeline whose state a command of an indirect command buffer may draw with.
+    #[must_use]
+    pub const fn for_indirect_commands(mut self) -> Self {
+        self.indirect_commands = true;
+        self
     }
 
     /// The pipeline with the object function `object`.
     #[must_use]
     pub const fn launched_by(mut self, object: StageFunction<'a>) -> Self {
         self.object = Some(object);
+        self
+    }
+
+    /// The pipeline of `samples` samples over the depth and stencil attachments of these formats.
+    #[must_use]
+    pub const fn over(
+        mut self,
+        samples: u32,
+        depth: Option<PixelFormat>,
+        stencil: Option<PixelFormat>,
+    ) -> Self {
+        self.samples = samples;
+        self.depth_format = depth;
+        self.stencil_format = stencil;
         self
     }
 
@@ -1554,6 +1634,17 @@ impl<'a> MeshPipelineSpec<'a> {
             bytes.extend(color.words());
         }
         bytes.extend(self.max_amplification.to_le_bytes());
+        // A pipeline of the defaults keeps the words its recordings hold.
+        if !self.rasterization || self.indirect_commands {
+            bytes.push(u8::from(self.rasterization) | u8::from(self.indirect_commands) << 1);
+        }
+        if self.samples != 1 || self.depth_format.is_some() || self.stencil_format.is_some() {
+            bytes.extend(b"rasterSampleCount");
+            bytes.extend(self.samples.to_le_bytes());
+            for format in [self.depth_format, self.stencil_format] {
+                bytes.extend(format.map_or(0, PixelFormat::as_raw).to_le_bytes());
+            }
+        }
         bytes
     }
 }
@@ -2362,6 +2453,14 @@ pub enum RenderStep {
     } => "setTileBuffer",
     /// `setTileTexture:atIndex:`.
     TileTexture { texture: Handle, index: u32 } => "setTileTexture",
+    /// `setTileVisibleFunctionTable:atBufferIndex:` of a table `state` makes for its tile stage,
+    /// one entry a function of `names`, which it links of `library`.
+    TileFunctionTable {
+        state: Handle,
+        library: Handle,
+        names: Vec<String>,
+        index: u32,
+    } => "setTileVisibleFunctionTable",
     /// `setThreadgroupMemoryLength:offset:atIndex:`: where in the memory the pass gives each tile
     /// a `[[threadgroup(n)]]` argument of its tile and fragment functions lies.
     TileThreadgroupMemory {
@@ -2537,6 +2636,12 @@ pub enum RenderStep {
         object: [u32; 3],
         mesh: [u32; 3],
     } => "drawMeshThreadgroupsWithObjects",
+    /// `setObjectThreadgroupMemoryLength:atIndex:`: the bytes of a `[[threadgroup(n)]]` argument of
+    /// the object function.
+    ObjectThreadgroupMemory {
+        length: u32,
+        index: u32,
+    } => "setObjectThreadgroupMemoryLength",
     /// `setObjectBuffer:offset:atIndex:`.
     ObjectBuffer {
         buffer: Handle,
@@ -2974,6 +3079,205 @@ impl ReadAt {
     }
 }
 
+/// One blit encoder: the fence it waits for ahead of its commands, the commands in their order, and
+/// the fence it updates behind them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlitPass {
+    pub waits: Option<Handle>,
+    pub steps: Vec<BlitStep>,
+    pub updates: Option<Handle>,
+}
+
+impl BlitPass {
+    /// The encoder of `steps` beside no fence.
+    pub const fn new(steps: Vec<BlitStep>) -> Self {
+        Self {
+            waits: None,
+            steps,
+            updates: None,
+        }
+    }
+
+    /// The words a case's input fingerprint covers.
+    pub fn words(&self) -> Vec<u8> {
+        let mut words = vec![
+            u8::from(self.waits.is_some()),
+            u8::from(self.updates.is_some()),
+        ];
+        for step in &self.steps {
+            words.extend(step.words());
+        }
+        words
+    }
+}
+
+/// Where a copy stands in a texture: the level, slice and plane, and the first texel of each row and
+/// column in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TexelPlace {
+    pub at: ReadAt,
+    pub origin: [u32; 2],
+}
+
+impl TexelPlace {
+    /// The first texel of `at`.
+    pub const fn first(at: ReadAt) -> Self {
+        Self { at, origin: [0, 0] }
+    }
+
+    fn words(&self) -> Vec<u8> {
+        let ReadAt {
+            level,
+            slice,
+            depth_plane,
+        } = self.at;
+        [level, slice, depth_plane, self.origin[0], self.origin[1]]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+}
+
+/// The texels of a copy that lie in a buffer: where they start, and the bytes from one row to the
+/// next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferRows {
+    pub buffer: Handle,
+    pub offset: u64,
+    pub row_pitch: u32,
+}
+
+impl BufferRows {
+    fn words(&self) -> Vec<u8> {
+        let mut words = self.offset.to_le_bytes().to_vec();
+        words.extend(self.row_pitch.to_le_bytes());
+        words
+    }
+}
+
+/// One command of a [`BlitPass`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlitStep {
+    /// `copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:
+    /// destinationLevel:destinationOrigin:`.
+    Across {
+        from: Handle,
+        from_place: TexelPlace,
+        size: [u32; 2],
+        into: Handle,
+        into_place: TexelPlace,
+    },
+    /// `copyFromBuffer:...:toTexture:...:options:`.
+    In {
+        from: BufferRows,
+        size: [u32; 2],
+        into: Handle,
+        into_place: TexelPlace,
+        plane: Plane,
+    },
+    /// `copyFromTexture:...:toBuffer:...:options:`.
+    Out {
+        from: Handle,
+        from_place: TexelPlace,
+        size: [u32; 2],
+        into: BufferRows,
+        plane: Plane,
+    },
+    /// `copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:`.
+    Bytes {
+        from: Handle,
+        from_offset: u64,
+        into: Handle,
+        into_offset: u64,
+        length: u64,
+    },
+    /// `fillBuffer:range:value:`.
+    Fill {
+        buffer: Handle,
+        offset: u64,
+        length: u64,
+        value: u8,
+    },
+    /// `generateMipmapsForTexture:`.
+    Mipmaps(Handle),
+    /// `synchronizeResource:` of a managed buffer or texture.
+    Synchronize(StepResource),
+}
+
+impl BlitStep {
+    /// The words a case's input fingerprint covers: the call's name and its numbers.
+    fn words(&self) -> Vec<u8> {
+        let numbers = |numbers: &[u64]| numbers.iter().flat_map(|n| n.to_le_bytes()).collect();
+        let size = |size: &[u32; 2]| size.map(u32::to_le_bytes).concat();
+        let (call, parts): (&str, Vec<Vec<u8>>) = match self {
+            BlitStep::Across {
+                from: _,
+                from_place,
+                size: extent,
+                into: _,
+                into_place,
+            } => (
+                "copyFromTextureToTexture",
+                vec![from_place.words(), size(extent), into_place.words()],
+            ),
+            BlitStep::In {
+                from,
+                size: extent,
+                into: _,
+                into_place,
+                plane,
+            } => (
+                "copyFromBufferToTexture",
+                vec![
+                    from.words(),
+                    size(extent),
+                    into_place.words(),
+                    format!("{plane:?}").into_bytes(),
+                ],
+            ),
+            BlitStep::Out {
+                from: _,
+                from_place,
+                size: extent,
+                into,
+                plane,
+            } => (
+                "copyFromTextureToBuffer",
+                vec![
+                    from_place.words(),
+                    size(extent),
+                    into.words(),
+                    format!("{plane:?}").into_bytes(),
+                ],
+            ),
+            BlitStep::Bytes {
+                from: _,
+                from_offset,
+                into: _,
+                into_offset,
+                length,
+            } => (
+                "copyFromBufferToBuffer",
+                vec![numbers(&[*from_offset, *into_offset, *length])],
+            ),
+            BlitStep::Fill {
+                buffer: _,
+                offset,
+                length,
+                value,
+            } => (
+                "fillBuffer",
+                vec![numbers(&[*offset, *length, u64::from(*value)])],
+            ),
+            BlitStep::Mipmaps(_) => ("generateMipmapsForTexture", Vec::new()),
+            BlitStep::Synchronize(_) => ("synchronizeResource", Vec::new()),
+        };
+        let mut words = call.as_bytes().to_vec();
+        words.extend(parts.concat());
+        words
+    }
+}
+
 /// One command buffer of [`crate::case::Side::render_on_queues`]: its work, and whether it is of the
 /// device's other queue ([`crate::case::Side::other_queue`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -3205,6 +3509,8 @@ pub enum RenderWork {
         into: Handle,
         into_origin: [u32; 2],
     } => "copyFromTextureToTexture",
+    /// One blit encoder of several commands ([`BlitPass`]).
+    Blit(value: BlitPass) => "blitCommandEncoder",
     /// `encodeWaitForEvent:value:` of the shared event [`crate::case::Side::render_on_queues`]
     /// makes.
     WaitForEvent(value: u64) => "encodeWaitForEvent",

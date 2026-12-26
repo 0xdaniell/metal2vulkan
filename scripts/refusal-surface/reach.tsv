@@ -11,9 +11,9 @@ feature	Type	none	LLVM types AIR does not emit
 feature	CallingConvention	none	LLVM calling conventions AIR does not use
 feature	UnknownIntrinsic	rare	AIR from a newer compiler (macOS 27 AIR 2.9)
 feature	AgxUnmodeled	none	AGX intrinsics in Apple's own libraries, which no MSL source can name
-feature	StaticInitializer	rare	a program-scope constant Metal leaves a constructor for, and refuses the function too: one computed from function constants by a maths function, copied from another whole, filled by a loop into a table, or read across members; and, where Metal makes the function, by a division of vectors by zero
+feature	StaticInitializer	rare	a program-scope constant Metal leaves a constructor for, and refuses the function too: one computed from function constants by a maths function, copied from another whole, filled by a loop into a table or, lane by lane without optimization, a vector, or read across members
 feature	Recursion	rare	recursion through visible functions
-feature	DynamicCall	rare	a function pointer stored to a buffer or merged with a data pointer, a table or function pointer that changes between a recursion's activations
+feature	DynamicCall	none	a function pointer or a table merged with a data pointer, or a call through a pointer that holds no function, which the language gives no meaning
 feature	InlineAsm	none	inline assembly other than the empty asm("") decode drops, which MSL refuses to compile
 feature	Linking	rare	dynamic libraries and linked functions
 feature	SimdWidth	app	simdgroup functions on a device whose subgroups cannot run 32 wide for the use
@@ -23,10 +23,10 @@ feature	QuadOperations	app	quad shuffles in kernels on devices without quad oper
 feature	SimdgroupMatrix	rare	simdgroup matrix kernels
 feature	SimdgroupMatrix16x16x16	rare	16x16x16 simdgroup matrix products (Metal: Apple10 GPUs and later)
 feature	ArgumentBufferTextures	app	argument buffers holding textures and samplers (bindless)
-feature	ArgumentBufferObjects	rare	pipeline states and ICBs in argument buffers
-feature	DereferenceLoadedPointer	app	pointers loaded from argument buffers
+feature	ArgumentBufferObjects	none	a command buffer that neither memory held nor null is, which the language has no way to write
+feature	DereferenceLoadedPointer	rare	a threadgroup address made of an integer literal
 feature	HandleAsPointer	rare	resource handles used as byte pointers
-feature	ConstantGlobalEscaping	rare	a constant global whose address escapes
+feature	ConstantGlobalEscaping	none	a constant whose initializer has no bytes: inline assembly, or the address of what is no constant and no function, which MSL gives no way to write
 feature	ThreadgroupMemorySize	rare	threadgroup memory past a smaller device's limit
 feature	ZeroedThreadgroupMemory	rare	threadgroup memory on a device without shaderZeroInitializeWorkgroupMemory, which Vulkan 1.3 requires
 feature	CoherentMemory	rare	coherent(device) accesses
@@ -35,11 +35,9 @@ feature	ImageAtomics	rare	texture atomics beyond 32-bit integers
 feature	DescriptorCount	app	many textures or buffers in one stage on a smaller device
 feature	Float64Arithmetic	rare	doubles (MSL has none outside Apple's own code)
 feature	Format	system	pixel formats a device lacks for a use (CoreVideo's 4:2:x and 10-bit formats among them)
-feature	DivergentImplicitLod	app	implicit-LOD sampling through a dynamically chosen texture
 feature	MinLodClamp	rare	min_lod_clamp on a device without shaderResourceMinLod
 feature	TexelOffset	app	texel offsets a device cannot apply
 feature	GatherExtended	rare	gathers with dynamic offsets or components
-feature	TwoPlaneBicubic	rare	bicubic samples of a texture of a two-plane format (YCBCR10_420_2P, RGB10A8_2P_XR10)
 feature	StorageImageMultisample	rare	writable multisampled textures
 feature	StorageTextureInVertexStage	rare	writable textures in vertex functions
 feature	CubeArray	rare	cube arrays on a device without imageCubeArray
@@ -105,7 +103,6 @@ feature	IndirectRenderState	rare	render state set by a kernel on an indirect com
 feature	GlobalBuiltinInFragment	rare	Metal 3.1 global built-ins in fragment functions
 feature	(computed)	none	helpers that build a refusal for a feature their callers name: see the "via a helper" rows
 limit	InlinedInstructions	rare	very large shaders after inlining
-limit	OutputBlocks	rare	very large control flow
 limit	IrreducibleDepth	none	deeply nested irreducible loops
 limit	SpirvWords	rare	very large output modules
 limit	WorkUnits	rare	very large shaders
@@ -127,7 +124,6 @@ budget	Time	none	a translation past its deadline: a defect of ours to fix on any
 feature	PrivateRenderState	none	Apple-private pipeline fields of OpenGL on Metal (no public header)
 feature	CommandPredication	none	Apple-private command predication on a device without buffer device addresses
 feature	ProgramScopeSharedSlot	rare	MSL 3.2 program-scope arguments aliasing another argument of another type at one index
-feature	ProgramScopeLinked	rare	MSL 3.2 program-scope bindings in a linked visible function or a dynamic library
 feature	ProgramScopeRead	none	a read of a program-scope argument's global that Apple's compiler is not seen to write
 feature	ExternalInitialization	system	a constant of a library of the system's own that takes its value from outside it
 feature	GenericPointer	system	MSL 4.1 generic pointers held in memory or of two spaces (macOS 27 and later)
