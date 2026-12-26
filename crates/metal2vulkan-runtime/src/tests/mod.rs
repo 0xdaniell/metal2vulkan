@@ -39,6 +39,8 @@ mod chroma_time;
 mod coherence;
 mod coherent_texels;
 pub(crate) mod command;
+mod command_dispatch;
+mod command_functions;
 mod command_states;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod completion_orders;
@@ -73,6 +75,8 @@ mod dispatch_tiles;
 mod dma_buf_modifier;
 mod dma_bufs;
 pub(crate) mod draw;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod drawn_again;
 mod driver_bugs;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod dynamic;
@@ -177,6 +181,7 @@ mod maker_yield;
 mod managed;
 mod managed_settle;
 mod memory;
+mod memory_after_reads;
 mod memoryless;
 mod mesh_draw;
 mod mesh_state;
@@ -265,6 +270,7 @@ mod readback;
 pub(crate) mod real_size;
 mod real_size_overs;
 mod real_size_renders;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod recorded_forms;
 mod recorders;
 mod reflection_answers;
@@ -308,8 +314,6 @@ mod spill;
 mod srgb_twin;
 mod stage;
 mod staging;
-#[cfg(m2v_gpu)]
-mod stamps;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod stands;
 mod state_answers;
@@ -456,9 +460,9 @@ pub(crate) fn no_constexpr_samplers(
     }
 }
 
-/// Whether `device` keeps the parts of its pipeline cache in files, once the reaper has seeded it: none where its
-/// driver's data of an empty cache begins with no header (`cache::usable_header`), as lavapipe's
-/// does, which is printed.
+/// Whether `device` keeps the parts of its pipeline cache in files, once the cache thread has
+/// seeded it: none where its driver's data of an empty cache begins with no header
+/// (`cache::usable_header`), as lavapipe's does, which is printed.
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) fn keeps_parts(name: &str, device: &crate::Device) -> bool {
     let caches = &device.core().caches;

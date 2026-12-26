@@ -1715,6 +1715,15 @@ pub enum DriverBug {
     /// pass through such a copy, and so is a blit's copy between two such textures
     /// ([`Gap::TextureCopy`](crate::Gap::TextureCopy)).
     MultisampleStencilCopy,
+    /// Intel's driver for Windows (`VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS`), from 101.2140, where
+    /// it was met on a UHD Graphics 630, with no fixed version known: the device is lost at a
+    /// `vkCmdCopyImage` between two multisample images of different formats of 4 bytes a texel.
+    /// Older versions are not measured, and nothing is refused there. A blit's copy between two
+    /// multisample textures whose images are of two formats, which takes a view of one of them in
+    /// the other's format, is refused there
+    /// ([`Gap::TextureCopy`](crate::Gap::TextureCopy)); no copy of the runtime's own is of two
+    /// formats.
+    MultisampleFormatCopy,
     /// Intel's driver for Windows (`VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS`), from 101.2111 to below
     /// 101.3000, the branch of the 6th to 10th generation chips: now and then a submission reads
     /// another 4 KiB page's bytes for a page. Measured on one UHD Graphics 630 at 101.2140; the cause
@@ -1754,6 +1763,16 @@ pub enum DriverBug {
     /// one goes through a copy, and a state whose fragment function blends over such an input is
     /// refused in it.
     LayeredInputReads,
+    /// NVIDIA's driver (`VK_DRIVER_ID_NVIDIA_PROPRIETARY`), from 580.178.04 to below 615.71.09: a
+    /// linear image over device-local memory exported through an opaque handle reads other bytes
+    /// than CUDA copied into it from device memory, as a decoded picture is. Measured on an RTX 4060
+    /// Laptop GPU at 580.196.07; an RTX 5080 Laptop GPU at 615.71.09 and an RTX 2080 at 620.85.02
+    /// read right, and no version between was measured. An opaque handle's surface takes the copy
+    /// form there ([`SurfaceCopy::DriverBug`](crate::SurfaceCopy::DriverBug)), and an opaque
+    /// handle's block is in the Shared memory type, which on a card with memory of its own is the
+    /// host's, where the driver compresses nothing. No read of that form was measured on an
+    /// affected driver.
+    OpaqueSurfaceCompression,
 }
 
 /// No Metal counterpart: one item of the floor that a device lacks.
@@ -2595,12 +2614,12 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
 /// Whether the generated commands of a device that offers [`INDIRECT_COMMANDS`] run an indirect
 /// command buffer: with `VK_KHR_maintenance5` and its feature, the Vulkan index buffer token's
 /// input mode, the vertex and fragment stages, and a command of the runtime's largest layout
-/// (`IndirectDrawLayout`'s stride of 560 bytes, and a token at most that far in).
+/// (`IndirectDrawLayout`'s stride of 688 bytes, and a token at most that far in).
 fn indirect_commands_fit(device: &Queried) -> bool {
     let p = &device.generated_commands;
     let most = metal2vulkan::pipeline::IndirectDrawLayout::MAX_SLOTS;
     let largest = metal2vulkan::pipeline::IndirectDrawLayout::new(most, most)
-        .map_or(u32::MAX, |layout| layout.stride());
+        .map_or(u32::MAX, |layout| layout.with_strides(true).stride());
     device.lists(ash::khr::maintenance5::NAME)
         && device.features.maintenance5.maintenance5 == vk::TRUE
         && p.supported_input_modes & crate::dgc::INPUT_MODE_VULKAN != 0

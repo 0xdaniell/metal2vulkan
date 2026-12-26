@@ -19,8 +19,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The slots of [`Gauges::threads`]: as many as a device runs threads while no handler stays, its
-/// reaper, block-maker, submit, completion and host threads, and its cache directory's removal
-/// thread while one runs.
+/// reaper, cache, block-maker, submit, completion and host threads.
 const THREADS: usize = 6;
 
 /// The upper bounds, in milliseconds, of [`Metrics::idle_frees_by_age`]'s buckets but the last.
@@ -492,12 +491,26 @@ impl Tally {
 
     /// Counts `n` more of `metric`; none leaves it uncounted.
     pub(crate) fn count_by(&mut self, metric: Metric, n: u64) {
+        // A draw the check records again counts nothing (`crate::render_encoder::checked`).
+        #[cfg(m2v_draws_checked)]
+        if crate::render_encoder::checked::checks() {
+            return;
+        }
         if n == 0 {
             return;
         }
         let at = metric as usize;
         self.counts[at] += n;
         self.counted[at / 64] |= 1 << (at % 64);
+    }
+
+    /// For the device tests: each metric counted since the tally was last added, by its place among
+    /// them, with its count.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn counts(&self) -> Vec<(usize, u64)> {
+        let counted = |at: &usize| self.counted[at / 64] >> (at % 64) & 1 == 1;
+        let places = (0..METRICS).filter(counted);
+        places.map(|at| (at, self.counts[at])).collect()
     }
 }
 
@@ -877,11 +890,16 @@ impl Counters {
 
     /// Counts one more of `metric`.
     pub(crate) fn count(&self, metric: Metric) {
-        self.atomics.counts[metric].fetch_add(1, Relaxed);
+        self.count_by(metric, 1);
     }
 
     /// Counts `n` more of `metric`.
     pub(crate) fn count_by(&self, metric: Metric, n: u64) {
+        // A draw the check records again counts nothing (`crate::render_encoder::checked`).
+        #[cfg(m2v_draws_checked)]
+        if crate::render_encoder::checked::checks() {
+            return;
+        }
         self.atomics.counts[metric].fetch_add(n, Relaxed);
     }
 
@@ -1138,8 +1156,8 @@ impl Counters {
         (self.atomics.longest_unsubmitted).call(nanos, || (committed, cause()));
     }
 
-    /// A creation through the pipeline cache that waited `nanos` nanoseconds for the reaper's look
-    /// at it or for the process's first compile ([`Metrics::pipeline_cache_lock_waits`]).
+    /// A creation through the pipeline cache that waited `nanos` nanoseconds for the cache thread's
+    /// look at it or for the process's first compile ([`Metrics::pipeline_cache_lock_waits`]).
     pub(crate) fn pipeline_cache_lock_wait(&self, nanos: u64) {
         self.took(
             Metric::PipelineCacheLockWaits,
@@ -1149,7 +1167,8 @@ impl Counters {
         self.most(Metric::PipelineCacheLockWaitMaxNanos, nanos);
     }
 
-    /// A lookup in the cache directory that took `nanos` nanoseconds of the creating thread
+    /// A lookup in or a read of the cache directory that took `nanos` nanoseconds of the creating
+    /// thread
     /// ([`Metrics::cache_lookup_nanos`]).
     pub(crate) fn cache_lookup(&self, nanos: u64) {
         self.count_by(Metric::CacheLookupNanos, nanos);
@@ -2715,7 +2734,7 @@ counted! {
     /// samples for a state whose rasterization is disabled, or a fetched colour in a 2D array); a
     /// compute or render state's content for the 4:2:2 textures a dispatch or draw reaches
     /// ([`chroma_contents`](Self::chroma_contents)), for those held in two planes
-    /// ([`two_plane_contents`](Self::two_plane_contents)), or for those of `BGR10_XR_sRGB`; and a
+    /// ([`two_plane_contents`](Self::two_plane_contents)), or for those of `BGR10_XR_sRGB` and `BGRA10_XR_sRGB`; and a
     /// render content's twin, for a draw under a viewport depth range past `[0, 1]` that reads the
     /// depth ([`depth_range_twins`](Self::depth_range_twins)), through a viewport Vulkan takes no
     /// form of ([`viewport_twins`](Self::viewport_twins)), or at a stride Vulkan's vertex input
@@ -2920,66 +2939,72 @@ counted! {
     /// One that folds the viewport too counts there as well.
     pulled_twins: u64 = PulledTwins,
     /// `VkPipeline` creations that went through the device's empty pipeline cache while the
-    /// reaper took up the parts the cache directory keeps ([`DeviceOptions::pipeline_cache_dir`]):
-    /// each compiled without their data, and is in no part this run writes, so a later run
-    /// compiles it again, once. Zero with no directory, or where the device's first
-    /// creation came after the seed.
+    /// cache thread took up the parts the cache directory keeps
+    /// ([`DeviceOptions::pipeline_cache_dir`]): each compiled without their data, and is in no part
+    /// this run writes, so a later run compiles it again, once. Zero with no directory, or where
+    /// the device's first creation came after the seed.
     ///
     /// [`DeviceOptions::pipeline_cache_dir`]: crate::DeviceOptions::pipeline_cache_dir
     creations_before_seed: u64 = CreationsBeforeSeed,
-    /// The reaper's looks at the pipeline cache skipped because a creation began after creation
-    /// was quiet: a look reads the cache's size and data only while no creation runs, and never
-    /// waits for one, so it looks again once creation is quiet again.
+    /// The cache thread's looks at the pipeline cache skipped because a creation began after
+    /// creation was quiet: a look reads the cache's size and data only while no creation runs, and
+    /// never waits for one, so it looks again once creation is quiet again.
     pipeline_cache_looks_skipped: u64 = PipelineCacheLooksSkipped,
-    /// Creations through the pipeline cache that waited for a look of the reaper's at it, or for
-    /// the process's first compile, a small kernel of the runtime's own that runs alone before the
-    /// first pipeline of the process that takes a shader is made: the creation that makes it counts
-    /// as one that waited. A creation that begins during a look waits for that look's reads alone.
-    /// Their time is in
+    /// Creations through the pipeline cache that waited for a look of the cache thread's at it, or
+    /// for the process's first compile, a small kernel of the runtime's own that runs alone before
+    /// the first pipeline of the process that takes a shader is made: the creation that makes it
+    /// counts as one that waited. A creation that begins during a look waits for that look's reads
+    /// alone. Their time is in
     /// [`pipeline_cache_lock_wait_nanos`](Self::pipeline_cache_lock_wait_nanos), the longest in
     /// [`pipeline_cache_lock_wait_max_nanos`](Self::pipeline_cache_lock_wait_max_nanos).
     pipeline_cache_lock_waits: u64 = PipelineCacheLockWaits,
     /// The nanoseconds of [`host_time`](crate::host_time) creations through the pipeline cache
-    /// waited for the reaper's looks at it or for the process's first compile, in total
+    /// waited for the cache thread's looks at it or for the process's first compile, in total
     /// ([`pipeline_cache_lock_waits`](Self::pipeline_cache_lock_waits) counts the waits).
     pipeline_cache_lock_wait_nanos: u64 = PipelineCacheLockWaitNanos,
     /// The longest such wait, in nanoseconds; a maximum since the device was made, so the
     /// difference of two reads does not apply to it.
     pipeline_cache_lock_wait_max_nanos: u64 = PipelineCacheLockWaitMaxNanos,
-    /// The nanoseconds of [`host_time`](crate::host_time) threads that made states spent looking
-    /// for lowerings, refusals and render contents' records in the cache directory
+    /// The nanoseconds of [`host_time`](crate::host_time) threads that made states and pipelines
+    /// spent reading the cache directory: looking for lowerings, refusals and render contents'
+    /// records
     /// ([`DeviceOptions::pipeline_cache_dir`](crate::DeviceOptions::pipeline_cache_dir)), in
     /// total, each lookup from its start to its answer: a miss's, which asks the disk only until
-    /// the device has read the directory's file names, and a hit's, with its read, its decoding and
-    /// its move into the young generation. Not in
+    /// the device has read the directory's file names, and a hit's, with its read and its decoding;
+    /// reading a full part of the pipeline cache that no creation of the device needed before, with
+    /// the driver's call that takes its data, or waiting for a thread that reads it; and reading the
+    /// entry of a kernel's pipeline past the stage bound. No such thread writes there, but to remove
+    /// a file that does not check. Not in
     /// [`translation_nanos`](Self::translation_nanos). Metal has no counterpart: Metal's compiler
     /// service keeps its own cache.
     cache_lookup_nanos: u64 = CacheLookupNanos,
-    /// The longest such lookup, in nanoseconds; a maximum since the device was made, so the
+    /// The longest such lookup or read, in nanoseconds; a maximum since the device was made, so the
     /// difference of two reads does not apply to it.
     cache_lookup_max_nanos: u64 = CacheLookupMaxNanos,
     /// Lowerings, refusals and render contents' records not kept in the cache directory: each was
-    /// handed to the reaper, which writes them off every guest thread, where it would have taken
-    /// the ones waiting for it past 8 MiB, and was dropped rather than waited for (one larger than
-    /// 8 MiB alone is kept where none waits). A later device lowers it again. Metal has no
-    /// counterpart: Metal's compiler service keeps its own cache.
+    /// handed to the cache thread, which writes them off every guest thread, where it would have
+    /// taken the ones waiting for it past 8 MiB, and was dropped rather than waited for (one larger
+    /// than 8 MiB alone is kept where none waits); or it still waited 5 s after the device's end
+    /// began, as where the disk holds each write back. A later device lowers it again. Metal has
+    /// no counterpart: Metal's compiler service keeps its own cache.
     cache_writes_dropped: u64 = CacheWritesDropped,
-    /// The parts of the device's pipeline cache removed at a look of the reaper's that found the
-    /// cache past its bound of 256 MiB, those used longest ago first, each about 16 MiB of data:
-    /// the pipelines they held compile again where made again. Metal has no counterpart: Metal's
-    /// compiler service keeps its own cache.
+    /// The parts of the device's pipeline cache removed at a look of the cache thread's that found
+    /// the cache past its bound of 256 MiB, those used longest ago first, each about 16 MiB of
+    /// data: the pipelines they held compile again where made again. Metal has no counterpart:
+    /// Metal's compiler service keeps its own cache.
     pipeline_caches_replaced: u64 = PipelineCachesReplaced,
     /// Compiled contents, compute or render, a state's make dropped because an equal one landed
     /// in the device's map of contents first; the state takes the map's. No Metal counterpart.
     kernel_makes_dropped: u64 = KernelMakesDropped,
     /// Writes of a part of the pipeline cache skipped: because its data was past the cache's bound
-    /// of 256 MiB, as where that much was compiled with no quiet for a look of the reaper's, or
-    /// because a quiesce's deadline passed before the reaper's last
-    /// write began: a creation still ran, which that write waits for until the deadline, or the
-    /// quiesce's earlier waits took the time ([`Device::quiesce`](crate::Device::quiesce)). Past
-    /// the deadline before it takes the pipeline cache's lock, the write is counted without the
-    /// cache's size read, so whether or not the cache changed. The part's file keeps what it held,
-    /// and a later device takes that. Metal has no counterpart.
+    /// of 256 MiB, as where that much was compiled with no quiet for a look of the cache thread's,
+    /// or because a quiesce's deadline passed before the cache thread's last write began: a
+    /// creation still ran, which that write waits for until the deadline, or the quiesce's earlier
+    /// waits took the time ([`Device::quiesce`](crate::Device::quiesce)); or because the writes
+    /// before it had not ended 5 s after the device's end began. Past the deadline before
+    /// it takes the pipeline cache's lock, the write is counted without the cache's size read, so
+    /// whether or not the cache changed. The part's file keeps what it held, and a later device
+    /// takes that. Metal has no counterpart.
     pipeline_cache_writes_skipped: u64 = PipelineCacheWritesSkipped,
     /// Bytes written to the cache directory ([`DeviceOptions::pipeline_cache_dir`]): lowered
     /// kernels, and the pipeline cache's open part each time it is written: once creation is
@@ -3141,8 +3166,9 @@ counted! {
     /// attachment feedback loop: a fragment function's colour read (`[[color(n)]]`) or a texture
     /// argument read only at the fragment's own pixel, of a colour the pass renders as its own
     /// input attachment, through that input attachment (`crate::render_pass`), with nothing copied.
-    /// A count, no bytes. A read of such a draw after an earlier draw of the pass that Metal orders
-    /// before it, or after the clear its rendering began with, waits on an in-pass barrier
+    /// A count, no bytes. A colour read of such a draw after an earlier draw of the pass that wrote
+    /// the colour, any read of it after a memory barrier that follows a draw, and one after the
+    /// clear its rendering began with, waits on an in-pass barrier
     /// ([`in_pass_barriers`](Self::in_pass_barriers)). Metal records no barrier for such a draw.
     attachment_in_place_reads: u64 = AttachmentInPlaceReads,
     /// Draws that read a colour attachment of their own pass at their fragments' own pixels, by a
@@ -3158,7 +3184,8 @@ counted! {
     /// Of [`other_barriers`](Self::other_barriers), those recorded inside a pass's rendering
     /// before a draw that reads a colour attachment at its fragments' own pixels after earlier
     /// draws of the pass that Metal orders before it (a memory barrier between them, or a colour
-    /// read), or, in place, after the clear of a colour the rendering began with: one by-region
+    /// read, in place one of a colour such a draw wrote), or, in place, after the clear of a
+    /// colour the rendering began with: one by-region
     /// barrier from the colour writes to the reads; and before a draw that writes a colour an
     /// earlier draw which wrote none read so
     /// ([`colorless_attachment_reads`](Self::colorless_attachment_reads)): one from the fragment
@@ -3730,7 +3757,8 @@ counted! {
     sample_interpolating_states: u64 = SampleInterpolatingStates,
     /// Renderings a render encoder ended and began again inside itself, loading what it stored,
     /// to record work between its draws (`crate::render_encoder`): a barrier (a memory barrier
-    /// after a draw that wrote memory, or the one owed before a draw that reads an attachment
+    /// after a draw that wrote memory, the one owed before a draw that writes memory where a memory
+    /// barrier followed draws that wrote none, or the one owed before a draw that reads an attachment
     /// through the feedback loop beyond its fragments' own pixels, through a texture's slot in a
     /// layered pass, or in a multisampled one),
     /// copies a draw or a visibility result mode needs first (of textures over a buffer in images
@@ -3781,11 +3809,12 @@ counted! {
     /// device's task limits: one `vkCmdDrawMeshTasksIndirectEXT` of its pieces' records. No Metal
     /// counterpart.
     mesh_object_grids_in_pieces: u64 = MeshObjectGridsInPieces,
-    /// Executions of an indirect command buffer's commands that a render encoder recorded:
-    /// [`RenderCommandEncoder::execute_commands_in_buffer`](crate::RenderCommandEncoder::execute_commands_in_buffer)
-    /// and
+    /// Executions of an indirect command buffer's commands that a render or a compute encoder
+    /// recorded:
+    /// [`RenderCommandEncoder::execute_commands_in_buffer`](crate::RenderCommandEncoder::execute_commands_in_buffer),
     /// [`execute_commands_in_buffer_with_range`](crate::RenderCommandEncoder::execute_commands_in_buffer_with_range)
-    /// calls that answered `Ok`, `executeCommandsInBuffer:withRange:` and
+    /// and [`ComputeCommandEncoder`](crate::ComputeCommandEncoder)'s calls of both names that
+    /// answered `Ok`, `executeCommandsInBuffer:withRange:` and
     /// `executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:` (an empty range's included),
     /// each one execution. Metal counts none.
     indirect_executions: u64 = IndirectExecutions,
@@ -3798,8 +3827,8 @@ counted! {
     /// buffer strides, each barrier of a command beginning one, that those executions drew, each an
     /// execution of its own on the device: of commands that set their own state
     /// ([`IndirectRenderCommand::set_render_pipeline_state`](crate::IndirectRenderCommand::set_render_pipeline_state)),
-    /// every one, and of commands that inherit the encoder's, those of an execution of more than
-    /// one. Metal counts none.
+    /// every one, of dispatches, every one, each of commands of one pipeline, and of commands that
+    /// inherit the encoder's, those of an execution of more than one. Metal counts none.
     indirect_state_runs: u64 = IndirectStateRuns,
     /// The multi-draws over commands' records (`vkCmdDrawIndirect`, `vkCmdDrawIndirectCount`) those
     /// executions were recorded as, on a device without `VK_EXT_device_generated_commands`: one an
@@ -3829,6 +3858,13 @@ counted! {
     /// Of [`allocation_retries`](Self::allocation_retries), those whose second call made the
     /// allocation: no spill and no error. Metal counts none.
     allocation_retries_made: u64 = AllocationRetriesMade,
+    /// The parameter ring's blocks, those of long `set_bytes` data and the zero source that were
+    /// made in the Shared memory type, because the ring's own type was out of device memory: the
+    /// GPU reads them across the host's link. That type is device-local and host-visible, a heap
+    /// of 246 MiB for every program on the machine where a card's resizable BAR is off. A ring's
+    /// block there serves takes only where no other has room, and goes back once it has been idle
+    /// for 10 seconds, so the ring tries its own type again. Metal counts none.
+    ring_spills: u64 = RingSpills,
     /// Recordings of the runtime's own command buffers on the submit thread (an upload's begin, a
     /// hand-over of memory another API shares, the moves of heap textures from undefined that a
     /// withdrawn submission's command buffers made) whose Vulkan call answered out of host or
@@ -4134,11 +4170,11 @@ counted! {
     /// device is torn down.
     Gauges, Gauge, GAUGES;
 
-    /// The OS id of each thread the device runs (its reaper, block-maker, submit, completion and
-    /// host threads, its cache directory's removal thread while one runs, and as many of the threads
-    /// started for handlers that stay as there are slots left, one without a slot taking that of the
-    /// next to end), in no order, 0 in a slot no thread holds; all 0 on an OS whose thread ids the runtime does not read. The
-    /// harness tells the runtime's own threads from the driver's by them.
+    /// The OS id of each thread the device runs (its reaper, cache, block-maker, submit, completion
+    /// and host threads, and as many of the threads started for handlers that stay as there are
+    /// slots left, one without a slot taking that of the next to end), in no order, 0 in a slot no
+    /// thread holds; all 0 on an OS whose thread ids the runtime does not read. The harness tells
+    /// the runtime's own threads from the driver's by them.
     threads: [u64; THREADS],
     /// 1 while a handle of the device is out, the consumer's or one a handler or a listener
     /// holds; 0 from the moment the last one drops, which starts the teardown. After
@@ -4330,10 +4366,10 @@ counted! {
     /// The bytes those entries and decodes hold, each counted as the ledger bytes making it held:
     /// at most 64 MiB of entries and 32 MiB of decodes.
     stage_entry_bytes: u64 = StageEntryBytes,
-    /// The size of the data of the device's pipeline cache in memory when the reaper last looked,
-    /// once creation was quiet: of the open part, as `vkGetPipelineCacheData` gave it, and of each
-    /// full part this device read or filled. At most 256 MiB at a look, past which the reaper
-    /// removes the parts used longest ago.
+    /// The size of the data of the device's pipeline cache in memory when the cache thread last
+    /// looked, once creation was quiet: of the open part, as `vkGetPipelineCacheData` gave it, and
+    /// of each full part this device read or filled. At most 256 MiB at a look, past which the
+    /// cache thread removes the parts used longest ago.
     pipeline_cache_bytes: u64 = PipelineCacheBytes,
     /// Shadows, on a device without the attachment feedback loop, and on every device for a
     /// surface plane or a texture in place over a buffer whose linear image took no feedback
@@ -4593,7 +4629,7 @@ counted! {
     /// rest; zero once the device is dropped.
     preprocess_idle_bytes: u64 = PreprocessIdleBytes,
     ;
-    /// The textures and views of `BGR10_XR_sRGB` that shaders may read through an index of
+    /// The textures and views of `BGR10_XR_sRGB` and `BGRA10_XR_sRGB` that shaders may read through an index of
     /// their own, read inside the crate alone: while any lives, a draw or dispatch of a stage
     /// that reaches a `float` colour texture through a handle
     /// (`PipelineInterface::handle_float_images`) runs the content lowered under

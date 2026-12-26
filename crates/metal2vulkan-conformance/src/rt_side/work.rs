@@ -12,7 +12,9 @@
 //! and a copy with a depth, stencil or PVRTC blit option. A heap other than Private or Shared, and a
 //! buffer of Memoryless storage, which Metal makes no buffer of, are unavailable too.
 
-use super::{gpu_times, waited_for, RtDevice, WAIT};
+use super::{
+    gpu_times, host_address, on_a_thread, shared_block, waited_for, RtDevice, RtSide, WAIT,
+};
 use crate::case::{Answer, Failure};
 use crate::texture_query::Storage;
 use crate::work::{
@@ -157,8 +159,8 @@ struct Pending {
 /// A Shared buffer of `length` bytes in a block of its own, zeroed as `newBufferWithLength:` is.
 fn shared_buffer(on: &RtDevice, length: u64) -> Answer<(rt::Buffer, rt::Block)> {
     let length = length.max(1);
-    let block = (on.device.take_block(rt::MemoryClass::Shared, length)).map_err(of_rt)?;
-    let buffer = (on.device.new_buffer(block.id, 0, length, Some(0))).map_err(of_rt)?;
+    let (block, zeroes) = shared_block(&on.device, length)?;
+    let buffer = (on.device.new_buffer(block.id, 0, length, zeroes)).map_err(of_rt)?;
     Ok((buffer, block))
 }
 
@@ -176,8 +178,7 @@ pub(super) fn write_at(buffer: &rt::Buffer, offset: u64, bytes: &[u8]) -> Answer
             format!("{} bytes at {offset}", bytes.len()),
         ));
     }
-    let contents = (buffer.contents())
-        .ok_or_else(|| Failure::named("NoContents", "a buffer the host does not reach"))?;
+    let contents = host_address(buffer)?;
     // SAFETY: the buffer holds the bytes from `offset`, checked just above, the host reaches them,
     // and no command running reads them.
     unsafe {
@@ -199,8 +200,7 @@ pub(super) fn read_buffer(buffer: &rt::Buffer, offset: u64, length: usize) -> An
             ),
         ));
     }
-    let contents = (buffer.contents())
-        .ok_or_else(|| Failure::named("NoContents", "a buffer the host does not reach"))?;
+    let contents = host_address(buffer)?;
     // SAFETY: `[offset, offset + length)` is inside the buffer's bytes, the host reaches them, and
     // the caller waited for the command buffer that wrote them.
     let bytes =
@@ -228,7 +228,7 @@ pub(super) fn buffer_of(
             Ok((buffer, vec![block]))
         }
         Storage::Managed => {
-            let bytes = (device.take_block(rt::MemoryClass::Shared, length)).map_err(of_rt)?;
+            let (bytes, _) = shared_block(device, length)?;
             let copy = match device.has_unified_memory() {
                 true => None,
                 false => {
@@ -406,6 +406,7 @@ fn make(on: &RtDevice, made: &[Made], resource: &Resource) -> Answer<Made> {
 
 /// The interpreter's state as it runs a program.
 struct Run<'a> {
+    side: &'a RtSide<'a>,
     on: &'a RtDevice,
     queue: &'a rt::CommandQueue,
     /// The static notes of the textures the program made and of its uploads into a 32-bit float
@@ -427,15 +428,16 @@ struct Run<'a> {
     gpu_times: Vec<[f64; 2]>,
 }
 
-/// Run `work` on `on`'s device through `queue`, answering what it read, with the static note of
+/// Run `work` on `side`'s device through `queue`, answering what it read, with the static note of
 /// each texture it makes (`Texture::precision_note`) and of each upload into a 32-bit float depth
 /// (`super::upload_note`) in `notes`.
 pub(super) fn run(
-    on: &RtDevice,
+    side: &RtSide<'_>,
     queue: &rt::CommandQueue,
     work: &Work,
     notes: &mut BTreeSet<rt::PrecisionNote>,
 ) -> Answer<Done> {
+    let on = side.on;
     let mut made: Vec<Made> = Vec::with_capacity(work.resources.len());
     for (at, resource) in work.resources.iter().enumerate() {
         let one = make(on, &made, resource).map_err(|failure| failure.at_resource(at))?;
@@ -443,6 +445,7 @@ pub(super) fn run(
         made.push(one);
     }
     let mut state = Run {
+        side,
         on,
         queue,
         notes,
@@ -459,8 +462,13 @@ pub(super) fn run(
         errors: Vec::new(),
         gpu_times: Vec::new(),
     };
+    // A step may write from the host behind the commands encoded before it.
+    side.pieces_wait(true);
     for (at, step) in work.steps.iter().enumerate() {
-        state.step(step).map_err(|failure| failure.at_step(at))?;
+        on_a_thread(side.encodes_elsewhere(), || {
+            state.border(step).and_then(|()| state.step(step))
+        })
+        .map_err(|failure| failure.at_step(at))?;
     }
     state.close()?;
     let reads = (state.reads.into_iter().enumerate())
@@ -516,6 +524,36 @@ impl Run<'_> {
         let command_buffer = self.queue.command_buffer().map_err(of_rt)?;
         self.command_buffer = Some(command_buffer.clone());
         Ok(command_buffer)
+    }
+
+    /// Ahead of a `step` that begins an encoder: it may go into a command buffer of its own
+    /// (`RtSide::ahead_of_an_encoder`), but beside one set aside, of a queue that makes one alone.
+    fn border(&mut self, step: &Step) -> Answer<()> {
+        let begins = match step {
+            Step::ClearPass { .. } | Step::ReadSamples { .. } => true,
+            Step::ReplaceRegion { .. }
+            | Step::GetBytes { .. }
+            | Step::ReadBuffer { .. }
+            | Step::Release { .. }
+            | Step::Make { .. }
+            | Step::EndEncoder
+            | Step::SignalEvent { .. }
+            | Step::WaitEvent { .. }
+            | Step::OtherQueue
+            | Step::ReadEvent { .. }
+            | Step::Commit => false,
+            _ => self.encoder.is_none(),
+        };
+        let (Some(mut command_buffer), None) = (self.command_buffer.clone(), &self.aside) else {
+            return Ok(());
+        };
+        if !begins {
+            return Ok(());
+        }
+        self.end_encoding();
+        (self.side).ahead_of_an_encoder(self.queue, &mut command_buffer)?;
+        self.command_buffer = Some(command_buffer);
+        Ok(())
     }
 
     /// The blit encoder the copies go into, opened on first use.
@@ -1125,11 +1163,18 @@ impl Run<'_> {
     fn close(&mut self) -> Answer<()> {
         self.end_encoding();
         let open = [self.aside.take(), self.command_buffer.take()];
-        for command_buffer in open.iter().flatten() {
-            command_buffer.commit().map_err(of_rt)?;
+        {
+            self.side.ahead_of_the_commits()?;
+            for command_buffer in open.iter().flatten() {
+                command_buffer.commit().map_err(of_rt)?;
+            }
         }
+        self.side.pieces_wait(true);
         for command_buffer in open.iter().flatten() {
-            let Some(word) = waited_for(command_buffer, WAIT) else {
+            let ended = waited_for(command_buffer, WAIT)
+                .map(|_| self.side.stands_for(command_buffer))
+                .and_then(|ended| Some((waited_for(&ended, WAIT)?, ended)));
+            let Some((word, ended)) = ended else {
                 self.statuses.push("NeverReturned".to_owned());
                 return Err(Failure::named(
                     "WaitRanOut",
@@ -1137,7 +1182,7 @@ impl Run<'_> {
                 ));
             };
             self.statuses.push(word);
-            self.errors.push(error_word(command_buffer.error()));
+            self.errors.push(error_word(ended.error()));
             self.gpu_times.push(gpu_times(command_buffer));
         }
         for read in self.pending.drain(..) {

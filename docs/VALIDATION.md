@@ -49,9 +49,26 @@ hang the host. So everything that opens a device is explicit, bounded and refusa
 | `--cfg m2v_cpu_icd` | Vulkan execution tests | a CPU ICD only (lavapipe) | Linux CI, with `LP_NUM_THREADS=1` |
 | `--cfg m2v_gpu` | Vulkan and Metal execution tests | a real GPU | explicitly, on a host with a GPU |
 | `--cfg m2v_gpu --cfg m2v_gpu_hazards` | the GPU hazards too | a real GPU | only to test that feature, by name |
+| `--cfg m2v_draws_checked` | a check of the runtime's short draws, in the library itself | any | the conformance replay and a recorded stream's play, after a change of the draw path |
 
 `m2v_cpu_icd` and `m2v_gpu` are mutually exclusive; `m2v_gpu_hazards` adds to `m2v_gpu` and means
 nothing alone.
+
+`m2v_draws_checked` goes with either or with neither. A render encoder records a draw through what
+the last one left where nothing else changed; under this cfg each such draw is followed by the one
+that asks everything, of the same call, with nothing taken as found, and the driver records none of
+it. The program stops where that one has more than the draw itself to record, or notes anything else
+of the pass or the command buffer. As a device ends, a line on stderr says how many draws the
+process compared:
+
+```sh
+CARGO_PROFILE_DEV_RUSTFLAGS='--cfg m2v_draws_checked' \
+  cargo run -p metal2vulkan-conformance --bin conformance -- replay --cpu
+```
+
+CI replays so on lavapipe as it is. A change of the draw path replays so once more through the shims
+of `scripts/lavapipe-image/shimmed`, one that leaves the attachment feedback loop out and one that
+leaves unified image layouts out, where a pass takes other forms.
 
 Ask for a cfg through the rustflags of the profile the command builds:
 `CARGO_PROFILE_DEV_RUSTFLAGS='--cfg m2v_gpu'` for a dev or test build, and
@@ -723,11 +740,11 @@ cargo run -p metal2vulkan-validation --release --bin corpus-vulkan -- \
   `kernel_acceleration_structure`, and a rasterization-rate map, a render pass's
   or one whose data a buffer holds, `rasterization_rate_map`: each the runtime's limit, run on
   Metal alone. The runtime makes
-  no indirect command buffer of compute commands (`indirect_compute_commands`) or of mesh draws
-  (`indirect_mesh_draws`), and gives a pipeline state no `gpuResourceID` for an argument buffer to
+  no indirect command buffer of mesh draws (`indirect_mesh_draws`), and gives a pipeline state no `gpuResourceID` for an argument buffer to
   hold (`argument_buffer_pipeline_state`): each the runtime's limit, run on Metal alone. It makes
-  one of any other render commands, which this executor does not map
-  (`indirect_render_commands`): the candidate's own limit, run on Metal alone too. A pixel format the runtime makes no image of on the device, and a sample count it makes no
+  one of compute commands and of any other render commands, which this executor does not map
+  (`indirect_compute_commands`, `indirect_render_commands`): the candidate's own limit, run on Metal
+  alone too. A pixel format the runtime makes no image of on the device, and a sample count it makes no
   texture of (`Limit::TextureSamples`), records `not_enabled`. A vertex or fragment case of any
   sample count draws through the runtime the same way (`engine::runs_render_through_runtime`): its own
   stage's buffers, bound textures and samplers, argument buffers of buffers, textures and samplers
@@ -765,9 +782,11 @@ cargo run -p metal2vulkan-validation --release --bin corpus-vulkan -- \
   the generated stages its observation or object launch takes, its own stage's resources bound
   through `set_object_*` or `set_mesh_*`, its color targets (Shared 2D textures of one sample,
   loaded and stored by the pass) or the oracle's 1x1 `R8Unorm` sink without rasterization, and one
-  `draw_mesh_threadgroups` or `draw_mesh_threads`. An object or mesh function that declares a
-  `[[threadgroup(n)]]` argument carries `mesh_threadgroup_memory`, which the runtime refuses at the
-  state's creation (`Gap::RenderPipeline`), and runs on Metal alone. A device without the
+  `draw_mesh_threadgroups` or `draw_mesh_threads`, an object case's threadgroup memory lengths set
+  before it (`set_object_threadgroup_memory_length`). A mesh function that declares a
+  `[[threadgroup(n)]]` argument, whose length no call of Metal's sets, carries
+  `mesh_threadgroup_memory`, which the runtime refuses at the state's creation
+  (`Gap::RenderPipeline`). A device without the
   runtime's mesh set (`VK_EXT_mesh_shader` with `taskShader`, `meshShader` and
   `multiDrawIndirect`) refuses the state through the translator
   (`not_supported{device_capability_missing:MeshShading ...}`), and an object or mesh threadgroup

@@ -212,6 +212,7 @@ surface! {
         enum Limit N;
         enum BudgetExceeded N;
         enum ConstantRecord N;
+        enum InstructionForm N;
         enum GenericPointer N;
         struct InternalError N;
         enum InternalKind N;
@@ -318,12 +319,14 @@ surface! {
         fn grid_tile;
         const GRID_TILE_THREADS;
         const DEEP_THREADGROUP;
+        fn pack_nominal;
         fn threadgroup_constants;
         fn specialize;
         const COMPILED_STAGE_WEIGHT;
         fn own_kernel;
         struct ExecutionCounts E;
         struct AstcDecodeBlock E;
+        struct RangeDispatches E;
         enum OwnKernel N;
         fn own_draw;
         fn own_ycbcr_draw;
@@ -343,6 +346,7 @@ surface! {
         struct YCbCrStoreBlock E;
         struct ComputePipeline N;
         struct ComputePipelineMetalInfo N;
+        struct KernelBuffers N;
         struct CompileReport N;
         struct EntryDescriptor N;
         struct EntryPlan N;
@@ -421,6 +425,7 @@ surface! {
         struct XrSrgbState N;
         struct FunctionHandle O;
         struct IndirectDrawLayout O;
+        struct IndirectDispatchLayout O;
         struct RenderPipelineKeys N;
         struct RenderStageInputs N;
         enum RuntimeFact N;

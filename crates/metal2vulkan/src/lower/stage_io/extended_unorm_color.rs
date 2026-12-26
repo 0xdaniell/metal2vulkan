@@ -1,6 +1,6 @@
 //! Fragment output to XR attachments (`ColorForm::Unorm`). Both
-//! `BGR10_XR` formats use `A2B10G10R10_UNORM_PACK32`. `BGRA10_XR` uses `R16G16B16A16_UNORM`,
-//! each code in the top ten bits of its field. Both layouts put blue in Vulkan's red lane.
+//! `BGR10_XR` formats use `A2B10G10R10_UNORM_PACK32`. Both `BGRA10_XR` formats use
+//! `R16G16B16A16_UNORM`, each code in the top ten bits of its field. Both layouts put blue in Vulkan's red lane.
 //!
 //! `RGB10A8_2P_XR10` uses `A2R10G10B10_UNORM_PACK32` with RGB in order, or, on a device that
 //! renders no such format, `A2B10G10R10_UNORM_PACK32` with red and blue exchanged
@@ -25,11 +25,12 @@
 //! 1, its two alpha bits ones, as Metal writes them. The code is the device's arithmetic
 //! (`PrecisionNote::DevicePackConversion`).
 //!
-//! `BGR10_XR_sRGB` blends in linear light ([`linear_blend`]). When needed the
-//! destination is a decoded color fetch. The source is clamped to the linear-light values of codes
-//! 0 and 1022, as a linear attachment's ([`clamped`]), and the fetched destination to the same
-//! (`lower::texture::extended_unorm::fetched`), each below code 947 after the sRGB encode, but
-//! the blend's result can reach code 1023 at the signed sRGB store.
+//! `BGR10_XR_sRGB` and `BGRA10_XR_sRGB` blend in linear light ([`linear_blend`]). When needed the
+//! destination is a decoded color fetch. `BGR10_XR_sRGB`'s source is clamped to the values codes 0
+//! and 1022 have in a linear attachment ([`clamped`]), and the fetched destination to the same
+//! (`lower::texture::extended_unorm::fetched`), each below code 947 after the sRGB encode;
+//! `BGRA10_XR_sRGB`'s both to the values of its own codes 0 and 1022. The blend's result can reach
+//! code 1023 at the signed sRGB store.
 //!
 //! A linear XR blend that needs a second output on a device without `dualSrcBlend` also
 //! blends in the function. Both linear formats also blend here for equations the
@@ -227,14 +228,14 @@ pub(super) fn encode(
     f: Form,
     x: Value,
 ) -> BResult<Value> {
-    let four = e.pixel_format == PixelFormat::BGRA10XR;
+    let four = ExtendedRange::alpha_codes(e.pixel_format);
     let (scale, max, offset) = extended_unorm_field(four);
     // The code's maximum: 1023, or a 16-bit field's 65535 over the 64 its six low bits count.
     let m = f64::from(max) / f64::from(scale);
     let codes_form = ExtendedRange::of_codes(e.pixel_format).unwrap_or(PLANE_CODES);
     let v = super::extended_color::held(fb, codes_form, f, x)?;
     let v = match e.blend {
-        Some(_) => clamped(cx, fb, v)?,
+        Some(_) => clamped(cx, fb, codes_form, v)?,
         None => v,
     };
     if e.blend.is_some_and(|b| plane_multiply(e.pixel_format, &b)) {
@@ -374,23 +375,27 @@ pub(super) fn plane_value(
     fb.binary(BinOp::FMul, a, k)
 }
 
-/// `v` (a `vec4` of `f32`, red first) clamped as Metal's blend clamps its source (the module
-/// docs): red, green and blue to the values of codes 0 and 1022, alpha to `[0, 1]`, a NaN to the
-/// lower bound.
+/// `v` (a `vec4` of `f32`, red first), an output to an attachment that holds `form`'s codes,
+/// clamped as Metal's blend clamps its source (the module docs): red, green and blue to the values
+/// of codes 0 and 1022, alpha to `[0, 1]`, a NaN to the lower bound.
 fn clamped(
     cx: &mut crate::lower::emit::EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
+    form: ExtendedRange,
     v: Value,
 ) -> BResult<Value> {
-    // The values of codes 0 and 1022 as the linear codes read them, `(c - 384) / 510`, for every
-    // form here: `BGR10_XR_sRGB`'s source is a linear-light value, which Metal's blend clamps to
-    // these before the sRGB encode (code 947 at the top), not to the decodes of its own codes 0
-    // and 1022 (the Apple M3 Max's `xr-blend-bgr10xr-srgb-one-zero`: every channel past 1.2510
-    // stores code 947, and a NaN code 0).
-    let (Some(low), Some(high)) = (
-        PLANE_CODES.read_value(0, false),
-        PLANE_CODES.read_value(1022, false),
-    ) else {
+    // The values of codes 0 and 1022 as the linear codes read them, `(c - 384) / 510`, for
+    // `BGR10_XR_sRGB` too: its source is a linear-light value, which Metal's blend clamps to these
+    // before the sRGB encode (code 947 at the top), not to the decodes of its own codes 0 and 1022
+    // (the Apple M3 Max's `xr-blend-bgr10xr-srgb-one-zero`: every channel past 1.2510 stores code
+    // 947, and a NaN code 0). `BGRA10_XR_sRGB`'s is clamped to those decodes
+    // (`xr-blend-bgra10xr-srgb-one-zero`: such a channel stores its own code, up to 1022).
+    let bounds = match form {
+        ExtendedRange::Bgra10 { srgb: true } => form,
+        _ => PLANE_CODES,
+    };
+    let (Some(low), Some(high)) = (bounds.read_value(0, false), bounds.read_value(1022, false))
+    else {
         return Err(cx.fail("an extended UNORM blend without XR color codes"));
     };
     let lo = per_lane_f(fb, [low, low, low, 0.0])?;

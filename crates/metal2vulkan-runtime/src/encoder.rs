@@ -6,18 +6,20 @@ use crate::away::{self, Away};
 use crate::bound::{null, Descriptor};
 use crate::buffer::{Buffer, BufferInner, BufferObject};
 use crate::command::{Again, Building, CommandBuffer, Owed};
+use crate::command_dispatch::{self, CommandRun};
 use crate::constants::Constants;
 use crate::counters::{Gauge, Metric};
 use crate::declared::{self, declared_through, Declared, DeclaredResources};
 use crate::device::Core;
 use crate::error::{
-    ChromaPairsGap, Error, Gap, Limit, PartialThreadgroupsSite, Refusal, StageInKind, TwoPlaneGap,
+    ChromaPairsGap, Error, Gap, Limit, PartialThreadgroupsSite, Refusal, TwoPlaneGap,
 };
 use crate::fence::Fence;
 use crate::floor;
 use crate::function_table::VisibleFunctionTable;
 use crate::hazard::{Access, Dependency, Hazards, Marked, OVER};
 use crate::indirect::IndirectCommandBuffer;
+use crate::indirect::UNCHECKED_BOUNDS;
 use crate::kept::{Handle, Lent, Loan, Uncounted};
 use crate::kernel_map::{Aliases, Chroma, Kinds, MadeFor};
 use crate::memory::BlockId;
@@ -180,11 +182,15 @@ pub(crate) fn check_alignment(
 }
 
 /// The grid of a dispatch.
-enum Grid<'a> {
+#[derive(Clone, Copy)]
+pub(crate) enum Grid<'a> {
     /// A direct dispatch's grid ([`Direct`]).
     Direct(Direct),
     /// The arguments' buffer and offset.
     Indirect(&'a Buffer, u64),
+    /// Commands of an indirect command buffer, each of its record's grid
+    /// (`crate::command_dispatch`).
+    Commands(&'a CommandRun<'a>),
 }
 
 /// The grid of a compute dispatch as Metal's dispatch call takes it, for
@@ -231,7 +237,7 @@ impl Dispatch {
 impl Direct {
     /// `dispatchThreadgroups:`'s grid of `groups` at threadgroup size `size`: its threads, each
     /// axis's product saturating, and no partial threadgroup.
-    fn of_threadgroups(groups: [u32; 3], size: [u32; 3]) -> Direct {
+    pub(crate) fn of_threadgroups(groups: [u32; 3], size: [u32; 3]) -> Direct {
         Direct {
             groups,
             threads: std::array::from_fn(|axis| groups[axis].saturating_mul(size[axis])),
@@ -241,7 +247,7 @@ impl Direct {
 
     /// `dispatchThreads:`'s grid of `threads` at threadgroup size `size`: the threadgroups they
     /// fill, and whether the last along some axis is partial.
-    fn of_threads(threads: [u32; 3], size: [u32; 3]) -> Direct {
+    pub(crate) fn of_threads(threads: [u32; 3], size: [u32; 3]) -> Direct {
         Direct {
             groups: std::array::from_fn(|axis| threads[axis].div_ceil(size[axis].max(1))),
             threads,
@@ -251,7 +257,7 @@ impl Direct {
 }
 
 /// What one `vkCmdDispatch*` launches.
-enum Launch {
+pub(crate) enum Launch {
     /// Workgroups.
     Direct([u32; 3]),
     /// The arguments' buffer and offset.
@@ -288,9 +294,9 @@ pub struct ComputeCommandEncoder {
     core: Uncounted<Core>,
     /// What the command buffer records, held while the encoder is open.
     building: Option<Box<Building>>,
-    serial: bool,
+    pub(crate) serial: bool,
     /// The state set, borrowed from what the command buffer keeps (`crate::kept`).
-    pipeline: Option<Lent<ComputePipelineState>>,
+    pub(crate) pipeline: Option<Lent<ComputePipelineState>>,
     /// The argument tables (`crate::tables`), of which the kernel's is the first.
     tables: Loan<[Tables; TABLES]>,
     /// What is bound at buffer indices past the table, which a kernel of OpenCL mode alone reads.
@@ -309,7 +315,7 @@ pub struct ComputeCommandEncoder {
     heaps: bool,
     /// The module, workgroup size and `VkPipeline` of the last dispatch, while the state, the
     /// threadgroup memory lengths and the imageblock size are unchanged.
-    last: Option<Last>,
+    pub(crate) last: Option<Last>,
     /// The words twin of the last dispatch's variant (`pipeline::Twins`), whichever of the two it
     /// ran.
     twin: vk::Pipeline,
@@ -323,8 +329,35 @@ pub struct ComputeCommandEncoder {
     over: bool,
     /// What a dispatch of the pipeline state reaches of the bound resources.
     facts: DispatchFacts,
-    /// The stage-in region set ([`ComputeCommandEncoder::set_stage_in_region`]), all zeros before.
-    stage_in_region: Region,
+    /// The stage-in region set ([`ComputeCommandEncoder::set_stage_in_region`],
+    /// [`ComputeCommandEncoder::set_stage_in_region_with_indirect_buffer`]), all zeros before.
+    stage_in_region: StageIn,
+}
+
+/// A compute encoder's stage-in region, which a kernel reads at its address: six `u32`s, the
+/// origin and then the size.
+enum StageIn {
+    /// A region the encoder set, or the zeros of one that set none, in no memory the GPU reads yet.
+    Words(Region),
+    /// One in the ring, or in a buffer the encoder named: its address.
+    At(u64),
+}
+
+impl StageIn {
+    /// The region's address, its words written into `building`'s ring by the first dispatch that
+    /// reads them.
+    fn address(&mut self, building: &mut Building) -> Result<u64, Error> {
+        match *self {
+            StageIn::At(address) => Ok(address),
+            StageIn::Words(Region { origin, size }) => {
+                let words = [origin, size].map(|three| three.map(u32::to_le_bytes));
+                let bytes = words.as_flattened().as_flattened();
+                let address = building.write_ring_constant(bytes)?.address;
+                *self = StageIn::At(address);
+                Ok(address)
+            }
+        }
+    }
 }
 
 /// What a dispatch of the encoder's pipeline state reaches of its bound resources and
@@ -477,7 +510,7 @@ impl Module {
 
 /// The last dispatch's module and workgroup size, and its `VkPipeline`.
 #[derive(Clone, Copy)]
-struct Last {
+pub(crate) struct Last {
     /// The content whose module it is: the state's, or its variant's.
     content: u64,
     module: Module,
@@ -655,13 +688,13 @@ impl CommandBuffer {
             wrote: false,
             over: false,
             facts: DispatchFacts::default(),
-            stage_in_region: Region::default(),
+            stage_in_region: StageIn::Words(Region::default()),
         })
     }
 }
 
 impl ComputeCommandEncoder {
-    fn building(&mut self) -> &mut Building {
+    pub(crate) fn building(&mut self) -> &mut Building {
         recording(&mut self.building)
     }
 
@@ -672,7 +705,7 @@ impl ComputeCommandEncoder {
 
     /// The pipeline state, a binding or a declaration changed: the next dispatch finds its facts
     /// again.
-    fn changed(&mut self) {
+    pub(crate) fn changed(&mut self) {
         if self.facts.looked {
             self.facts = DispatchFacts::default();
         }
@@ -1006,9 +1039,9 @@ impl ComputeCommandEncoder {
     }
 
     /// `setStageInRegion:`: the region a kernel's `[[grid_origin]]` and `[[grid_size]]` read and
-    /// its `[[stage_in]]` attributes of a thread-position step fetch by, pushed at every later
-    /// dispatch of the encoder as the origin and the size, each a `uvec4` with a zero `w`. Such an
-    /// attribute's element is the region's origin plus the thread's position on the step's axis
+    /// its `[[stage_in]]` attributes of a thread-position step fetch by, at every later dispatch of
+    /// the encoder. The first of those whose kernel reads it writes its 24 bytes into the ring, and
+    /// each pushes their address. Such an attribute's element is the region's origin plus the thread's position on the step's axis
     /// over the step rate, clamped to the region's size less 1 (a size of 0 clamps nothing); an
     /// indexed step's is the origin plus the index its index buffer holds at that clamped quotient.
     /// A thread past the region, whose fetch Metal leaves undefined, so reads the region's last
@@ -1016,21 +1049,35 @@ impl ComputeCommandEncoder {
     /// recordings of `stage-in-region-unset` and `stage-in-region-reads`): the thread's own element,
     /// clamped to nothing, and `[[grid_origin]]` and `[[grid_size]]` of 0.
     pub fn set_stage_in_region(&mut self, region: Region) {
-        self.stage_in_region = region;
+        self.stage_in_region = StageIn::Words(region);
     }
 
     /// `setStageInRegionWithIndirectBuffer:indirectBufferOffset:`: a stage-in region the GPU
-    /// reads from `buffer` at `offset`, in `MTLStageInRegionIndirectArguments`' layout. Not built:
-    /// always [`Gap::StageIn`] of [`StageInKind::IndirectRegion`], and the encoder's region stays
-    /// the one it had.
+    /// reads from `buffer` at `offset`, in `MTLStageInRegionIndirectArguments`' layout: the origin's
+    /// three 32-bit words, then the size's. Each later dispatch whose kernel reads the region
+    /// ([`set_stage_in_region`](Self::set_stage_in_region) says what does) reads the words the buffer
+    /// holds as it runs, those an earlier dispatch wrote included. The buffer is read by every later
+    /// dispatch of the encoder, as [`use_resource`](Self::use_resource) declares it: the command
+    /// buffer keeps it, and one that writes it is ordered before those behind it.
+    ///
+    /// Metal reads the region before the dispatch's first thread runs, and the runtime's threads
+    /// read it themselves: a kernel that writes the region its own dispatch reads is a known gap of
+    /// the runtime's README (Known gaps of pipeline states).
+    ///
+    /// Err, and the encoder's region stays the one it had: [`Refusal::OtherDevice`];
+    /// [`Refusal::IndirectOffset`] for an offset not a multiple of 4;
+    /// [`Refusal::IndirectArgumentsPastEnd`] for one without 24 bytes after it in the buffer;
+    /// [`Refusal::ArgumentPlace`] for a region at a byte of the buffer's block's allocation that is
+    /// not a multiple of 4, as a buffer placed at such a byte has.
     pub fn set_stage_in_region_with_indirect_buffer(
         &mut self,
-        _buffer: &Buffer,
-        _offset: u64,
+        buffer: &Buffer,
+        offset: u64,
     ) -> Result<(), Error> {
-        Err(Error::Unsupported(Gap::StageIn {
-            kind: StageInKind::IndirectRegion,
-        }))
+        check_arguments(&self.core, buffer, offset, 24)?;
+        self.use_resource(Resource::Buffer(buffer), ResourceUsage::READ)?;
+        self.stage_in_region = StageIn::At(buffer.gpu_address() + offset);
+        Ok(())
     }
 
     /// `setBufferOffset:atIndex:`. The slot's stride is 0, as
@@ -1226,19 +1273,30 @@ impl ComputeCommandEncoder {
     ///
     /// An indirect command buffer's records are kept and declare no access, as a heap's block
     /// ([`use_heap`](Self::use_heap)): a kernel reaches them through an address outside its
-    /// slots, which orders against every write since the last barrier.
+    /// slots, which orders against every write since the last barrier. One declared with a usage
+    /// that writes takes what the encoder's kernels encode of its commands that no command's record
+    /// holds, a dispatch's threadgroup size and a draw's primitive type among it, for every
+    /// execution encoded after it.
     ///
     /// A texture of `Memoryless` storage, of any usage, declares nothing, answers `Ok`, and fails
     /// the command buffer with
     /// [`CommandBufferError::InvalidResource`](crate::CommandBufferError::InvalidResource), as
     /// plain Metal's `useResource:` of one does.
     ///
-    /// Err: [`Refusal::OtherDevice`] for another device's resource.
+    /// Err: [`Refusal::OtherDevice`] for another device's resource; for an
+    /// indirect command buffer, as [`dispatch_threadgroups`](Self::dispatch_threadgroups) of what a
+    /// kernel the encoder dispatched before encodes.
     pub fn use_resource(
         &mut self,
         resource: Resource<'_>,
         usage: ResourceUsage,
     ) -> Result<(), Error> {
+        if let Resource::IndirectCommandBuffer(commands) = resource {
+            if usage.access().is_some_and(|access| access.writes()) {
+                let written = self.declared.commands_written();
+                written.declare(recording(&mut self.building), commands)?;
+            }
+        }
         let building = recording(&mut self.building);
         // SAFETY: the encoder's declarations hold the borrow, and they end before its command
         // buffer commits.
@@ -1367,7 +1425,7 @@ impl ComputeCommandEncoder {
         threads_per_threadgroup: [u32; 3],
     ) -> Result<(), Error> {
         let grid = Direct::of_threadgroups(threadgroups_per_grid, threads_per_threadgroup);
-        self.dispatch(Grid::Direct(grid), threads_per_threadgroup)
+        self.dispatch::<false>(Grid::Direct(grid), threads_per_threadgroup)
     }
 
     /// `dispatchThreads:threadsPerThreadgroup:`: the threadgroups the grid's threads fill, the
@@ -1386,7 +1444,7 @@ impl ComputeCommandEncoder {
         threads_per_threadgroup: [u32; 3],
     ) -> Result<(), Error> {
         let grid = Direct::of_threads(threads_per_grid, threads_per_threadgroup);
-        self.dispatch(Grid::Direct(grid), threads_per_threadgroup)
+        self.dispatch::<false>(Grid::Direct(grid), threads_per_threadgroup)
     }
 
     /// `dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:`:
@@ -1405,7 +1463,7 @@ impl ComputeCommandEncoder {
         threads_per_threadgroup: [u32; 3],
     ) -> Result<(), Error> {
         check_arguments(self.building().device.core(), buffer, offset, 12)?;
-        self.dispatch(Grid::Indirect(buffer, offset), threads_per_threadgroup)
+        self.dispatch::<false>(Grid::Indirect(buffer, offset), threads_per_threadgroup)
     }
 
     /// For the device tests: the slots of the encoder's argument table that hold something, and
@@ -1457,11 +1515,22 @@ impl ComputeCommandEncoder {
         }
     }
 
-    fn dispatch(&mut self, grid: Grid<'_>, size: [u32; 3]) -> Result<(), Error> {
+    /// Dispatches `grid` at threadgroup size `size`: where `COMMANDS`, it is commands of an
+    /// indirect command buffer, each of the run, whose content reads its command's record. A
+    /// function of its own, so that no other dispatch asks which it is.
+    pub(crate) fn dispatch<const COMMANDS: bool>(
+        &mut self,
+        grid: Grid<'_>,
+        size: [u32; 3],
+    ) -> Result<(), Error> {
         let Some(pipeline) = &self.pipeline else {
             return Err(Error::Refused(Refusal::NoPipeline));
         };
-        let table = &self.tables[0];
+        let commands = match grid {
+            Grid::Commands(commands) if COMMANDS => Some(commands),
+            _ => None,
+        };
+        let table = (commands.and_then(|commands| commands.table)).unwrap_or(&self.tables[0]);
         let state = &pipeline.inner;
         let inner = &state.compiled;
         let max = inner.whole.interface.max_total_threads;
@@ -1497,7 +1566,8 @@ impl ComputeCommandEncoder {
         // module that runs answers for itself below, where it is another; a buffer bound at a
         // multiple of 4 below its argument's alignment is the variant's below. Where buffers moved
         // to another offset alone, the facts may hold as they are.
-        if !self.facts.aligned
+        if !COMMANDS
+            && !self.facts.aligned
             && !(self.past.is_empty() && self.facts.take_moved(table, interface, self.core.bases))
         {
             if let Some(facts) = facts_without_textures(&self.core, table, state)? {
@@ -1552,8 +1622,9 @@ impl ComputeCommandEncoder {
             let mut aliases = Vec::new();
             let mut first = None;
             // - the texture slots bound to a 4:2:2 texture, to one held in two planes or to one of
-            //   `BGR10_XR_sRGB`, which only a content lowered for it reads as Metal's texels;
+            //   `BGR10_XR_sRGB` or `BGRA10_XR_sRGB`, which only a content lowered for it reads as Metal's texels;
             let (mut slots, mut planes) = (0u128, 0u128);
+            let mut undecoded = None;
             // - whether the content maps an extended-range texture's codes: the state's own does,
             //   or a slot the kernel reads as `float` is bound to one, or it may reach one through a
             //   handle while one lives. A kernel the consumer compiled holds the map;
@@ -1590,6 +1661,7 @@ impl ComputeCommandEncoder {
                     first.get_or_insert_with(|| texture.conversion_gap());
                 }
                 let srgb = texture.xr_srgb();
+                undecoded = undecoded.or(srgb.then(|| texture.descriptor().pixel_format));
                 slots |= u128::from(srgb || texture.chroma_pairs()) << slot;
                 planes |= u128::from(srgb || texture.two_plane()) << slot;
                 srgb_planes |= texture.srgb_planes();
@@ -1619,7 +1691,12 @@ impl ComputeCommandEncoder {
             // range holds, which the variant reaches through storage buffers
             // (`LoweringInputs::storage_constant_buffers`), but those bound below their argument's
             // alignment, which the variant reaches at their addresses.
-            let constants = storage_constants(table, interface, self.core.bases) & !words;
+            // The content that runs commands reaches every buffer at its address, held to 4 bytes.
+            let constants = match commands {
+                None => storage_constants(table, interface, self.core.bases) & !words,
+                Some(_) => 0,
+            };
+            let words = if commands.is_some() { 0 } else { words };
             let off_place = words | constants != 0;
             let words = u64::from(words) | u64::from(constants) << 32;
             // The texture slots that take their textures' rows, which the content lowered for
@@ -1631,10 +1708,12 @@ impl ComputeCommandEncoder {
                     slots: [first.as_ref().map_or(Vec::new(), |_| aliases), Vec::new()],
                 },
                 rows: rows != 0,
+                records: commands.is_some(),
                 ..MadeFor::of(chroma)
             };
             let other = chroma.any() || extended != state.extended();
-            self.facts.variant = match first.is_some() || words != 0 || other || rows != 0 {
+            let lowered = first.is_some() || words != 0 || other || rows != 0;
+            self.facts.variant = match lowered || commands.is_some() {
                 false => None,
                 true => match state.variant(&made_for) {
                     Some(variant) => {
@@ -1642,6 +1721,7 @@ impl ComputeCommandEncoder {
                         check_alignments(&self.core, table, &variant.whole.interface, false)?;
                         Some(variant)
                     }
+                    None if commands.is_some() => return Err(command_dispatch::unflagged()),
                     None => {
                         check_alignments(&self.core, table, interface, false)?;
                         if chroma.four_two_two() {
@@ -1661,7 +1741,7 @@ impl ComputeCommandEncoder {
                             }));
                         }
                         if chroma.xr_srgb() {
-                            return Err(crate::texture::undecoded_xr_srgb());
+                            return Err(crate::texture::undecoded_xr_srgb(undecoded));
                         }
                         if let (true, Some(gap)) = (kinds.aliased(), self.declared.alias_write) {
                             return Err(gap.refused(None));
@@ -1753,26 +1833,38 @@ impl ComputeCommandEncoder {
         }
         let direct = match &grid {
             &Grid::Direct(direct) => Some(direct),
-            Grid::Indirect(..) => None,
+            Grid::Indirect(..) | Grid::Commands(_) => None,
         };
         // No thread runs: nothing is recorded, so a zero grid stays the kernel's mark of an
         // indirect dispatch.
         if direct.is_some_and(|direct| direct.groups.contains(&0)) {
             return Ok(());
         }
-        let set = Sizes {
-            lengths: &self.threadgroup_lengths,
-            imageblock: self.imageblock,
+        let set = match commands {
+            None => Sizes {
+                lengths: &self.threadgroup_lengths,
+                imageblock: self.imageblock,
+            },
+            Some(commands) => Sizes {
+                lengths: &commands.dispatched.lengths,
+                imageblock: commands.dispatched.imageblock,
+            },
         };
-        let (choice, module, kernel) =
-            decide(inner, direct, size, Need::Dispatch(state.descriptor()))?;
+        let need = Need::Dispatch(state.descriptor());
+        let (choice, module, kernel) = match commands {
+            None => decide(inner, direct, size, need)?,
+            Some(commands) => decide_of(inner, commands.choose(&inner.form)?, size, need)?,
+        };
         let Choice {
             local,
             nominal,
             direct,
             ..
         } = choice;
-        let ragged = direct.is_some_and(|(_, _, ragged)| ragged);
+        let ragged = match commands {
+            None => direct.is_some_and(|(_, _, ragged)| ragged),
+            Some(commands) => commands.dispatched.ragged,
+        };
         // A count past the device's limit on an axis is split, and so is one whose slots of the
         // private arena pass its budget (`crate::arena`): each piece starts at its first
         // threadgroup in Metal's grid, which its region carries. Counted before anything is marked.
@@ -1857,9 +1949,18 @@ impl ComputeCommandEncoder {
                 let held = &mut self.facts.nil;
                 *held = (held.0.max(nil), held.1.max(zero));
             }
-            // Looked at by each dispatch of such a kernel, which never holds its facts.
-            if let (true, Some(indirect)) = (interface.copies_commands, &core.indirect) {
-                indirect.no_command_copies()?;
+            if interface.reaches_commands {
+                // Looked at by each dispatch of such a kernel, which never holds its facts.
+                if let (true, Some(indirect)) = (interface.copies_commands, &core.indirect) {
+                    indirect.no_command_copies()?;
+                }
+                // What it encodes of commands that no record holds goes to each buffer it may
+                // write, once for the facts: a buffer declared later takes it as it is.
+                if interface.encodes.is_some() || !interface.draws.is_empty() {
+                    let building = recording(&mut self.building);
+                    let written = self.declared.commands_written();
+                    written.encode(building, interface.encodes.as_ref(), interface.draws)?;
+                }
             }
             // Whether its bound slots reach a device copy or write Shared memory, and what they
             // write of either, once for the facts: the bindings are the same until they change,
@@ -1912,13 +2013,19 @@ impl ComputeCommandEncoder {
                 recording(&mut self.building).again.views &= kept;
             }
         }
+        let stage_in = match interface.stage_in_region {
+            true => (self.stage_in_region).address(recording(&mut self.building))?,
+            false => 0,
+        };
         // A dispatch that reaches a buffer past the table reads the declarations with it
         // (`crate::past`), as one whose kernel reaches them all.
         let (past, declared) = match self.past.reached() {
             Some(past) => (Some(&past.slots), &mut past.declared),
             None => (None, &mut self.declared),
         };
-        let accesses = Accesses {
+        // The first commands of an execution alone wait for what was written before it.
+        let waits = commands.is_none_or(CommandRun::waits);
+        let accesses = Accesses::<COMMANDS> {
             table,
             declared: &declared.each,
             rows: self.facts.rows,
@@ -1929,7 +2036,7 @@ impl ComputeCommandEncoder {
                     buffer.span(),
                     BufferObject::object(buffer).placement(),
                 )),
-                Grid::Direct(_) => None,
+                Grid::Direct(_) | Grid::Commands(_) => None,
             },
             over: self.over,
         };
@@ -2016,7 +2123,7 @@ impl ComputeCommandEncoder {
                 self.away.moved(owed);
             }
             building.again.views &= self.facts.filled;
-            let wrote = building.dispatch_hazards(self.serial, interface, &accesses)?;
+            let wrote = building.dispatch_hazards(self.serial, waits, interface, &accesses)?;
             building.overs_after_again(
                 || accesses.overs(interface, true, true),
                 interface.writes_unbound,
@@ -2040,7 +2147,7 @@ impl ComputeCommandEncoder {
         // Where a slot's set-0 descriptor starts (`view`).
         let align = core.bases;
         let recorded = match (direct, grid) {
-            (Some((threads, groups, ragged)), _) => {
+            (Some((threads, groups, ragged)), _) if !COMMANDS => {
                 let arena = match interface.private_arena {
                     None => None,
                     Some(slot_bytes) => {
@@ -2056,7 +2163,7 @@ impl ComputeCommandEncoder {
                         std::array::from_fn(|axis| limit[axis].min(groups[axis] - base[axis]));
                     let region = region(base, threads, ragged)?;
                     let address = arena.map_or(0, |(address, _)| address);
-                    let regions = (&region, &self.stage_in_region, [address, 0]);
+                    let regions = (&region, stage_in, [address, 0]);
                     self.parameters.fill(
                         (interface, self.facts.filled),
                         (table, self.facts.nil, align, self.facts.rows),
@@ -2104,20 +2211,15 @@ impl ComputeCommandEncoder {
                 }
                 Ok(())
             }
-            (None, Grid::Indirect(buffer, offset)) => {
+            (None, Grid::Indirect(buffer, offset)) if !COMMANDS => {
                 let region = region([0; 3], [0; 3], false)?;
                 let (reached, at) = buffer.device_range();
                 let mut launch = Launch::Indirect(reached, at + offset);
                 let mut own = [0; 2];
-                // Its workgroups share out the threadgroups the counts name, which the kernel
-                // reads there (`arena::counted`).
                 if let Some(slot_bytes) = interface.private_arena {
-                    let max = limits.max_group_count[0];
-                    let groups =
-                        arena::counted(invocations(), slot_bytes, core.arena_budget(), max);
-                    let need = u64::from(groups) * invocations() * u64::from(slot_bytes);
                     let building = recording(&mut self.building);
-                    let (address, fresh) = slots(&self.core, building, need)?;
+                    let (groups, address, fresh) =
+                        counted_slots(&self.core, building, invocations(), slot_bytes)?;
                     if !fresh {
                         building.owe(Owed::ArenaPiece);
                     }
@@ -2125,7 +2227,7 @@ impl ComputeCommandEncoder {
                     launch = Launch::Direct([groups, 1, 1]);
                     own = [address, BufferObject::gpu_address(buffer) + offset];
                 }
-                let regions = (&region, &self.stage_in_region, own);
+                let regions = (&region, stage_in, own);
                 let facts = (table, self.facts.nil, align, self.facts.rows);
                 self.parameters
                     .fill((interface, self.facts.filled), facts, past, ids, regions);
@@ -2139,9 +2241,45 @@ impl ComputeCommandEncoder {
                 }
                 Ok(())
             }
-            (None, Grid::Direct(_)) => return Ok(()),
+            (None, Grid::Commands(commands)) if COMMANDS => {
+                let building = recording(&mut self.building);
+                let mut arena = (interface.private_arena)
+                    .map(|slot_bytes| {
+                        counted_slots(&self.core, building, invocations(), slot_bytes)
+                    })
+                    .transpose()?;
+                let own = arena.map_or([0; 2], |(_, address, _)| [address, 0]);
+                self.parameters.fill(
+                    (interface, false),
+                    (table, self.facts.nil, align, self.facts.rows),
+                    past,
+                    ids,
+                    (&[0; 32], 0, own),
+                );
+                self.parameters.command_fields(interface, commands);
+                let pipeline = (vk_pipeline, interface.planes);
+                for (record, mut launch, counts) in commands.launches() {
+                    self.parameters.command_record(interface, [record, counts]);
+                    // Each reuses the slots of those before it, as a direct dispatch's pieces do.
+                    if let Some((groups, _, fresh)) = &mut arena {
+                        if !std::mem::take(fresh) {
+                            building.owe(Owed::ArenaPiece);
+                        }
+                        building.count(Metric::PrivateArenaPieces);
+                        launch = Launch::Direct([*groups, 1, 1]);
+                    }
+                    building.record_dispatch(core, pipeline, &mut self.parameters, &launch)?;
+                }
+                if arena.is_some() {
+                    building.mark_dispatch(interface, &accesses);
+                }
+                Ok(())
+            }
+            _ => return Ok(()),
         };
-        if recorded.is_ok() && self.serial && interface.writes_unbound {
+        if let Some(commands) = commands {
+            commands.wrote(interface.writes_unbound);
+        } else if recorded.is_ok() && self.serial && interface.writes_unbound {
             // A write through an address outside its resources conflicts with everything after
             // it: the barrier is owed once the dispatch is recorded, to the next command.
             recording(&mut self.building).owe(Owed::Unbound);
@@ -2174,6 +2312,8 @@ impl ComputeCommandEncoder {
     /// command per texture, as the copies over buffers track a texture by its image. A kernel that
     /// reaches textures through handles may reach, under `use_heap` alone, any texture of a heap,
     /// so none over a heap's buffer takes them there.
+    // Inlined: both kinds of dispatch call it, and one caller alone would inline it.
+    #[inline(always)]
     fn rows_slots(&self, interface: &Interface) -> u128 {
         if interface.rows & self.table().odd == 0 {
             return 0;
@@ -2218,6 +2358,22 @@ fn slots(core: &Arc<Core>, building: &mut Building, need: u64) -> Result<(u64, b
     Ok((block.memory.address, fresh))
 }
 
+/// The workgroups of `invocations` invocations each that share out the threadgroups counts the GPU
+/// reads name, which the kernel reads at the address its dispatch pushes ([`arena::counted`]),
+/// and, as [`slots`] answers, their slots of `slot_bytes` each.
+fn counted_slots(
+    core: &Arc<Core>,
+    building: &mut Building,
+    invocations: u64,
+    slot_bytes: u32,
+) -> Result<(u32, u64, bool), Error> {
+    let max = core.limits.max_group_count[0];
+    let groups = arena::counted(invocations, slot_bytes, core.arena_budget(), max);
+    let need = u64::from(groups) * invocations * u64::from(slot_bytes);
+    let (address, fresh) = slots(core, building, need)?;
+    Ok((groups, address, fresh))
+}
+
 /// Metal's check of a dispatch's threadgroup `size` against a state's whole module `interface`,
 /// then the device's.
 pub(crate) fn size_checked(interface: &Interface, size: [u32; 3]) -> Result<(), Error> {
@@ -2256,6 +2412,18 @@ pub(crate) fn decide<'a>(
     need: Need<'_>,
 ) -> Result<(Choice, Module, &'a Kernel), Error> {
     let choice = choose(&compiled.form, direct, size);
+    decide_of(compiled, choice, size, need)
+}
+
+/// [`decide`]'s module and kernel of `choice`, of threadgroup size `size`.
+// Inlined: each dispatch decides, and hands no choice over in memory.
+#[inline(always)]
+fn decide_of<'a>(
+    compiled: &'a Compiled,
+    choice: Choice,
+    size: [u32; 3],
+    need: Need<'_>,
+) -> Result<(Choice, Module, &'a Kernel), Error> {
     let partial_threadgroups = |site: PartialThreadgroupsSite| {
         Error::Unsupported(Gap::PartialThreadgroups {
             threads_per_grid: choice.direct.map_or([0; 3], |(threads, ..)| threads),
@@ -2390,32 +2558,50 @@ pub(crate) fn threadgroup_memory(
         None => 0,
     };
     let threads = local.iter().map(|&axis| u64::from(axis)).product::<u64>();
-    let bytes = |lengths: &Lengths| {
-        (kernel.interface.memory).bytes(lengths.as_slice(), imageblock, threads)
-    };
-    let length = bytes(&lengths);
-    if length > u64::from(max) {
-        return Err(Error::Limit(Limit::ThreadgroupMemory {
+    let count = usize::from(lengths.count);
+    let bytes = |lengths: &[u32]| (kernel.interface.memory).bytes(lengths, imageblock, threads);
+    stepped_lengths(&mut lengths.words[..count], bytes, max).map_err(|length| {
+        Error::Limit(Limit::ThreadgroupMemory {
             length,
             max,
             static_length,
-        }));
+        })
+    })?;
+    Ok(lengths)
+}
+
+/// `lengths`, a threadgroup's memory arguments as the encoder set them (at most [`BUFFER_SLOTS`]),
+/// each rounded up to a multiple of 16 bytes, as Metal takes one (`u32::MAX` past the largest,
+/// which no device takes), then to a multiple of [`THREADGROUP_STEP`] where `bytes`, what the
+/// threadgroup's memory takes with them, is within `max` with those too.
+///
+/// Err: `bytes` of the multiples of 16, past `max`.
+pub(crate) fn stepped_lengths(
+    lengths: &mut [u32],
+    bytes: impl Fn(&[u32]) -> u64,
+    max: u32,
+) -> Result<(), u64> {
+    let up = |length: u32, step| length.checked_next_multiple_of(step).unwrap_or(u32::MAX);
+    for length in &mut *lengths {
+        *length = up(*length, 16);
     }
-    if lengths.count == 0 {
-        return Ok(lengths);
+    let least = bytes(lengths);
+    if least > u64::from(max) {
+        return Err(least);
     }
-    let mut stepped = lengths;
-    for word in &mut stepped.words[..usize::from(lengths.count)] {
-        *word = (word.checked_next_multiple_of(THREADGROUP_STEP)).unwrap_or(u32::MAX);
+    let mut stepped = [0; BUFFER_SLOTS as usize];
+    let stepped = &mut stepped[..lengths.len()];
+    for (stepped, length) in stepped.iter_mut().zip(&*lengths) {
+        *stepped = up(*length, THREADGROUP_STEP);
     }
-    match bytes(&stepped) <= u64::from(max) {
-        true => Ok(stepped),
-        false => Ok(lengths),
+    if !lengths.is_empty() && bytes(stepped) <= u64::from(max) {
+        lengths.copy_from_slice(stepped);
     }
+    Ok(())
 }
 
 /// The length `set` gives threadgroup memory index `index`, 0 where it gives none.
-fn threadgroup_length(set: &[(u32, u32)], index: u32) -> u32 {
+pub(crate) fn threadgroup_length(set: &[(u32, u32)], index: u32) -> u32 {
     (set.iter())
         .find(|(at, _)| *at == index)
         .map_or(0, |(_, length)| *length)
@@ -2593,8 +2779,8 @@ pub(crate) fn next_piece(
 impl Parameters {
     /// Fills the push window and the ring block of one launch of `kernel` with `table`, the
     /// encoder's argument table, whose regions are `region`, the `DispatchRegion` push field's
-    /// bytes, and `stage_in`, the `StageInRegion` field's region, and whose state gave its
-    /// numbered samplers `sampler_ids`. Only a kernel that reads the stage-in region copies it.
+    /// bytes, and `stage_in`, the address of the stage-in region, 0 for a kernel that does not read
+    /// it, and whose state gave its numbered samplers `sampler_ids`.
     /// The block's address is written by [`Building::record_dispatch`] once the block is in the
     /// ring. A buffer argument bound to nothing takes `nil`, the nil buffer's address, and bounds
     /// of 0 and 0; the zero range's address is `zero`. The texture slots of `rows` push their
@@ -2613,7 +2799,7 @@ impl Parameters {
         facts: (&Tables, (u64, u64), Bases, u128),
         past: Option<&Slots>,
         sampler_ids: &[u32],
-        regions: (&[u8; 32], &Region, [u64; 2]),
+        regions: (&[u8; 32], u64, [u64; 2]),
     ) {
         if filled {
             self.write(
@@ -2700,7 +2886,7 @@ impl Parameters {
                         interface,
                         facts,
                         &[],
-                        (&[0; 32], &Region::default(), [0; 2]),
+                        (&[0; 32], 0, [0; 2]),
                     );
                 }
             }
@@ -2727,7 +2913,7 @@ impl Parameters {
         facts: (&Tables, (u64, u64), Bases, u128),
         past: Option<&Slots>,
         sampler_ids: &[u32],
-        regions: (&[u8; 32], &Region, [u64; 2]),
+        regions: (&[u8; 32], u64, [u64; 2]),
     ) {
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         let wrote = WROTE_SLOTS.get();
@@ -2745,6 +2931,47 @@ impl Parameters {
         );
     }
 
+    /// Writes the fields of `interface`'s that every command of `commands` gives one value, over
+    /// those the argument table gave.
+    fn command_fields(&mut self, interface: &Interface, commands: &CommandRun<'_>) {
+        for field in &interface.fields {
+            match field.value {
+                FieldValue::IndirectLayout => self.put(field.place, &commands.word.to_le_bytes()),
+                FieldValue::BufferBounds(slot) if commands.binds(slot) => {
+                    self.put(field.place, &UNCHECKED_BOUNDS);
+                }
+                FieldValue::StageInStride(slot) if commands.binds(slot) => {
+                    self.put(field.place, &commands.stride(slot).to_le_bytes());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Writes the addresses of a command's record and of its dispatch's counts, which the fields of
+    /// `interface`'s that name them take.
+    fn command_record(&mut self, interface: &Interface, [record, counts]: [u64; 2]) {
+        for field in &interface.fields {
+            match field.value {
+                FieldValue::IndirectRecords => self.put(field.place, &record.to_le_bytes()),
+                FieldValue::GroupCounts => self.put(field.place, &counts.to_le_bytes()),
+                _ => {}
+            }
+        }
+        if interface.block_len > 0 {
+            self.block_address = Some(interface.block_address);
+        }
+    }
+
+    /// Writes `word` at `place`.
+    fn put(&mut self, place: Place, word: &[u8]) {
+        let (bytes, at) = match place {
+            Place::Push(at) => (&mut self.push, at as usize),
+            Place::Block(at) => (&mut self.block, at as usize),
+        };
+        bytes[at..at + word.len()].copy_from_slice(word);
+    }
+
     /// Writes `fields`, of `interface`'s, each at its place.
     fn write(
         &mut self,
@@ -2752,7 +2979,7 @@ impl Parameters {
         interface: &Interface,
         (table, (nil, zero), align, rows): (&Tables, (u64, u64), Bases, u128),
         sampler_ids: &[u32],
-        (region, stage_in, [arena, counts]): (&[u8; 32], &Region, [u64; 2]),
+        (region, stage_in, [arena, counts]): (&[u8; 32], u64, [u64; 2]),
     ) {
         for field in fields {
             #[cfg(all(test, debug_assertions, any(m2v_gpu, m2v_cpu_icd)))]
@@ -2832,9 +3059,7 @@ impl Parameters {
                     bytes[at..at + 8].copy_from_slice(&address.to_le_bytes());
                 }
                 FieldValue::StageInRegion => {
-                    let [[x, y, z], [w, h, d]] = [stage_in.origin, stage_in.size];
-                    let words = [x, y, z, 0, w, h, d, 0].map(u32::to_le_bytes);
-                    bytes[at..at + 32].copy_from_slice(words.as_flattened());
+                    bytes[at..at + 8].copy_from_slice(&stage_in.to_le_bytes());
                 }
                 FieldValue::StageInStride(slot) => {
                     let stride = attribute_stride(table.stride(slot));
@@ -2852,6 +3077,8 @@ impl Parameters {
                     bytes[at..at + 4].copy_from_slice(&word[0].to_le_bytes());
                     bytes[at + 4..at + 8].copy_from_slice(&word[1].to_le_bytes());
                 }
+                // A command's, which its run writes ([`Self::command_fields`]).
+                FieldValue::IndirectRecords | FieldValue::IndirectLayout => {}
                 // A compute content has none of these (`pipeline::interface`).
                 FieldValue::Word(_)
                 | FieldValue::VertexStride(_)
@@ -2873,8 +3100,8 @@ impl Parameters {
                 | FieldValue::IndirectRange
                 | FieldValue::IndirectSequence
                 | FieldValue::IndirectBase
-                | FieldValue::IndirectRecords
-                | FieldValue::IndirectLayout => {}
+                | FieldValue::CommandStrides
+                | FieldValue::CommandHeader => {}
             }
         }
     }
@@ -3261,8 +3488,10 @@ fn textures_through<'a>(
     })
 }
 
-/// What a dispatch touches besides its pipeline's own facts.
-pub(crate) struct Accesses<'a> {
+/// What a dispatch touches besides its pipeline's own facts, or, where `COMMANDS`, commands of an
+/// indirect command buffer ([`ComputeCommandEncoder::dispatch`]): a type of its own, so that the
+/// walks of the one stay inlined beside those of the other.
+pub(crate) struct Accesses<'a, const COMMANDS: bool> {
     table: &'a Tables,
     declared: &'a [Declared],
     /// The texture slots that take their textures' rows (`DispatchFacts::rows`): each reaches its
@@ -3274,13 +3503,14 @@ pub(crate) struct Accesses<'a> {
     over: bool,
 }
 
-impl Accesses<'_> {
+impl<const COMMANDS: bool> Accesses<'_, COMMANDS> {
     /// Each resource the dispatch of a kernel of `interface` touches, with its access, by its id
     /// in the hazard sets ([`Buffer::tracked_id`], [`Texture::tracked_id`]: a heap's resources
     /// take the heap's) and its own as bytes ([`Buffer::id`], [`Texture::hazard_id`]), the two
     /// equal but for a resource that takes a shared id. A declaration of a buffer over an older
     /// one's bytes names the older one too, by its id and [`OVER`]; the slots' are
     /// [`older`](Self::older)'s.
+    #[cfg(debug_assertions)]
     pub(crate) fn each<'b>(
         &'b self,
         interface: &'b Interface,
@@ -3613,13 +3843,18 @@ impl Building {
     /// every such resource takes a shared id, both run if the sets hold more than its marks: a
     /// write of a resource it reads may be among them, which its barrier would count by. After its
     /// barrier, sets that held its marks alone would hold the same again, and stay.
-    fn dispatch_hazards(
+    ///
+    /// The records of `COMMANDS` are arguments no resource names, and those that do not wait
+    /// (`waits`) order after nothing the encoder dispatched before them.
+    fn dispatch_hazards<const COMMANDS: bool>(
         &mut self,
         serial: bool,
+        waits: bool,
         interface: &Interface,
-        accesses: &Accesses<'_>,
+        accesses: &Accesses<'_, COMMANDS>,
     ) -> Result<bool, Error> {
-        let indirect = accesses.indirect.is_some();
+        let serial = serial && (!COMMANDS || waits);
+        let indirect = COMMANDS || accesses.indirect.is_some();
         let reach = Reach::Dispatches { indirect };
         let command = self.current()?;
         let owed = self.owed();
@@ -3627,8 +3862,12 @@ impl Building {
         let hazards = self.hazards();
         // In either kind of encoder: the barriers since a write of the arguments may have left
         // indirect argument reads out.
-        let args = (accesses.indirect)
-            .is_some_and(|([_, tracked], older, ..)| hazards.arguments_unordered(tracked, older));
+        let args = match COMMANDS {
+            true => waits && hazards.unnamed_arguments_unordered(),
+            false => (accesses.indirect).is_some_and(|([_, tracked], older, ..)| {
+                hazards.arguments_unordered(tracked, older)
+            }),
+        };
         // Metal orders the dispatch after what the sets hold in a serial encoder, and after what
         // an owed barrier orders in either kind.
         let ordered = serial || owed.is_some();
@@ -3706,13 +3945,17 @@ impl Building {
 
     /// Adds what a dispatch of a kernel of `interface` touches to the hazard sets, which the
     /// encoder's next dispatch may find so ([`Again::marked`]). True where it writes.
-    fn mark_dispatch(&mut self, interface: &Interface, accesses: &Accesses<'_>) -> bool {
+    fn mark_dispatch<const COMMANDS: bool>(
+        &mut self,
+        interface: &Interface,
+        accesses: &Accesses<'_, COMMANDS>,
+    ) -> bool {
         // Every buffer marked was looked up at its first use, which this asserts of each.
         #[cfg(debug_assertions)]
         accesses.older(interface).for_each(drop);
         let hazards = self.hazards();
         // An indirect dispatch marks its arguments too, which the next need not read.
-        let alone = !hazards.touched() && accesses.indirect.is_none();
+        let alone = !hazards.touched() && !COMMANDS && accesses.indirect.is_none();
         let mut marks = Marks::default();
         for (ids, access) in accesses.buffers(interface) {
             marks.add(hazards, ids, access);
@@ -3758,9 +4001,11 @@ impl Building {
     ) -> Result<(), Error> {
         let either = self.either(&groups, 0)?;
         let [plain, words] = either.placed();
+        // The twin's dispatch goes with what the plain one's Vulkan command buffer has bound.
+        self.room_for_indirect(2)?;
         let launch = Launch::Indirect(plain.buffer, plain.offset);
         self.record_dispatch(core, pipeline, parameters, &launch)?;
-        let command = self.command(Reach::Dispatches { indirect: true })?;
+        let command = self.indirect_command()?;
         // SAFETY: as the dispatch recorded: the twin is a pipeline of the same layout and interface,
         // so it takes the sets and the window bound; its arguments lie in the ring.
         unsafe {
@@ -3791,9 +4036,10 @@ impl Building {
         }
         let Parameters { push, views, .. } = parameters;
         debug_assert!(push.len() <= core.translator.profile().push_window() as usize);
-        let command = self.command(Reach::Dispatches {
-            indirect: matches!(launch, Launch::Indirect(..)),
-        })?;
+        let command = match launch {
+            Launch::Direct(_) => self.command(Reach::Dispatches { indirect: false }),
+            Launch::Indirect(..) => self.indirect_command(),
+        }?;
         // SAFETY: the command buffer is the current segment's, recording outside any render pass;
         // the pipeline is the device's, of its layout, and the window lies in the layout's one
         // push range, of `PUSH_STAGES`; every buffer a view names is bound in the encoder's slots,

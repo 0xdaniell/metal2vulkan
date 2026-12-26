@@ -260,8 +260,8 @@ pub struct RenderPassColorAttachmentDescriptor {
     /// `resolveDepthPlane`: a 3D resolve texture's depth plane. Read of no other type: Metal with
     /// its validation layer off resolves into a resolve texture of another type at a plane but 0
     /// as at 0 (its layer stops the pass: "depth plane is 3, but the texture has a depth of 1 at
-    /// mip level 0"; probe `resolve_depth_planes.m`), and so does the runtime. A 3D resolve
-    /// texture, whatever its plane, is [`Gap::RenderPass`] of [`RenderPassKind::TextureType`].
+    /// mip level 0"; probe `resolve_depth_planes.m`), and so does the runtime. The first plane of
+    /// a layered pass's; one past the level's depth is [`Refusal::AttachmentPlace`].
     pub resolve_depth_plane: u32,
 }
 
@@ -646,6 +646,16 @@ pub(crate) struct Resolve {
     /// The pass moves it and has not yet: it is in its home layout until the pass's first
     /// barrier, or for an attachment a copy or a move ahead of the rendering.
     pub(crate) at_home: bool,
+    /// Into a depth plane of a level of a 3D texture another plane of which an earlier colour
+    /// attachment resolves into: a barrier names every plane of the level ([`range`]), so the
+    /// earlier one's moves it.
+    pub(crate) follows: bool,
+    /// Into planes of a 3D texture, of samples and a texture that both take the transfer usages:
+    /// the resolve command makes it behind the pass's rendering, which resolves nothing there
+    /// (`RenderCommandEncoder::resolve_planes`), as a driver's rendering can leave such a plane as
+    /// it was. Its image stays at home until then. The first of those planes, which the
+    /// attachment's layer does not name (a 3D level has one).
+    pub(crate) behind: Option<u32>,
 }
 
 impl Resolve {
@@ -670,12 +680,13 @@ impl Resolve {
         }
     }
 
-    /// Whether the pass moves its image out of home and back: where it resolves into a layout
-    /// other than home, and for a resolve image (`copy`), which each pass moves from undefined and
+    /// Whether the pass moves its image out of home and back, by a barrier of its own
+    /// ([`follows`](Self::follows)): where it resolves into a layout other than home, and for a
+    /// resolve image (`copy`), which each pass moves from undefined and
     /// whose move at the pass's end orders the resolve's writes before its copy, of the same
     /// layout under unified image layouts.
     pub(crate) fn moves(&self) -> bool {
-        self.copy.is_some() || self.layout != self.attachment.home
+        self.copy.is_some() || self.layout != self.attachment.home && !self.follows
     }
 
     /// The layout the pass moves its image away from: its home, or undefined for a resolve image
@@ -1001,7 +1012,8 @@ impl Target {
 
     /// Its `VkRenderingAttachmentInfo`; `resumed`, for a rendering the pass begins again, which
     /// loads what the pass stored.
-    /// Where it resolves, the rendering resolves it as it ends, each time it begins.
+    /// Where it resolves, the rendering resolves it as it ends, each time it begins, but for a
+    /// resolve made behind it.
     pub(crate) fn info(&self, resumed: bool) -> vk::RenderingAttachmentInfo<'static> {
         let (view, layout) = match &self.stand_in {
             Some(s) => (s.view.handle(), s.layout),
@@ -1014,7 +1026,7 @@ impl Target {
             .load_op(load)
             .store_op(store)
             .clear_value(self.clear);
-        match &self.resolve {
+        match self.resolve_in_rendering() {
             Some(r) => {
                 let (view, layout) = match &r.stand_in {
                     Some(s) => (s.view.handle(), s.layout),
@@ -1026,6 +1038,11 @@ impl Target {
             }
             None => info,
         }
+    }
+
+    /// Its resolve where the rendering makes it.
+    pub(crate) fn resolve_in_rendering(&self) -> Option<&Resolve> {
+        self.resolve.as_deref().filter(|r| r.behind.is_none())
     }
 
     /// The barrier that moves its level and layers, every aspect, from `old` to `new`, after
@@ -1853,6 +1870,7 @@ impl Pass {
                         texture: into,
                         level: c.resolve_level,
                         slice: c.resolve_slice,
+                        plane: Some(c.resolve_depth_plane),
                     };
                     Some(Box::new(resolve(
                         core,
@@ -1927,6 +1945,15 @@ impl Pass {
                 && (self.colors.iter().flatten())
                     .map(|earlier| &earlier.attachment)
                     .any(|earlier| earlier.image == a.image && earlier.level == a.level);
+            if let Some(r) = t.resolve.as_deref_mut().filter(|r| r.attachment.volume) {
+                r.follows = (self.colors.iter().flatten())
+                    .filter_map(|earlier| earlier.resolve.as_deref())
+                    .any(|earlier| {
+                        earlier.attachment.image == r.attachment.image
+                            && earlier.attachment.level == r.attachment.level
+                            && earlier.behind.is_some() == r.behind.is_some()
+                    });
+            }
             self.colors.push(Some(t));
         }
         let z = &d.depth_attachment;
@@ -1960,6 +1987,7 @@ impl Pass {
                             texture: into,
                             level: z.resolve_level,
                             slice: z.resolve_slice,
+                            plane: None,
                         };
                         Some(Box::new(resolve(core, texture, &attachment, into, mode)?))
                     }
@@ -2022,6 +2050,7 @@ impl Pass {
                             texture: into,
                             level: s.resolve_level,
                             slice: s.resolve_slice,
+                            plane: None,
                         };
                         Some(Box::new(resolve(core, texture, &attachment, into, mode)?))
                     }
@@ -2308,24 +2337,27 @@ pub(crate) fn resolving(store: StoreAction, named: bool) -> Result<bool, Error> 
     }
 }
 
-/// Where an attachment resolves: the resolve texture and its level and slice. Its depth plane
-/// (`resolveDepthPlane`) is not among them: Metal reads it of a 3D resolve texture alone, which
-/// the resolve attachment refuses whatever its plane.
+/// Where an attachment resolves: the resolve texture, its level and slice, and a colour's depth
+/// plane (`resolveDepthPlane`), which is read of a 3D resolve texture alone, as Metal reads it. No
+/// texture of a depth or stencil format is 3D.
 struct ResolveInto<'a> {
     texture: &'a Texture,
     level: u32,
     slice: u32,
+    plane: Option<u32>,
 }
 
 /// The resolve of `texture`'s attachment `attachment` into `into` by `mode`: a view of the
-/// resolve texture's level and the attachment's layers from its slice, as an attachment's.
+/// resolve texture's level and the attachment's layers from its slice, or a 3D one's planes from
+/// its depth plane, as an attachment's.
 ///
 /// Err: [`Refusal::OtherDevice`] for another device's resolve texture; [`Gap::RenderPass`] of
 /// [`RenderPassKind::Resolve`] for an attachment of one sample, and for a resolve texture of
 /// another pixel format, of more than one sample, or whose level is not the attachment level's
 /// width and height; what the resolve texture's resolve attachment returns, [`Gap::RenderPass`]
 /// of [`RenderPassKind::ResolveUsage`] for a resolve texture whose image has no attachment usage
-/// and that has no resolve image among it, and of [`RenderPassKind::TextureType`] for a 3D one.
+/// and that has no resolve image among it; and of [`RenderPassKind::Resolve`] for planes of a 3D
+/// texture the resolve command does not write from the attachment.
 fn resolve(
     core: &Arc<Core>,
     texture: &Texture,
@@ -2345,12 +2377,28 @@ fn resolve(
         return gap(RenderPassKind::Resolve);
     }
     let (view, copy) =
-        (into.texture).resolve_attachment(into.level, into.slice, attachment.layers)?;
+        (into.texture).resolve_attachment(into.level, into.slice, into.plane, attachment.layers)?;
     if view.extent != attachment.extent || view.format != attachment.format {
+        return gap(RenderPassKind::Resolve);
+    }
+    let (from, to) = (
+        vk::ImageUsageFlags::TRANSFER_SRC,
+        vk::ImageUsageFlags::TRANSFER_DST,
+    );
+    let behind = into.plane.filter(|_| {
+        view.volume
+            && (texture.object()).can_transfer_resolve(attachment, from, false)
+            && (into.texture.object()).can_transfer_resolve(&view, to, false)
+    });
+    // Left to the rendering, a driver can drop it without a word (the runtime's README, Known gaps
+    // of textures), so only the samples no command takes stay there: a transient image's.
+    let transient = vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
+    if view.volume && behind.is_none() && !attachment.view_usage.contains(transient) {
         return gap(RenderPassKind::Resolve);
     }
     // A resolve image's home is the layout its copy reads it in.
     let layout = match view.home {
+        home if behind.is_some() => home,
         vk::ImageLayout::TRANSFER_SRC_OPTIMAL => vk::ImageLayout::ATTACHMENT_OPTIMAL,
         home => rendered_in(home),
     };
@@ -2362,6 +2410,8 @@ fn resolve(
         copy,
         stand_in: None,
         at_home: false,
+        follows: false,
+        behind,
     })
 }
 

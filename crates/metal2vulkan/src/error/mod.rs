@@ -51,6 +51,8 @@ pub use crate::air::error::{BudgetExceeded, InternalError, InternalKind, Limit, 
 pub use crate::air::error::{Feature, LowerFamily, PrivateRenderField};
 // The constants-block records a refusal names (`Feature::Constant`).
 pub use crate::air::error::ConstantRecord;
+// What of an instruction record a refusal names (`Feature::Instruction`).
+pub use crate::air::error::InstructionForm;
 // How a refused generic pointer holds a space only the run knows (`Feature::GenericPointer`).
 pub use crate::air::error::GenericPointer;
 use crate::air::error::{MissingInput, RequestError};
@@ -784,7 +786,11 @@ pub enum AccessCause {
     /// An address computation (`getelementptr`) the lowering cannot place: a struct field index
     /// that is not a constant or names no field, or an element type with no size.
     AddressComputation,
-    /// An `alloca` whose count is not a constant integer.
+    /// An `alloca` whose count is not a constant integer once the function constants are bound, one
+    /// with a known bound included. Metal takes none either, as far as measured: Apple's offline GPU
+    /// compiler (`metal-tt` of Metal 32023.928) stops at a kernel's `__builtin_alloca` of a count
+    /// read from a buffer and held to 8, for each of six Apple GPUs (`applegpu_g13g`, `g13s`,
+    /// `g14g`, `g15s`, `g16g`, `g17p`), and compiles the same kernel with a constant count.
     AllocaCount,
     /// An access to an argument table (a buffer argument of buffer pointers, `memory::plan`'s
     /// buffer table) other than a load of one of its elements: a pointer into another table, a
@@ -1107,9 +1113,10 @@ pub enum PartialThreadgroupsCause {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StageIoCause {
-    /// A vertex or kernel stage-input attribute read into a type its format does not convert to: a
-    /// float-class format (float, half, normalized, packed) into an integer attribute, whose
-    /// meaning Metal does not establish, or a signed-integer format fetched in fixed function
+    /// A stage-input attribute read into a type its format does not convert to: a kernel's
+    /// `[[stage_in]]` attribute of a float-class format (float, half, normalized, packed) read as an
+    /// integer or of a 32-bit integer format read as a float, or a vertex attribute of a
+    /// signed-integer format fetched in fixed function
     /// (`VertexFetch::SignedFixedFunction`) into a float attribute.
     AttributeClass,
     /// A builtin read under an interpolation qualifier it does not take: a fragment function's

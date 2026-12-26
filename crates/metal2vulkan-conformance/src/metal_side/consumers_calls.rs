@@ -117,6 +117,20 @@ impl MetalSide {
             ConsumersCall::SurfaceOfTwoQueues => self.surface_of_two_queues(),
             ConsumersCall::DescriptorObjects => self.descriptor_objects(),
             ConsumersCall::ObjectNames => self.object_names(),
+            ConsumersCall::SurfaceCells => self.surface_cells(),
+            ConsumersCall::TexturePlaces => self.texture_places(),
+            ConsumersCall::DescribedCommandBuffers => self.described_command_buffers(),
+            ConsumersCall::LibrariesByHandler => self.libraries_by_handler(),
+            ConsumersCall::LibraryPlaces => self.library_places(),
+            ConsumersCall::LayerDrawables => self.layer_drawables(),
+            ConsumersCall::AliasedResources => self.aliased_resources(),
+            ConsumersCall::QueueSwitches => self.queue_switches(),
+            ConsumersCall::HeldAndTimed => self.held_and_timed(),
+            ConsumersCall::ViewAtAnIndex => self.view_at_an_index(),
+            ConsumersCall::RateMapReset => self.rate_map_reset(),
+            ConsumersCall::FunctionAnswers => self.function_answers(),
+            ConsumersCall::StoredPositions => self.stored_positions(),
+            ConsumersCall::TwoPlaneTextures => self.two_plane_textures(),
         }
     }
 

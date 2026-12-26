@@ -14,7 +14,9 @@
 mod api_probes;
 mod chain_probes;
 mod consumers_calls;
+mod consumers_makes;
 mod consumers_objects;
+mod consumers_private;
 mod consumers_values;
 mod form_probes;
 mod handler_probes;
@@ -38,8 +40,8 @@ use crate::case::{
     CopyState, EncodedRange, Failure, FragmentFill, FragmentFilled, Handle, HostCall, Linking,
     MappedCoordinates, MeshCommand, MeshFunctions, MeshReflectionSpec, MeshSlots, MeshStage,
     MeshStep, PassOutcome, RangeWrite, RateMapFacts, RateMapForm, RateMapLayer, RateMapRequest,
-    SamplerSpec, ShaderSource, Side, StageInRegion, StageInput, TextureRole, TextureSpec,
-    TileFacts, TilePipelineSpec, TileStep, Venue,
+    SamplerSpec, ShaderSource, Side, StageInRegion, StageInput, TextureBlit, TextureRole,
+    TextureSpec, TileFacts, TilePipelineSpec, TileStep, Venue,
 };
 use crate::command_buffer_facts::CommandBufferFacts;
 use crate::compute_descriptors::{
@@ -98,6 +100,7 @@ use crate::render_descriptors::{
     LinkedCounts, RenderDescriptorFacts, SuppliedLists, VertexDescriptorFacts, AWAY, READ_BUFFERS,
     READ_COLORS, READ_VERTEX_SLOTS,
 };
+use crate::residency::Residency;
 use crate::sparse_mapping::{
     MappingMode, MappingStep, SparseMapped, SparseMappingProgram, TileRect,
 };
@@ -207,6 +210,8 @@ pub struct MetalSide {
     /// kernel reaches through an argument buffer resident only where the encoder was told so, so
     /// binding the buffer makes them resident. Not a pool — the buffer itself lives in `buffers`.
     argument_residents: Vec<(Handle, Vec<Handle>)>,
+    /// What the case's argument buffers name, which each pass must declare.
+    residency: Residency,
     /// The indirect command buffers each argument buffer of this side names, which a kernel writes
     /// through it only where its encoder was told so ([`MetalSide::encode_dispatch`]).
     argument_commands: Vec<(Handle, Handle)>,
@@ -866,6 +871,7 @@ impl MetalSide {
             command_buffers_indirect: Vec::new(),
             rate_maps: Vec::new(),
             argument_residents: Vec::new(),
+            residency: Residency::default(),
             argument_commands: Vec::new(),
             depth_stencil_states: Vec::new(),
             heaps: Vec::new(),
@@ -3940,6 +3946,8 @@ impl Side for MetalSide {
     }
 
     fn texture(&mut self, request: &crate::texture::TextureRequest<'_>) -> Answer<Handle> {
+        let next = Handle(self.textures.len() as u32);
+        self.residency.lies(next, request.over);
         let descriptor = texture_descriptor(request);
         let swizzle = descriptor.swizzle();
         // One of the four Metal calls that answers a texture of this descriptor, as the request
@@ -4117,6 +4125,7 @@ impl Side for MetalSide {
             words.extend(word.to_le_bytes());
         }
         let buffer = self.buffer(&words)?;
+        self.residency.holds(buffer, slots);
         self.argument_residents.push((buffer, named));
         (self.argument_commands).extend(commands.into_iter().map(|icb| (buffer, icb)));
         Ok(buffer)
@@ -4216,6 +4225,7 @@ impl Side for MetalSide {
             }
         }
         self.argument_encoders[encoder.0 as usize].target = Some((buffer, arguments));
+        self.residency.aims(encoder, buffer);
         Ok(())
     }
 
@@ -4491,6 +4501,7 @@ impl Side for MetalSide {
                 }
             }
         }
+        self.residency.encodes(encoder, write);
         // A texture a function reaches through an argument buffer is resident only where the
         // encoder was told so, so binding the buffer makes it resident.
         if let Some(buffer) = target {
@@ -5273,6 +5284,7 @@ impl Side for MetalSide {
         threadgroups: [u32; 3],
         threads: [u32; 3],
     ) -> Answer<Handle> {
+        Residency::hold(self.residency.dispatch(bindings));
         self.encode(pipeline, bindings, &[], |encoder| {
             encoder.dispatchThreadgroups_threadsPerThreadgroup(size(threadgroups), size(threads));
         })
@@ -5307,6 +5319,7 @@ impl Side for MetalSide {
         grid: [u32; 3],
         threads: [u32; 3],
     ) -> Answer<Handle> {
+        Residency::hold(self.residency.dispatch(bindings));
         self.encode(pipeline, bindings, stage_in, |encoder| {
             encoder.dispatchThreads_threadsPerThreadgroup(size(grid), size(threads));
         })
@@ -5566,24 +5579,7 @@ impl Side for MetalSide {
         })?;
         let mut refused = Vec::with_capacity(commands.len());
         for (at, command) in commands.iter().enumerate() {
-            match command {
-                EncodedCommand::Compute(steps) => {
-                    // SAFETY: `at` is below the buffer's command count, just set to `count`.
-                    let encoded: Retained<ProtocolObject<dyn MTLIndirectComputeCommand>> =
-                        unsafe { made.indirectComputeCommandAtIndex(at) };
-                    for step in steps {
-                        self.encode_compute_command(&encoded, step)?;
-                    }
-                }
-                EncodedCommand::Render(steps) => {
-                    // SAFETY: as the compute command's.
-                    let encoded: Retained<ProtocolObject<dyn MTLIndirectRenderCommand>> =
-                        unsafe { made.indirectRenderCommandAtIndex(at) };
-                    for step in steps {
-                        self.encode_render_command(&encoded, step)?;
-                    }
-                }
-            }
+            self.encode_command(&made, at, command)?;
             // Metal's setters answer nothing, so no step of this side can refuse.
             refused.push(vec![None; command.steps()]);
         }
@@ -6167,6 +6163,7 @@ impl Side for MetalSide {
         depth: Option<Handle>,
         steps: &[MeshStep],
     ) -> Answer<PassOutcome> {
+        Residency::hold(self.residency.mesh(steps));
         let (command_buffer, encoder) = self.pass(targets, depth)?;
         // Metal's encoder methods answer nothing, so no step of this side can refuse. A refusal
         // of ours then compares against Metal's answer and reads as a refusal.
@@ -6714,6 +6711,7 @@ impl Side for MetalSide {
         tile: [u32; 2],
         steps: &[TileStep],
     ) -> Answer<PassOutcome> {
+        Residency::hold(self.residency.tile(steps));
         let (command_buffer, encoder) = self.loading_pass(targets, tile)?;
         // Metal's encoder methods answer nothing, so no step of this side can refuse.
         let refused = vec![None; steps.len()];
@@ -6725,6 +6723,7 @@ impl Side for MetalSide {
     }
 
     fn compute_pass(&mut self, pass: &ComputePass<'_>) -> Answer<ComputePassOutcome> {
+        Residency::hold(self.residency.compute(pass.steps));
         let command_buffer = command_buffer_of(&self.queue)?;
         let dispatch_type = self.encode_compute_pass(&command_buffer, pass)?;
         // Metal's encoder methods answer nothing, so no step of this side can refuse. A refusal of
@@ -6746,6 +6745,14 @@ impl Side for MetalSide {
     }
 
     fn target(&mut self, spec: &TargetSpec) -> Answer<Handle> {
+        let next = Handle(self.textures.len() as u32);
+        if let Some(place) = &spec.heap {
+            self.residency
+                .in_heap(StepResource::Texture(next), place.heap);
+        }
+        if let Some(over) = &spec.over_buffer {
+            self.residency.over_buffer(next, over.buffer);
+        }
         if let Some(plane) = &spec.surface {
             return self.surface_target(spec, plane);
         }
@@ -6929,6 +6936,7 @@ impl Side for MetalSide {
     }
 
     fn render(&mut self, work: &[RenderWork]) -> Answer<PassOutcome> {
+        Residency::hold(self.residency.work(work));
         let command_buffer = command_buffer_of(&self.queue)?;
         // Metal's encoder methods answer nothing, so no piece of this side's program can refuse. A
         // refusal of ours then compares against Metal's answer and reads as a refusal.
@@ -6942,6 +6950,9 @@ impl Side for MetalSide {
         queued: &[Queued],
         commits: CommitsAt,
     ) -> Answer<Vec<PassOutcome>> {
+        for queued in queued {
+            Residency::hold(self.residency.work(&queued.work));
+        }
         let event = (self.device.newSharedEvent())
             .ok_or_else(|| Failure::named("NewSharedEvent", "returned nil"))?;
         let mut made = Vec::new();
@@ -8306,6 +8317,81 @@ impl Side for MetalSide {
     /// 0 — and the surface is kept beside the texture so it outlives it. A texture over a surface
     /// takes `usage`: shader read for [`Side::plane_texture`], the [`Side::plane_target`] usage's,
     /// or [`Side::plane_texture_of_usage`]'s own.
+    fn blit_textures(&mut self, copies: &[TextureBlit]) -> Answer<Handle> {
+        let place = |[x, y]: [u32; 2]| MTLOrigin {
+            x: x as usize,
+            y: y as usize,
+            z: 0,
+        };
+        let whole = |[width, height]: [u32; 2]| MTLSize {
+            width: width as usize,
+            height: height as usize,
+            depth: 1,
+        };
+        let command_buffer = command_buffer_of(&self.queue)?;
+        let blit = blit_encoder(&command_buffer)?;
+        for copy in copies {
+            match *copy {
+                TextureBlit::ToBuffer {
+                    texture,
+                    origin,
+                    size,
+                    buffer,
+                    row,
+                } => {
+                    let (texture, buffer) = (self.held_texture(texture)?, self.held(buffer)?);
+                    region_inside(texture, origin, size)?;
+                    let image = u64::from(row) * u64::from(size[1]);
+                    range_inside(buffer, 0, image)?;
+                    // SAFETY: the texture holds the region and the buffer its rows.
+                    unsafe {
+                        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                            texture, 0, 0, place(origin), whole(size), buffer, 0, row as usize, image as usize,
+                        );
+                    }
+                }
+                TextureBlit::FromBuffer {
+                    buffer,
+                    row,
+                    size,
+                    texture,
+                    origin,
+                } => {
+                    let (texture, buffer) = (self.held_texture(texture)?, self.held(buffer)?);
+                    region_inside(texture, origin, size)?;
+                    let image = u64::from(row) * u64::from(size[1]);
+                    range_inside(buffer, 0, image)?;
+                    // SAFETY: the buffer holds the region's rows and the texture the region.
+                    unsafe {
+                        blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                            buffer, 0, row as usize, image as usize, whole(size), texture, 0, 0, place(origin),
+                        );
+                    }
+                }
+                TextureBlit::ToTexture {
+                    from,
+                    from_origin,
+                    size,
+                    to,
+                    to_origin,
+                } => {
+                    let (from, to) = (self.held_texture(from)?, self.held_texture(to)?);
+                    region_inside(from, from_origin, size)?;
+                    region_inside(to, to_origin, size)?;
+                    // SAFETY: each texture holds its region.
+                    unsafe {
+                        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                            from, 0, 0, place(from_origin), whole(size), to, 0, 0, place(to_origin),
+                        );
+                    }
+                }
+            }
+        }
+        blit.endEncoding();
+        command_buffer.commit();
+        Ok(keep(&mut self.command_buffers, command_buffer))
+    }
+
     fn texture_over_planes(
         &mut self,
         buffer: Handle,
@@ -8681,6 +8767,8 @@ impl Side for MetalSide {
     }
 
     fn heap_texture(&mut self, heap: Handle, spec: &SparseTextureSpec) -> Answer<Handle> {
+        let next = Handle(self.textures.len() as u32);
+        self.residency.in_heap(StepResource::Texture(next), heap);
         let descriptor = sparse_texture_descriptor(spec);
         let texture = self
             .held_heap(heap)?
@@ -8779,6 +8867,8 @@ impl Side for MetalSide {
     }
 
     fn heap_buffer(&mut self, heap: Handle, spec: &HeapBufferSpec) -> Answer<Handle> {
+        let next = Handle(self.buffers.len() as u32);
+        self.residency.in_heap(StepResource::Buffer(next), heap);
         let held = self.held_heap(heap)?;
         // The options are the heap's own, which Metal requires of a placed resource: any other is
         // a call its validation stops.
@@ -8881,6 +8971,8 @@ impl Side for MetalSide {
     }
 
     fn texture_view(&mut self, of: Handle, request: &ViewRequest) -> Answer<Handle> {
+        let next = Handle(self.textures.len() as u32);
+        self.residency.views(next, of);
         let texture = self.held_texture(of)?;
         let format = MTLPixelFormat(request.format.as_raw() as usize);
         let texture_type = MTLTextureType(request.texture_type.as_raw() as usize);
@@ -10641,20 +10733,6 @@ impl MetalSide {
                         buffer.didModifyRange(range);
                     }
                 }
-                RenderWork::EncodeCommand {
-                    commands,
-                    index,
-                    steps,
-                } => {
-                    let icb = self.held_commands(*commands)?;
-                    let range = commands_range(&icb, u64::from(*index), 1, "the buffer")?;
-                    // SAFETY: the command lies inside the buffer, checked just above, and no command
-                    // buffer that reads it is committed.
-                    let encoded = unsafe { icb.indirectRenderCommandAtIndex(range.location) };
-                    for step in steps {
-                        self.encode_render_command(&encoded, step)?;
-                    }
-                }
                 RenderWork::ReplaceRegion {
                     texture,
                     origin,
@@ -10710,6 +10788,38 @@ impl MetalSide {
                     used,
                 } => {
                     self.encode_compute_commands(command_buffer, *commands, *first, *count, used)?;
+                }
+                RenderWork::ComputeCommandsOfRange {
+                    commands,
+                    range,
+                    offset,
+                    used,
+                } => {
+                    let icb = self.held_commands(*commands)?;
+                    let range: Retained<ProtocolObject<dyn MTLBuffer>> =
+                        Retained::from(self.held(*range)?);
+                    range_inside(&range, *offset, 8)?;
+                    let encoder = compute_encoder(command_buffer)?;
+                    self.use_for_commands(&encoder, used)?;
+                    // SAFETY: the buffer holds the range's two 32-bit words at that offset, checked
+                    // just above, which name commands of the buffer, and every buffer the commands'
+                    // kernels reach was just made resident.
+                    unsafe {
+                        encoder.executeCommandsInBuffer_indirectBuffer_indirectBufferOffset(
+                            &icb,
+                            &range,
+                            *offset as usize,
+                        );
+                    }
+                    encoder.endEncoding();
+                }
+                RenderWork::EncodeCommand {
+                    commands,
+                    at,
+                    command,
+                } => {
+                    let icb = self.held_commands(*commands)?;
+                    self.encode_command(&icb, *at as usize, command)?;
                 }
                 RenderWork::InheritedComputeCommands {
                     pipeline,
@@ -11325,6 +11435,15 @@ impl MetalSide {
                 unsafe {
                     encoder.setObjectBytes_length_atIndex(pointer, bytes.len(), *index as usize)
                 };
+            }
+            MeshStep::ObjectThreadgroupMemoryLength { length, index } => {
+                // SAFETY: the length is the case's own, inside the device's threadgroup memory.
+                unsafe {
+                    encoder.setObjectThreadgroupMemoryLength_atIndex(
+                        *length as usize,
+                        *index as usize,
+                    );
+                }
             }
             MeshStep::MeshBuffer {
                 buffer,
@@ -12347,6 +12466,46 @@ impl MetalSide {
                 MTLRenderStages(after.as_raw() as usize),
                 MTLRenderStages(before.as_raw() as usize),
             ),
+            // Deprecated, so sent by name, as the calls below.
+            RenderStep::TextureBarrier => {
+                // SAFETY: the selector takes nothing and answers nothing.
+                let () = unsafe { objc2::msg_send![encoder, textureBarrier] };
+            }
+            RenderStep::FragmentTextureSampled {
+                texture,
+                texture_index,
+                sampler,
+                sampler_index,
+            } => {
+                let texture = self.held_texture(*texture)?;
+                let sampler = self.held_sampler(*sampler)?;
+                require_selector(
+                    encoder,
+                    objc2::sel!(setFragmentTexture:atTextureIndex:samplerState:atSamplerIndex:),
+                    "setFragmentTexture:atTextureIndex:samplerState:atSamplerIndex:",
+                )?;
+                // SAFETY: private: a texture, a sampler and the index of each, which the fragment
+                // function declares, and the encoder outlives the call.
+                let () = unsafe {
+                    objc2::msg_send![
+                        encoder,
+                        setFragmentTexture: texture,
+                        atTextureIndex: *texture_index as usize,
+                        samplerState: sampler,
+                        atSamplerIndex: *sampler_index as usize,
+                    ]
+                };
+            }
+            RenderStep::DepthClipPrivately(mode) => {
+                require_selector(
+                    encoder,
+                    objc2::sel!(setDepthClipModeSPI:),
+                    "setDepthClipModeSPI:",
+                )?;
+                let mode = MTLDepthClipMode(mode.as_raw() as usize);
+                // SAFETY: private: it takes what `setDepthClipMode:` does.
+                let () = unsafe { objc2::msg_send![encoder, setDepthClipModeSPI: mode] };
+            }
             RenderStep::BarrierResources {
                 resources,
                 after,
@@ -12898,6 +13057,30 @@ impl MetalSide {
             })
     }
 
+    /// Encode `command` as command `at` of `icb`.
+    fn encode_command(
+        &self,
+        icb: &ProtocolObject<dyn MTLIndirectCommandBuffer>,
+        at: usize,
+        command: &EncodedCommand,
+    ) -> Answer<()> {
+        commands_range(icb, at as u64, 1, "the buffer")?;
+        match command {
+            EncodedCommand::Compute(steps) => {
+                // SAFETY: `at` is one of the buffer's commands, checked just above.
+                let encoded: Retained<ProtocolObject<dyn MTLIndirectComputeCommand>> =
+                    unsafe { icb.indirectComputeCommandAtIndex(at) };
+                (steps.iter()).try_for_each(|step| self.encode_compute_command(&encoded, step))
+            }
+            EncodedCommand::Render(steps) => {
+                // SAFETY: as the compute command's.
+                let encoded: Retained<ProtocolObject<dyn MTLIndirectRenderCommand>> =
+                    unsafe { icb.indirectRenderCommandAtIndex(at) };
+                (steps.iter()).try_for_each(|step| self.encode_render_command(&encoded, step))
+            }
+        }
+    }
+
     /// Encode one step onto an indirect compute command.
     fn encode_compute_command(
         &self,
@@ -13332,11 +13515,24 @@ impl MetalSide {
             // the encoder outlives the call.
             unsafe { encoder.setTexture_atIndex(Some(held), at) };
         }
+        for (arguments, textures) in &self.argument_residents {
+            if dispatch.buffers.iter().any(|(held, _)| held == arguments) {
+                for &texture in textures {
+                    let held = ProtocolObject::from_ref(self.held_texture(texture)?);
+                    encoder.useResource_usage(held, MTLResourceUsage::Read);
+                }
+            }
+        }
         for (arguments, commands) in &self.argument_commands {
             if dispatch.buffers.iter().any(|(held, _)| held == arguments) {
                 let icb = self.held_commands(*commands)?;
                 encoder.useResource_usage(ProtocolObject::from_ref(&*icb), MTLResourceUsage::Write);
             }
+        }
+        let bound = dispatch.buffers.iter().map(|(at, _)| *at);
+        for buffer in self.residency.buffers_named_by(bound) {
+            let held = ProtocolObject::from_ref(self.held(buffer)?);
+            encoder.useResource_usage(held, MTLResourceUsage::Read | MTLResourceUsage::Write);
         }
         encoder.dispatchThreads_threadsPerThreadgroup(size(dispatch.grid), size(dispatch.threads));
         if let Some(fence) = self.updates()? {
@@ -13557,6 +13753,17 @@ impl MetalSide {
                     },
                 });
             }
+            ComputeStep::StageInRegionIndirect { buffer, offset } => {
+                let held = self.held(*buffer)?;
+                // SAFETY: the case's buffer holds the region's six words from `offset`, and the
+                // encoder outlives the call.
+                unsafe {
+                    encoder.setStageInRegionWithIndirectBuffer_indirectBufferOffset(
+                        held,
+                        *offset as usize,
+                    );
+                }
+            }
             ComputeStep::Texture { texture, index } => {
                 let held = self.held_texture(*texture)?;
                 // SAFETY: the texture is of the kind and access the kernel declares at that slot,
@@ -13727,6 +13934,21 @@ impl MetalSide {
         Ok(())
     }
 
+    /// Makes the buffers `used` resident for the commands `encoder` executes, each with whether
+    /// they write it.
+    fn use_for_commands(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        used: &[(Handle, bool)],
+    ) -> Answer<()> {
+        for (buffer, write) in used {
+            let held = self.held(*buffer)?;
+            let resource: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(held);
+            encoder.useResource_usage(resource, commands_usage(*write));
+        }
+        Ok(())
+    }
+
     /// Encode one compute encoder that makes `used` resident and runs a range of an indirect
     /// command buffer's commands into `command_buffer`.
     fn encode_compute_commands(
@@ -13739,11 +13961,7 @@ impl MetalSide {
     ) -> Answer<()> {
         let icb = self.held_commands(commands)?;
         let encoder = compute_encoder(command_buffer)?;
-        for (buffer, write) in used {
-            let held = self.held(*buffer)?;
-            let resource: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(held);
-            encoder.useResource_usage(resource, commands_usage(*write));
-        }
+        self.use_for_commands(&encoder, used)?;
         let range = NSRange::new(first as usize, count as usize);
         // SAFETY: the range is inside the buffer's own command count, which the case states and
         // reads back beside it, and every buffer the commands' kernels reach was just made

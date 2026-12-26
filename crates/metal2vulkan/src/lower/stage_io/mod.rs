@@ -223,7 +223,7 @@ pub enum Source {
     /// (`LoweringInputs::absent_varyings`): zero of this lowered form, no interface variable.
     Absent(Form),
     /// A kernel's `[[grid_origin]]` (`size` false) or `[[grid_size]]` (`size` true): the
-    /// stage-in region's, from `PushField::StageInRegion`, projected like a dispatch builtin.
+    /// stage-in region's, at `PushField::StageInRegionAddress`, projected like a dispatch builtin.
     StageInRegion {
         size: bool,
         projection: crate::lower::dispatch::Projection,
@@ -237,8 +237,13 @@ pub enum Source {
     /// An `interpolant` (Metal's pull-model interpolation): the variable, which has no value of
     /// its own and which only the interpolation functions read ([`interpolate`]);
     /// `interpolate_at_center` through its pixel-center form where `at_pixel`
-    /// ([`Source::PixelCenter`]'s), else as it is.
-    Interpolant { link: Link, at_pixel: bool },
+    /// ([`Source::PixelCenter`]'s), else as it is. One its mesh function writes per primitive is
+    /// `flat`: every function reads the variable as it is.
+    Interpolant {
+        link: Link,
+        at_pixel: bool,
+        flat: bool,
+    },
 }
 
 /// One used stage-IO parameter.
@@ -344,6 +349,9 @@ pub struct StageIoPlan {
     /// object, where it returns one, which an invocation outside the range stores outside every
     /// clip volume before it returns.
     pub indirect_range: Option<Option<usize>>,
+    /// The buffers whose stride is the command's (`LoweringInputs::command_strides`,
+    /// [`record::strides`]).
+    pub command_strides: BTreeSet<u32>,
     /// A function compiled under `LoweringInputs::indirect_records`: what it reads of its command's
     /// record ([`record`]).
     pub record: Option<record::CommandRecord>,
@@ -1079,6 +1087,7 @@ pub fn emit_draw_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BRe
     if let Some(position) = cx.plan.families.stage_io.indirect_range {
         indirect_range(cx, fb, position)?;
     }
+    record::strides(cx, fb)?;
     record::command_builtins(cx, fb)
 }
 
@@ -1096,14 +1105,7 @@ fn indirect_range(
     position: Option<usize>,
 ) -> BResult<()> {
     let range = cx.push_field(fb, PushField::IndirectRange)?;
-    let command = match cx.plan.families.stage_io.record {
-        Some(_) => record::command(cx, fb)?,
-        None => {
-            let sequence = cx.push_field(fb, PushField::IndirectSequence)?;
-            let base = cx.push_field(fb, PushField::IndirectBase)?;
-            fb.binary(BinOp::IAdd, sequence, base)?
-        }
-    };
+    let command = record::executed(cx, fb)?;
     let u32_ = fb.uint_ty(32)?;
     let read = MemAccess {
         aligned: Some(4),
@@ -1396,7 +1398,7 @@ pub fn interpolate(
         .find(|p| p.param == read.param)
         .map(|p| p.source);
     let (link, at_pixel) = match planned {
-        Some(Source::Interpolant { link, at_pixel }) => (link, at_pixel),
+        Some(Source::Interpolant { link, at_pixel, .. }) => (link, at_pixel),
         Some(Source::Absent(form)) => return absent_zero(cx, fb, form, "interpolant"),
         _ => {
             return Err(cx.fail(format!(

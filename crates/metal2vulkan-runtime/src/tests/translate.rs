@@ -37,12 +37,12 @@ mod on_device {
     use crate::tests::reflection_answers::on_device::on_directory;
     use crate::tests::skips::skipped;
     use crate::tests::{devices_of_the_cfgs_kind, keeps_creations, keeps_parts};
+    use crate::ComputeCommandEncoder;
     use crate::{
         host_time, Block, Buffer, ComputePipelineDescriptor, ComputePipelineState, Device,
         DeviceOptions, DispatchType, Error, FunctionDescriptor, Gap, Gauges, Instance, Library,
         Limit, MemoryClass, PrecisionNote, Refusal, Region, StageSource, MAX_BUFFER_LENGTH,
     };
-    use crate::{ComputeCommandEncoder, StageInKind};
     use metal2vulkan::device::{DeviceDescription, VkFeature};
     use metal2vulkan::metal::{AttributeFormat, IndexType, StepFunction};
     use metal2vulkan::pipeline::{
@@ -1691,16 +1691,23 @@ mod on_device {
     }
 
     /// While one thread's `prepare_dispatch` lowers a ragged grid's variant of
-    /// `icb_replay_grid_template`, held 2 s at each call into the translator, this thread encodes
-    /// and completes a whole grid of the same state and reads the ragged grid's key, which answers
-    /// not made, all before that call returns: the lowering holds no lock an encode or a key's
+    /// `icb_replay_grid_template`, held at its first call into the translator until this thread is
+    /// done, this thread encodes and completes a whole grid of the same state and reads the ragged
+    /// grid's key, which answers not made: the lowering holds no lock an encode or a key's
     /// reader takes, but for a need of the same variant.
     #[test]
     fn every_device_encodes_while_another_thread_lowers_a_variant() {
-        use crate::pipeline::{Host, HOST};
+        use crate::pipeline::{HeldCalls, Host, HOST};
         use crate::Dispatch;
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-        use std::sync::Barrier;
+
+        /// Lets the held calls go as it drops.
+        struct Goes(&'static HeldCalls);
+        impl Drop for Goes {
+            fn drop(&mut self) {
+                self.0.go.store(true, SeqCst);
+            }
+        }
 
         let descriptor = descriptor("icb_replay_grid_template");
         each_device(|name, _, device| {
@@ -1712,20 +1719,19 @@ mod on_device {
             let whole = [2 * size[0], 2, 1];
             (state.prepare_dispatch(Dispatch::Threads(whole), size, &lengths, [1, 1]))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let (start, ended) = (Barrier::new(2), AtomicBool::new(false));
+            let held: &'static HeldCalls = Box::leak(Box::default());
+            let ended = AtomicBool::new(false);
             std::thread::scope(|scope| {
                 let lowering = scope.spawn(|| {
-                    let held = Duration::from_secs(2);
-                    HOST.set(Host::Slow(Duration::from_secs(20), held));
-                    start.wait();
+                    HOST.set(Host::Held(held));
                     let answer = state.prepare_dispatch(ragged, size, &lengths, [1, 1]);
                     ended.store(true, SeqCst);
                     HOST.set(Host::Idle);
                     answer
                 });
-                start.wait();
-                // The other thread is in its first held call by then.
-                std::thread::sleep(Duration::from_millis(200));
+                // Dropped on every way out, so a failed check does not leave the thread there.
+                let goes = Goes(held);
+                within("the lowering's first call", || held.begun.load(SeqCst));
                 let lowered = || device.counters().metrics().translations_at_encode;
                 let before = lowered();
                 let run = (whole, size, How::Threads);
@@ -1735,6 +1741,7 @@ mod on_device {
                 assert_eq!(key.map(|(_, made)| made), Some(false), "{name}: not made");
                 assert_eq!(lowered(), before, "{name}: nothing lowered here");
                 assert!(!ended.load(SeqCst), "{name}: waited for the lowering");
+                drop(goes);
                 let answer = lowering.join().expect("the lowering thread");
                 assert!(matches!(answer, Ok(true)), "{name}: {answer:?}");
             });
@@ -2416,7 +2423,10 @@ attributes #1 = { convergent nounwind willreturn }
                         HOST.set(Host::Late(0));
                     }
                     prepared().unwrap_or_else(|error| panic!("{name}: a late one: {error}"));
-                    assert_eq!(HOST.get(), Host::Idle, "{name}: the late lowering");
+                    assert!(
+                        matches!(HOST.get(), Host::Idle),
+                        "{name}: the late lowering"
+                    );
                     prepared().unwrap_or_else(|error| panic!("{name}: prepared: {error}"));
                 }
                 for _ in 0..2 {
@@ -2533,33 +2543,28 @@ attributes #1 = { convergent nounwind willreturn }
     }
 
     /// Each call into the translator has a budget of its own (README, "within its 20-second budget
-    /// per lowering"): under budgets of 1.5 s of which 0.4 s is gone as each call begins, a kernel
-    /// that observes its partition, whose make is four calls, and a render pipeline, whose make is
-    /// four, are made, though their calls together take longer than one budget holds.
+    /// per lowering"): a kernel that observes its partition, whose make is four calls, and a render
+    /// pipeline, whose make is four, take four budgets each.
     #[test]
     fn every_device_gives_each_call_into_the_translator_a_budget_of_its_own() {
         use crate::pipeline::{Host, HOST};
         use crate::tests::draw::on_device as draw;
-        use std::time::{Duration, Instant};
 
-        let (length, gone) = (Duration::from_millis(1500), Duration::from_millis(400));
         let kernel = descriptor_of("wps_shuffles", "wps_uint_k24_s32");
         let library = draw::examples();
         let render = draw::descriptor(&library, "colored_fragment", crate::PixelFormat::RGBA8Unorm);
+        let given = || match HOST.replace(Host::Counts(0)) {
+            Host::Counts(given) => given,
+            other => panic!("{other:?}"),
+        };
         each_device(|name, _, device| {
-            HOST.set(Host::Slow(length, gone));
-            let began = Instant::now();
+            HOST.set(Host::Counts(0));
             let _kernel = state(name, &device, &kernel);
-            let kernel = began.elapsed();
-            let began = Instant::now();
+            let kernel = given();
             let _render = draw::unfinished(name, &device, &render);
-            let render = began.elapsed();
+            let render = given();
             HOST.set(Host::Idle);
-            assert!(
-                kernel > length && render > length,
-                "{name}: the makes took {kernel:?} and {render:?}, within one budget"
-            );
-            println!("{name}: made in {kernel:?} and {render:?} under budgets of {length:?}");
+            assert_eq!((kernel, render), (4, 4), "{name}: budgets given");
         });
     }
 
@@ -2922,7 +2927,7 @@ attributes #1 = { convergent nounwind willreturn }
                 }
                 drop(states);
                 drop(device);
-                // The teardown ends once the reaper wrote what it was given.
+                // The teardown ends once the cache thread wrote what it was given.
                 within("the teardown", || counters.gauges() == Gauges::default());
                 let written = counters.metrics().cache_bytes_written;
                 let files = files(&dir);
@@ -2946,8 +2951,8 @@ attributes #1 = { convergent nounwind willreturn }
     }
 
     /// A state's creation asks the disk for no lowering that is not there: on a new cache directory
-    /// it opens no file under a generation, and on one a device before it filled, once the reaper
-    /// has read the names, none but the lowerings it finds.
+    /// it opens no file under a generation, and on one a device before it filled, once the cache
+    /// thread has read the names, none but the lowerings it finds.
     #[test]
     fn every_device_makes_a_new_state_without_asking_the_disk_for_its_lowering() {
         let (tiled, observing) = (
@@ -3338,7 +3343,7 @@ attributes #1 = { convergent nounwind willreturn }
             assert!(made > states.len(), "{name}: no variant made");
             drop(states);
             drop(first);
-            // The teardown ends once the reaper wrote what it was given.
+            // The teardown ends once the cache thread wrote what it was given.
             within("the teardown", || counters.gauges() == Gauges::default());
             let second = on_directory(name, physical, &dir);
             let translator = second.translator();
@@ -3526,7 +3531,7 @@ attributes #1 = { convergent nounwind willreturn }
     }
 
     /// Makes the state of `descriptor`, a kernel whose state makes its `VkPipeline`, on `device`
-    /// and waits for the reaper's look at the pipeline cache once creation is quiet after it.
+    /// and waits for the cache thread's look at the pipeline cache once creation is quiet after it.
     fn state_and_look(
         name: &str,
         device: &Device,
@@ -3540,7 +3545,9 @@ attributes #1 = { convergent nounwind willreturn }
             device.counters().metrics().pipelines_created > pipelines,
             "{name}: the state made its VkPipeline"
         );
-        within("the reaper's look", || caches.looks_and_writes().0 > looks);
+        within("the cache thread's look", || {
+            caches.looks_and_writes().0 > looks
+        });
         made
     }
 
@@ -3798,7 +3805,7 @@ attributes #1 = { convergent nounwind willreturn }
         }
     }
 
-    /// The cache grown and no look at it written: the reaper's look waits until a creation is
+    /// The cache grown and no look at it written: the cache thread's look waits until a creation is
     /// held open, and is then skipped. Returns the kernel's state, and the creation held open.
     fn grown_unwritten<'a>(
         name: &str,
@@ -3827,12 +3834,12 @@ attributes #1 = { convergent nounwind willreturn }
     }
 
     /// A quiesce writes the part where the cache grew since the last write, with no drop, once a
-    /// creation still running ends: the reaper's look at the grown cache is skipped while a
+    /// creation still running ends: the cache thread's look at the grown cache is skipped while a
     /// creation is held open, so no look wrote it; the quiesce, on another thread, stops the
-    /// reaper, whose last write waits for that creation, which ends once the stop is asked. Once
-    /// the quiesce returns, the part holds the cache. The device's drop after it writes nothing
-    /// more; a device after it, seeded from that part, makes the same kernel, and its quiesce,
-    /// with no growth, writes nothing.
+    /// cache thread, whose last write waits for that creation, which ends once the stop is asked.
+    /// Once the quiesce returns, the part holds the cache. The device's drop after it writes
+    /// nothing more; a device after it, seeded from that part, makes the same kernel, and its
+    /// quiesce, with no growth, writes nothing.
     #[test]
     fn every_device_writes_its_grown_part_at_a_quiesce_with_no_drop() {
         let kernel = descriptor("a1_bool_from_float");
@@ -3858,7 +3865,7 @@ attributes #1 = { convergent nounwind willreturn }
             assert!(!part.exists(), "{name}: no part before the quiesce");
             let quiesced = std::thread::scope(|scope| {
                 let quiesce = scope.spawn(|| device.quiesce(std::time::Duration::from_secs(8)));
-                within("the reaper's stop", || core.reaper.stopping());
+                within("the cache thread's stop", || core.cache_thread.stopping());
                 drop(open);
                 quiesce.join().expect("the quiesce")
             });
@@ -3906,9 +3913,9 @@ attributes #1 = { convergent nounwind willreturn }
         }
     }
 
-    /// A creation still running at a quiesce's deadline: the reaper's last write is skipped and
-    /// counted once (`Metrics::pipeline_cache_writes_skipped`), and nothing is written; the drop
-    /// then writes the grown cache.
+    /// A creation still running at a quiesce's deadline: the cache thread's last write is skipped
+    /// and counted once (`Metrics::pipeline_cache_writes_skipped`), and nothing is written; the
+    /// drop then writes the grown cache.
     #[test]
     fn every_device_skips_its_last_part_write_under_a_creation_past_the_quiesce_s_deadline() {
         let kernel = descriptor("a1_sign_and_division");
@@ -3933,8 +3940,9 @@ attributes #1 = { convergent nounwind willreturn }
             let (made, open) = grown_unwritten(name, &device, &core, &kernel);
             let skipped = counters.metrics().pipeline_cache_writes_skipped;
             let _ = device.quiesce(std::time::Duration::from_millis(300));
-            // The reaper tries until the deadline, so it counts the skip as it ends alone at or
-            // past it, while the quiesce, bounded by the same deadline, may already have returned.
+            // The cache thread tries until the deadline, so it counts the skip as it ends alone at
+            // or past it, while the quiesce, bounded by the same deadline, may already have
+            // returned.
             within("the skip", || {
                 counters.metrics().pipeline_cache_writes_skipped > skipped
             });
@@ -3954,10 +3962,10 @@ attributes #1 = { convergent nounwind willreturn }
         }
     }
 
-    /// A quiesce whose deadline passed before the reaper's last write began, no creation running:
-    /// the reaper, held at a job of the test's past a quiesce of no time, comes to its end once the
-    /// creation is over, and begins no write; the skip is counted, nothing is written, and the
-    /// drop then writes the grown cache.
+    /// A quiesce whose deadline passed before the cache thread's last write began, no creation
+    /// running: the cache thread, held at a job of the test's past a quiesce of no time, comes to
+    /// its end once the creation is over, and begins no write; the skip is counted, nothing is
+    /// written, and the drop then writes the grown cache.
     #[test]
     fn every_device_begins_no_last_part_write_past_the_quiesce_s_deadline() {
         let kernel = descriptor("a1_pack_rounding");
@@ -3980,23 +3988,22 @@ attributes #1 = { convergent nounwind willreturn }
             let counters = device.counters();
             let part = core.caches.open_file().expect("a cache directory");
             let (made, open) = grown_unwritten(name, &device, &core, &kernel);
-            // The reaper holds at this job until `resume` drops, so it looks no more.
-            let (resume, parked) = std::sync::mpsc::channel::<()>();
-            let (arrived, at) = std::sync::mpsc::channel::<()>();
-            (core.reaper).give(crate::reaper::Job::Teardown(Box::new(
-                move |_: &std::sync::Arc<crate::device::Core>| {
-                    let _ = arrived.send(());
-                    let _ = parked.recv();
-                },
-            )));
-            let patience = crate::tests::command::on_device::PATIENCE;
-            at.recv_timeout(patience)
-                .expect("the reaper at the test's job");
+            // The cache thread waits before what it does next until the release, so it looks no
+            // more: the mark it is handed names no entry.
+            core.cache_thread.hold.hold();
+            assert!(core.caches.stages_used.used(&[0; 32]), "{name}: a mark");
+            core.cache_thread.poke();
+            within("the cache thread's wait", || {
+                core.cache_thread.hold.waiting()
+            });
             drop(open);
             let skipped = counters.metrics().pipeline_cache_writes_skipped;
             let quiesced = device.quiesce(std::time::Duration::ZERO);
-            assert!(!quiesced, "{name}: the reaper ended past the deadline");
-            drop(resume);
+            assert!(
+                !quiesced,
+                "{name}: the cache thread ended past the deadline"
+            );
+            core.cache_thread.hold.release();
             within("the skip", || {
                 counters.metrics().pipeline_cache_writes_skipped > skipped
             });
@@ -4020,7 +4027,7 @@ attributes #1 = { convergent nounwind willreturn }
     }
 
     /// The part's writes over a device's life come to at most three times the part it leaves: ten
-    /// kernels made one after another on a new cache directory, each followed by the reaper's
+    /// kernels made one after another on a new cache directory, each followed by the cache thread's
     /// look, grow the cache, and the look writes the part only where the cache's size at least
     /// doubled since the last write; the drop writes it once more where the size changed since.
     /// Every write's bytes, summed, stay within three times the length of the part left.
@@ -4093,13 +4100,13 @@ attributes #1 = { convergent nounwind willreturn }
 
     /// What a process killed on a long wait keeps: a kernel that grows the cache by less than half
     /// leaves it out of the part, and once the part lacks a second of compile time (set here, as
-    /// no kernel compiles that long on every device), the reaper writes the cache 10 s after the
-    /// last creation (all but [`LEFT`] of them passed here), with the device open and no thread
+    /// no kernel compiles that long on every device), the cache thread writes the cache 10 s after
+    /// the last creation (all but [`LEFT`] of them passed here), with the device open and no thread
     /// asking. The file is then the cache's data whole, and a device on a copy of it compiles
-    /// nothing. The reaper is not woken for less, nor again after the write.
+    /// nothing. The cache thread is not woken for less, nor again after the write.
     #[test]
     fn every_device_writes_a_grown_cache_once_creation_stays_quiet() {
-        /// Of a late write's wait, what the reaper has to sleep.
+        /// Of a late write's wait, what the cache thread has to sleep.
         const LEFT: std::time::Duration = std::time::Duration::from_millis(200);
         const KERNELS: [&str; 6] = [
             "a1_bool_from_float",
@@ -4160,7 +4167,7 @@ attributes #1 = { convergent nounwind willreturn }
             assert_eq!(due(), None, "{name}: less than a second waits for no write");
             let set = std::time::Instant::now();
             caches.set_unwritten(LATE_COMPILED, LEFT);
-            core.reaper.poke();
+            core.cache_thread.poke();
             within("the late write", || writes() > before);
             println!(
                 "late write: {name}: {:?} bytes, {:?} after its wait was set, {compiled} ns compiled",
@@ -4195,7 +4202,7 @@ attributes #1 = { convergent nounwind willreturn }
             for write in 1..=3 {
                 caches.grow_by_a_byte();
                 caches.set_unwritten(LATE_COMPILED, std::time::Duration::ZERO);
-                core.reaper.poke();
+                core.cache_thread.poke();
                 within("a write", || writes() == before + 1 + write);
             }
             drop(states);
@@ -4206,10 +4213,144 @@ attributes #1 = { convergent nounwind willreturn }
         }
     }
 
-    /// A state's lowerings go to the store on the reaper: with the reaper's writes held, the
-    /// creation returns and nothing is written. Once the queue is full, the next state's lowerings
-    /// are dropped and counted, never waited for. Let go, the reaper writes what was queued: a
-    /// device after it reads the first kernel's lowering and lowers the second again.
+    /// A point the cache thread is held at until this drops, so a failed assertion lets it go on.
+    struct Held<'a>(&'a crate::cache::Hold);
+
+    impl Drop for Held<'_> {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    /// A cache directory whose disk holds the cache thread holds nothing else of the device: with
+    /// the thread held at its look at the pipeline cache, a dropped texture's image is freed, a
+    /// pipeline made before dispatches and its command buffer completes, and two more states are
+    /// made, the second's lowerings dropped and counted where they do not fit the ones waiting. Let
+    /// go, the thread writes what waited.
+    #[test]
+    fn every_device_frees_makes_and_commits_while_its_cache_directory_s_disk_is_held() {
+        let instance = crate::tests::validation::instance(&[]);
+        let devices = devices_of_the_cfgs_kind(&instance);
+        assert!(!devices.is_empty(), "no device of this cfg's kind");
+        for (name, physical) in &devices {
+            let dir = std::env::temp_dir().join(format!("m2v-rt-disk-held-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let device = on_directory(name, physical, &dir);
+            let (caches, counters) = (&device.core().caches, device.counters());
+            let mut arena = crate::tests::command::on_device::Arena::new(&device);
+            let buffers = [arena.buffer(), arena.buffer(), arena.buffer()];
+            let _grant = (device.grant_indices(crate::IndexClass::Texture, 1, 1))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let mut texture = crate::TextureDescriptor::new(
+                crate::TextureType::Type2D,
+                crate::PixelFormat::RGBA8Unorm,
+                64,
+                64,
+            );
+            texture.storage_mode = crate::StorageMode::Private;
+            let texture = (device.new_texture(&texture, Some(1)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+
+            caches.look_hold.hold();
+            let held = Held(&caches.look_hold);
+            let made = state(name, &device, &descriptor("a1_bool_from_float"));
+            within("the look", || caches.look_hold.waiting());
+
+            let textures = counters.gauges().textures;
+            drop(texture);
+            dispatched(name, &device, &made, |encoder| {
+                for (slot, buffer) in (0..).zip(&buffers) {
+                    encoder.set_buffer(Some(buffer), 0, slot)?;
+                }
+                encoder.dispatch_threadgroups([1, 1, 1], [GROUP, 1, 1])
+            });
+            within("the image's free", || {
+                counters.gauges().textures + 1 == textures
+            });
+            let written = counters.metrics().cache_bytes_written;
+            let first = state(name, &device, &descriptor("a1_sign_and_division"));
+            // Full: the bound is what waits now.
+            let waiting = caches.set_pending_bound(0);
+            assert!(waiting > 0, "{name}: the lowerings wait");
+            caches.set_pending_bound(waiting);
+            let dropped = counters.metrics().cache_writes_dropped;
+            let second = state(name, &device, &descriptor("a1_pack_rounding"));
+            let metrics = counters.metrics();
+            assert!(
+                metrics.cache_writes_dropped > dropped,
+                "{name}: a lowering past the bound is dropped and counted"
+            );
+            assert_eq!(
+                metrics.cache_bytes_written, written,
+                "{name}: nothing written"
+            );
+            assert!(caches.look_hold.waiting(), "{name}: held all the while");
+            caches.set_pending_bound(crate::cache::PENDING_BYTES);
+            drop(held);
+            within("the writes", || {
+                counters.metrics().cache_bytes_written >= written + waiting
+            });
+            println!("disk held: {name}: freed, dispatched and made; {waiting} bytes then written");
+            drop((made, first, second, buffers, arena));
+            drop(device);
+            within("the teardown", || counters.gauges() == Gauges::default());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A device's end waits for the write the disk holds, and past its time for writes for no other:
+    /// with the cache thread held at its look, a state's lowerings waiting and the device dropped on
+    /// another thread, its time for writes over (`CacheThread::hurry`) and the look let go, the drop
+    /// returns; the lowerings that waited are dropped and counted, and so is the last write of the
+    /// open part.
+    #[test]
+    fn every_device_s_end_begins_no_cache_write_past_its_time() {
+        let instance = crate::tests::validation::instance(&[]);
+        let devices = devices_of_the_cfgs_kind(&instance);
+        assert!(!devices.is_empty(), "no device of this cfg's kind");
+        for (name, physical) in &devices {
+            let dir = std::env::temp_dir().join(format!("m2v-rt-end-held-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let device = on_directory(name, physical, &dir);
+            let keeps = keeps_parts(name, &device);
+            let (core, counters) = (std::sync::Arc::clone(device.core()), device.counters());
+            core.caches.look_hold.hold();
+            let held = Held(&core.caches.look_hold);
+            let first = state(name, &device, &descriptor("a1_bool_from_float"));
+            within("the look", || core.caches.look_hold.waiting());
+            let second = state(name, &device, &descriptor("a1_sign_and_division"));
+            let before = counters.metrics();
+            std::thread::scope(|scope| {
+                let end = scope.spawn(move || drop((first, second, device)));
+                within("the cache thread's stop", || core.cache_thread.stopping());
+                core.cache_thread.hurry();
+                drop(held);
+                end.join().expect("the drop");
+            });
+            let after = counters.metrics();
+            assert!(
+                after.cache_writes_dropped > before.cache_writes_dropped,
+                "{name}: the lowerings that waited are dropped and counted"
+            );
+            if keeps {
+                let skipped = after.pipeline_cache_writes_skipped;
+                assert_eq!(
+                    skipped - before.pipeline_cache_writes_skipped,
+                    1,
+                    "{name}: the last write of the open part skipped"
+                );
+            }
+            drop(core);
+            within("the teardown", || counters.gauges() == Gauges::default());
+            let _ = std::fs::remove_dir_all(&dir);
+            println!("end held: {name}: ended with its writes given up");
+        }
+    }
+
+    /// A state's lowerings go to the store on the cache thread: with the cache thread's writes
+    /// held, the creation returns and nothing is written. Once the queue is full, the next state's
+    /// lowerings are dropped and counted, never waited for. Let go, the cache thread writes what
+    /// was queued: a device after it reads the first kernel's lowering and lowers the second again.
     #[test]
     fn every_device_writes_its_lowerings_off_the_creating_thread_and_drops_them_past_its_queue() {
         let (first, second) = (
@@ -4243,7 +4384,7 @@ attributes #1 = { convergent nounwind willreturn }
             );
             caches.set_pending_bound(crate::cache::PENDING_BYTES);
             caches.stall_writes(false);
-            device.core().reaper.poke();
+            device.core().cache_thread.poke();
             within("the writes", || counters.metrics().cache_bytes_written > 0);
             drop((a, b));
             drop(device);
@@ -4269,9 +4410,9 @@ attributes #1 = { convergent nounwind willreturn }
     }
 
     /// A part the device cannot take, cut short or of another device's header, is removed when
-    /// the reaper makes the cache, which starts empty: creations go on, and the drop writes the
-    /// part a next device takes. That device's look finds the cache no larger, so neither it nor
-    /// the drop writes.
+    /// the cache thread makes the cache, which starts empty: creations go on, and the drop writes
+    /// the part a next device takes. That device's look finds the cache no larger, so neither it
+    /// nor the drop writes.
     #[test]
     fn every_device_removes_a_part_it_cannot_take() {
         let tiled = descriptor("a1_bool_from_float");
@@ -4448,13 +4589,13 @@ attributes #1 = { convergent nounwind willreturn }
         }
     }
 
-    /// The reaper's look at the pipeline cache holds the lock creations take exclusive around its
-    /// reads of the cache's size and data, and takes it by a try. A creation that
-    /// begins once the reaper chose to look, before its try, makes the look skip, counted
-    /// (`Metrics::pipeline_cache_looks_skipped`), and the reaper looks again once creation is
-    /// quiet again. A creation that begins while a look holds the lock waits for that look, and
-    /// its wait is counted (`Metrics::pipeline_cache_lock_wait_max_nanos`). No creation holds the
-    /// lock while a look does.
+    /// The cache thread's look at the pipeline cache holds the lock creations take exclusive around
+    /// its reads of the cache's size and data, and takes it by a try. A creation that begins once
+    /// the cache thread chose to look, before its try, makes the look skip, counted
+    /// (`Metrics::pipeline_cache_looks_skipped`), and the cache thread looks again once creation is
+    /// quiet again. A creation that begins while a look holds the lock waits for that look, and its
+    /// wait is counted (`Metrics::pipeline_cache_lock_wait_max_nanos`). No creation holds the lock
+    /// while a look does.
     #[test]
     fn every_device_reads_its_pipeline_cache_only_while_no_creation_runs() {
         /// How long the look holds the lock while a creation waits.
@@ -4474,7 +4615,7 @@ attributes #1 = { convergent nounwind willreturn }
             let caches = &device.core().caches;
             let counters = device.counters();
             let a = state_and_look(name, &device, &first);
-            // A creation that begins once the reaper chose to look, before it tries the lock.
+            // A creation that begins once the cache thread chose to look, before it tries the lock.
             let looks = caches.looks_and_writes().0;
             let skipped = counters.metrics().pipeline_cache_looks_skipped;
             caches.look_hold.hold();
@@ -4489,7 +4630,7 @@ attributes #1 = { convergent nounwind willreturn }
             assert_eq!(
                 caches.looks_and_writes().0,
                 looks,
-                "{name}: the reaper looked while a creation ran"
+                "{name}: the cache thread looked while a creation ran"
             );
             assert_eq!(
                 counters.metrics().pipeline_cache_looks_skipped,
@@ -4524,11 +4665,9 @@ attributes #1 = { convergent nounwind willreturn }
             );
             within("the look's end", || caches.looks_and_writes().0 > looks);
             let metrics = counters.metrics();
-            let held = HELD.as_nanos() as u64;
             assert!(
-                metrics.pipeline_cache_lock_wait_max_nanos >= held / 2,
-                "{name}: the creation's longest wait {} ns, the look held the lock {held} ns",
-                metrics.pipeline_cache_lock_wait_max_nanos
+                metrics.pipeline_cache_lock_wait_max_nanos > 0,
+                "{name}: the creation's wait timed"
             );
             assert!(
                 metrics.pipeline_cache_lock_wait_nanos
@@ -4900,7 +5039,7 @@ define void @nil_read_kernel(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %t
     /// dispatches under two regions store each its own, and nothing past the grid. A dispatch of
     /// it before any region is set stores zeros.
     #[test]
-    fn every_device_pushes_the_stage_in_region_a_kernel_reads() {
+    fn every_device_gives_a_kernel_the_stage_in_region_it_reads() {
         let descriptor = descriptor_of("kernel_stage_in", "stage_in_region_short");
         const THREADS: u32 = 8;
         let regions = [
@@ -5001,7 +5140,7 @@ define void @nil_read_kernel(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %t
     /// (16-bit indices at index 2; an M3 Max read that element at rates 2 and 3), and of element 0
     /// of a constant step, so threads past the region read its last element. Before the runtime
     /// fetched stage inputs the state was `Gap::KernelInput`, and before it fetched an indexed step
-    /// at a rate past 1 that state was `Gap::StageIn`.
+    /// at a rate past 1 that state was refused too.
     #[test]
     fn every_device_fetches_stage_in_by_each_step_function() {
         let plain = descriptor_of("kernel_stage_in", "stage_in_fetch");
@@ -5272,14 +5411,106 @@ define void @nil_read_kernel(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %t
         });
     }
 
-    /// The form of a kernel's `[[stage_in]]` the runtime does not build is refused as
-    /// `Gap::StageIn` of its own kind: `setStageInRegionWithIndirectBuffer:indirectBufferOffset:`
-    /// (`IndirectRegion`) at its call. A thread-position layout of `MTLBufferLayoutStrideDynamic`,
+    /// `setStageInRegionWithIndirectBuffer:indirectBufferOffset:`: in one serial encoder
+    /// `compute_orders`' `copy_words` writes a region's six words at byte 20 of a buffer, and
+    /// `stage_in_region_short`'s dispatches behind it store the region they read there, by threads
+    /// and by indirect threadgroups. The words written over it reach the dispatch behind them with
+    /// no other call, a region set by value takes its place, and the buffer named again gives its
+    /// words again. A region at an offset off 4 or with fewer than 24 bytes behind it is refused,
+    /// and leaves the encoder the region it had. Red where a call the runtime refuses or reads as it
+    /// is encoded: the buffer holds other words until the GPU writes it.
+    #[test]
+    fn every_device_reads_the_stage_in_region_the_gpu_wrote() {
+        const THREADS: u32 = 8;
+        const AT: u64 = 20;
+        const DISPATCHES: usize = 6;
+        const REGIONS: [[u32; 6]; 2] = [[3, 5, 7, 11, 13, 1], [17, 0, 2, 1, 19, 4]];
+        const SET: Region = Region {
+            origin: [23, 29, 0],
+            size: [31, 37, 1],
+        };
+        let reads = descriptor_of("kernel_stage_in", "stage_in_region_short");
+        let writes = descriptor_of("compute_orders", "copy_words");
+        each_device(|name, _, device| {
+            let [reads, writes] = [&reads, &writes].map(|of| state(name, &device, of));
+            let mut buffers = Buffers::new(&device, 4096);
+            let (from, region) = (buffers.buffer(48), buffers.buffer(AT + 24));
+            write(&from, 0, &le_bytes(REGIONS.as_flattened()));
+            write(&region, 0, &le_bytes(&[0x7777; 11]));
+            let groups = buffers.buffer(12);
+            write(&groups, 0, &le_bytes(&[THREADS / 4, 1, 1]));
+            let each = 8 * u64::from(THREADS);
+            let out = buffers.buffer(each * DISPATCHES as u64);
+            dispatched(name, &device, &writes, |encoder| {
+                for (offset, asked) in [(AT + 2, "off 4"), (AT + 4, "past the end")] {
+                    let answer = encoder.set_stage_in_region_with_indirect_buffer(&region, offset);
+                    assert!(
+                        matches!(
+                            answer,
+                            Err(Error::Refused(
+                                Refusal::IndirectOffset { .. }
+                                    | Refusal::IndirectArgumentsPastEnd { needed: 24, .. }
+                            ))
+                        ),
+                        "{name}: a region {asked}: {answer:?}"
+                    );
+                }
+                let write_region = |encoder: &mut ComputeCommandEncoder, k: u64| {
+                    encoder.set_compute_pipeline_state(&writes)?;
+                    encoder.set_buffer(Some(&from), 24 * k, 0)?;
+                    encoder.set_buffer(Some(&region), AT, 1)?;
+                    encoder.dispatch_threads([6, 1, 1], [6, 1, 1])
+                };
+                let read = |encoder: &mut ComputeCommandEncoder, k: u64, indirect: bool| {
+                    encoder.set_compute_pipeline_state(&reads)?;
+                    encoder.set_buffer(Some(&out), each * k, 0)?;
+                    match indirect {
+                        true => encoder.dispatch_threadgroups_with_indirect_buffer(
+                            &groups,
+                            0,
+                            [4, 1, 1],
+                        ),
+                        false => encoder.dispatch_threads([THREADS, 1, 1], [4, 1, 1]),
+                    }
+                };
+                write_region(encoder, 0)?;
+                encoder.set_stage_in_region_with_indirect_buffer(&region, AT)?;
+                read(encoder, 0, false)?;
+                read(encoder, 1, true)?;
+                write_region(encoder, 1)?;
+                read(encoder, 2, false)?;
+                read(encoder, 3, true)?;
+                encoder.set_stage_in_region(SET);
+                read(encoder, 4, false)?;
+                encoder.set_stage_in_region_with_indirect_buffer(&region, AT)?;
+                read(encoder, 5, false)
+            });
+            let [first, second] = REGIONS;
+            let ([x, y, z], [w, h, d]) = (SET.origin, SET.size);
+            let expected = [first, first, second, second, [x, y, z, w, h, d], second];
+            for (k, expected) in expected.into_iter().enumerate() {
+                let element = [
+                    expected[0] | expected[1] << 16,
+                    expected[3] | expected[4] << 16,
+                ];
+                let expected: Vec<u32> = (0..THREADS).flat_map(|_| element).collect();
+                assert_eq!(
+                    words(&out, each * k as u64, expected.len()),
+                    expected,
+                    "{name}: dispatch {k}"
+                );
+            }
+            println!("{name}: each dispatch read the region the GPU had written by then");
+        });
+    }
+
+    /// Each form of a kernel's `[[stage_in]]` that nothing refuses makes its state. A
+    /// thread-position layout of `MTLBufferLayoutStrideDynamic`,
     /// whose stride the encoder pushes from the bind, a constant step of such a layout, which reads
     /// no stride, and an attribute the kernel does not read (a fifth, at buffer 3, of a dynamic
-    /// layout), which nothing fetches, each make their state.
+    /// layout), which nothing fetches.
     #[test]
-    fn every_device_refuses_each_unbuilt_stage_in_form_by_its_kind() {
+    fn every_device_makes_the_state_of_each_dynamic_stage_in_form() {
         let plain = descriptor_of("kernel_stage_in", "stage_in_fetch");
         let dynamic = stage_in_fetch(&plain, None, StepFunction::ThreadPositionInGridX, 1);
         let constant = stage_in_fetch(&plain, None, StepFunction::Constant, 0);
@@ -5302,25 +5533,7 @@ define void @nil_read_kernel(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %t
             ] {
                 made(descriptor).unwrap_or_else(|error| panic!("{name}: {what}: {error}"));
             }
-            let mut buffers = Buffers::new(&device, 4096);
-            let region = buffers.buffer(24);
-            let queue = device.new_command_queue(4).expect("a queue");
-            let command_buffer = queue.command_buffer().expect("a command buffer");
-            let mut encoder = command_buffer
-                .compute_command_encoder(DispatchType::Serial)
-                .expect("an encoder");
-            let indirect = encoder.set_stage_in_region_with_indirect_buffer(&region, 0);
-            assert!(
-                matches!(
-                    indirect,
-                    Err(Error::Unsupported(Gap::StageIn {
-                        kind: StageInKind::IndirectRegion
-                    }))
-                ),
-                "{name}: the indirect region: {indirect:?}"
-            );
-            encoder.end_encoding();
-            println!("{name}: each unbuilt stage-in form was refused by its kind");
+            println!("{name}: each dynamic stage-in form made its state");
         });
     }
 

@@ -20,9 +20,12 @@ mod block;
 mod bound;
 mod buffer;
 mod cache;
+mod cache_thread;
 mod capture;
 mod coherence;
 mod command;
+mod command_dispatch;
+mod command_functions;
 mod command_records;
 mod command_states;
 mod complete;
@@ -39,6 +42,7 @@ mod driver_bugs;
 mod dynamic;
 mod either;
 mod encoded;
+mod encoded_dispatch;
 mod encoder;
 mod error;
 mod event;
@@ -78,6 +82,8 @@ mod reaching;
 mod readback;
 mod reaper;
 mod record;
+#[cfg(any(all(test, any(m2v_gpu, m2v_cpu_icd)), m2v_draws_checked))]
+mod recorded_calls;
 mod render;
 mod render_encoder;
 mod render_pass;
@@ -110,7 +116,9 @@ pub use blit::{BlitCommandEncoder, BlitOption, BufferLayout, TexturePlace};
 pub use block::Block;
 pub use buffer::{Buffer, ModifiedRange, MAX_BUFFER_LENGTH, WHOLE_COPY_IN};
 pub use command::{CommandBuffer, CommandBufferError, CommandBufferStatus, DeviceLoss};
-pub use command_records::{CommandRecord, CommandRecords, RecordedDraw};
+pub use command_records::{
+    CommandRecord, CommandRecords, DispatchRecord, RecordedDispatch, RecordedDraw,
+};
 pub use counters::{
     Counters, Gauges, IdleFrees, LenMakes, Metrics, OverCause, OverCopies, OverCopyKind,
     PlaneLayoutCause, SiteAllocations, SlowPipeline, Timed, VariantMake, VariantStart,
@@ -120,23 +128,23 @@ pub use d3d11::D3d11Plane;
 pub use depth_stencil::DepthStencilState;
 pub use device::{Device, DeviceOptions, RawDevice};
 pub use encoded::{CommandFactors, CommandPatches, IndirectRenderCommand};
+pub use encoded_dispatch::IndirectComputeCommand;
 pub use encoder::{ComputeCommandEncoder, Dispatch, DispatchType, Resource, ResourceUsage};
 pub use error::{
     AddedFunctionsCause, AttachmentReadCause, AttachmentUsageCause, BlockMoveRefused,
     BufferTextureClass, ChromaPairsGap, ChromaPairsRule, DrawInputCause, DrawKind, Error, Gap,
     IndirectCommandsKind, KernelInputKind, Limit, PartialThreadgroupsCause,
     PartialThreadgroupsSite, Refusal, RefusalBasis, RenderPassKind, RenderPipelineKind,
-    ReplayDiffers, ReplayGap, SamplePositionsKind, StageGap, StageInKind, StorageElementCase,
-    TextureBacking, TextureBytesCause, TextureContentsCause, TextureContentsDiffers,
-    TextureFormatCause, TextureViewKind, TwoPlaneGap, Unreplayable, WorkGroupLimit, YCbCrPlanesGap,
-    ZerosRefused,
+    ReplayDiffers, ReplayGap, SamplePositionsKind, StageGap, StorageElementCase, TextureBacking,
+    TextureBytesCause, TextureContentsCause, TextureContentsDiffers, TextureFormatCause,
+    TextureViewKind, TwoPlaneGap, Unreplayable, WorkGroupLimit, YCbCrPlanesGap, ZerosRefused,
 };
 pub use event::{Event, SharedEvent};
 pub use export::{Export, ExportHandle};
 pub use extension::{ConsumerFeature, DeviceExtension};
 pub use fault::{
-    BoundState, DeviceFault, FaultAddress, FaultPlace, FaultRange, GpuProgress, HeldPipeline,
-    LossMetBy, LossTiming, PipelineCreation, PipelinePart, RangeFreed, RangeKind,
+    BoundState, DeviceFault, FaultAddress, FaultPlace, FaultRange, GpuProgress, HeldKernel,
+    HeldPipeline, LossMetBy, LossTiming, PipelineCreation, PipelinePart, RangeFreed, RangeKind,
     RecentCommandBuffer, UnfinishedCommandBuffer,
 };
 pub use fence::Fence;

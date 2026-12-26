@@ -345,7 +345,7 @@ fn extended_unorm_read(
         true => Some(alpha_plane(cx, color, e)?),
         false => None,
     };
-    if e.pixel_format == crate::metal::PixelFormat::BGR10XRSRGB {
+    if crate::metal::format::ExtendedRange::srgb_codes(e.pixel_format) {
         cx.precision.insert(PrecisionNote::DevicePackConversion);
     }
     cx.precision.insert(PrecisionNote::ExtendedRangeFetch);

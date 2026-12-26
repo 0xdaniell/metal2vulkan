@@ -25,16 +25,32 @@
 //! nothing restarts, so a consumer draws commands of indexed strips through an index buffer it
 //! binds, their word not that of indexed draws: their builtins are then the draw's own.
 //!
+//! **Spilled slots of a function that reads no record.** A vertex function compiled under
+//! `LoweringInputs::indirect_range` alone is pushed each slot word its command binds, a token a
+//! word. The words its push window does not hold lie in its parameter block, which every command
+//! of an execution shares, so it reads those in its command's record too, found by the buffer's
+//! header (`PushField::CommandHeader`, [`spilled_slot_words`]).
+//!
 //! A direct draw is pushed a layout word of 0 and the address of a record of zeros: its slots and
 //! its builtins are its own.
+//!
+//! **A kernel** (`pipeline::IndirectDispatchLayout`) runs one command a dispatch, each pushed its
+//! own record's address at `PushField::IndirectRecords`. Its buffer slots are found as a draw's
+//! are, and the regions its builtins and its stage-in fetch read are the record's: the dispatch's
+//! words (`PushField::DispatchRegion`) and the address of the stage-in region's
+//! (`PushField::StageInRegionAddress`), which nothing pushes ([`regions`]).
 
 use crate::lower::emit::{CommandMemo, EmitCx};
-use crate::pipeline::sym::{PushField, SlotClass, Stage};
-use crate::pipeline::IndirectDrawLayout;
+use crate::pipeline::interface::{PushLoc, PushPlacement};
+use crate::pipeline::sym::{PushField, SlotClass, SlotRef, Stage};
+use crate::pipeline::{IndirectDispatchLayout, IndirectDrawLayout};
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{TypeId, Value as SValue};
 use crate::spirv::ir::{BinOp, ConvOp, IoDir, MemAccess, Type as SType};
+
+use crate::lower::access::region_value;
+use crate::lower::select::SelectCx;
 
 use super::fetch::load_raw_builtin;
 use super::{IoObject, Link, Place};
@@ -48,6 +64,9 @@ pub enum CommandIndex {
     Patch,
     /// A fragment function: the varying its vertex function stores, stage-IO object `object`.
     Varying { object: usize },
+    /// A kernel: none, as `PushField::IndirectRecords` is its own command's record. The regions it
+    /// reads there: its dispatch's, and its stage-in region.
+    Own { regions: [bool; 2] },
 }
 
 /// What a function compiled under `LoweringInputs::indirect_records` reads of its command (the
@@ -69,6 +88,49 @@ pub(super) const COMMAND_BUILTINS: [crate::spv::BuiltIn; 4] = [
     crate::spv::BuiltIn::BaseVertex,
     crate::spv::BuiltIn::BaseInstance,
 ];
+
+/// The regions a kernel reads of its record, in the order [`CommandIndex::Own`] says which.
+const REGIONS: [PushField; 2] = [PushField::DispatchRegion, PushField::StageInRegionAddress];
+
+/// Plan what a kernel compiled under `LoweringInputs::indirect_records` reads of its command's
+/// record: its place and layout, pushed, and there the regions it would be pushed. Called once
+/// every other field is planned, before the slots' forms are.
+pub(crate) fn plan_kernel(cx: &mut SelectCx<'_>) {
+    if !cx.inputs.indirect_records || cx.stage != Stage::Kernel {
+        return;
+    }
+    let regions = REGIONS.map(|region| cx.push.remove(&region));
+    cx.push.insert(PushField::IndirectRecords);
+    cx.push.insert(PushField::IndirectLayout);
+    cx.families.stage_io.record = Some(CommandRecord {
+        index: CommandIndex::Own { regions },
+        output: None,
+        base_instance: None,
+    });
+}
+
+/// The buffer slots of vertex placement `placement` whose words lie in the parameter block.
+fn spilled_slots(placement: &PushPlacement) -> impl Iterator<Item = SlotRef> + '_ {
+    (placement.fields.iter()).filter_map(|placed| match (placed.field, placed.loc) {
+        (PushField::SlotGuestBase(slot), PushLoc::ArgumentTable { .. })
+            if slot.class == SlotClass::Buffer =>
+        {
+            Some(slot)
+        }
+        _ => None,
+    })
+}
+
+/// Plan where a vertex function made for indirect command buffers that reads no record finds the
+/// words of its slots past its push window, `placement` its fields' places (the module docs):
+/// whether it takes the field, and its fields are to be placed again.
+pub(crate) fn plan_spilled_slots(cx: &mut SelectCx<'_>, placement: &PushPlacement) -> bool {
+    let of_commands =
+        cx.stage == Stage::Vertex && cx.inputs.indirect_range && !cx.inputs.indirect_records;
+    of_commands
+        && spilled_slots(placement).next().is_some()
+        && cx.push.insert(PushField::CommandHeader)
+}
 
 /// The access of a record's words: every field is a multiple of 4.
 fn words() -> MemAccess {
@@ -109,14 +171,144 @@ pub(super) fn command(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BRes
                 let p = fb.module().global_value(g)?;
                 fb.load(p, MemAccess::default())
             }
+            CommandIndex::Own { .. } => Err(cx.fail("a kernel's command read by its index")),
         }
     })
+}
+
+/// The command the draw of a vertex function compiled under `LoweringInputs::indirect_range` is, a
+/// `u32`: the one whose record it reads ([`command`]), or the one it is pushed.
+pub(super) fn executed(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
+    if cx.plan.families.stage_io.record.is_some() {
+        return command(cx, fb);
+    }
+    let sequence = cx.push_field(fb, PushField::IndirectSequence)?;
+    let base = cx.push_field(fb, PushField::IndirectBase)?;
+    fb.binary(BinOp::IAdd, sequence, base)
+}
+
+/// The vertex slots the header at the pushed address `header` counts, a `u32`, and the header's
+/// address moved by the command's place among the commands, a `u64`: the command's record lies
+/// `IndirectDrawLayout::HEADER_BYTES` past it. A header of zeros counts none and moves nothing.
+fn past_header(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    header: PushField,
+) -> BResult<(SValue, SValue)> {
+    let header = cx.push_field(fb, header)?;
+    let command = executed(cx, fb)?;
+    let u32_ = fb.uint_ty(32)?;
+    let u64_ = fb.uint_ty(64)?;
+    let word = |fb: &mut FunctionBuilder<'_>, at: u32| {
+        let at = fb.u64_value(u64::from(at))?;
+        let place = fb.binary(BinOp::IAdd, header, at)?;
+        let place = fb.device_place_read_only(place, u32_)?;
+        fb.load(place, words())
+    };
+    let count = word(fb, IndirectDrawLayout::VERTEX_SLOTS_AT)?;
+    let bytes = word(fb, IndirectDrawLayout::STRIDE_AT)?;
+    let command = fb.convert(ConvOp::UConvert, command, u64_)?;
+    let bytes = fb.convert(ConvOp::UConvert, bytes, u64_)?;
+    let past = fb.binary(BinOp::IMul, command, bytes)?;
+    let moved = fb.binary(BinOp::IAdd, header, past)?;
+    Ok((count, moved))
+}
+
+/// Makes the word of each spilled slot of a vertex function that reads no record the one its
+/// command's record holds, where the command binds the slot itself (the module docs): one select by
+/// the header's count, over a load inside the record or the header either way. A command past the
+/// execution range is still one of the buffer's.
+fn spilled_slot_words(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
+    let plan = cx.plan;
+    if !(plan.push.fields.iter()).any(|placed| placed.field == PushField::CommandHeader) {
+        return Ok(());
+    }
+    let (count, record) = past_header(cx, fb, PushField::CommandHeader)?;
+    for slot in spilled_slots(&plan.push) {
+        let index = fb.u32_value(slot.index)?;
+        let own = fb.binary(BinOp::ULessThan, index, count)?;
+        let at = IndirectDrawLayout::HEADER_BYTES + IndirectDrawLayout::SLOT_BYTES * slot.index;
+        let at = fb.u64_value(u64::from(at))?;
+        let zero = fb.u64_value(0)?;
+        let at = fb.select(own, at, zero)?;
+        slot_word(cx, fb, (slot, own), (record, at))?;
+    }
+    Ok(())
+}
+
+/// Makes buffer slot `slot`'s word the one `at` bytes past `record` where `own`, its own pushed
+/// one otherwise.
+fn slot_word(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    (slot, own): (SlotRef, SValue),
+    (record, at): (SValue, SValue),
+) -> BResult<()> {
+    let place = fb.binary(BinOp::IAdd, record, at)?;
+    let u32_ = fb.uint_ty(32)?;
+    let pair = fb.module().ty(SType::Vector { elem: u32_, len: 2 })?;
+    let place = fb.device_place_read_only(place, pair)?;
+    let held = fb.load(place, words())?;
+    let field = PushField::SlotGuestBase(slot);
+    let pushed = cx.push_field(fb, field)?;
+    let word = fb.select(own, held, pushed)?;
+    cx.replace_push_field(fb, field, word);
+    Ok(())
+}
+
+/// Makes the stride of each buffer of `LoweringInputs::command_strides` the one the command's
+/// record holds, where the command binds the buffer itself, before anything fetches an attribute
+/// and past the test of the execution range: a command in it is the buffer's.
+///
+/// The header at `PushField::CommandStrides` counts the vertex slots and the bytes of a command: a
+/// slot past the count, every slot under a direct draw's header of zeros, has the pushed stride.
+pub(super) fn strides(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
+    let plan = cx.plan;
+    let dynamic = &plan.families.stage_io.command_strides;
+    if dynamic.is_empty() {
+        return Ok(());
+    }
+    let (count, record) = past_header(cx, fb, PushField::CommandStrides)?;
+    let u32_ = fb.uint_ty(32)?;
+    let u64_ = fb.uint_ty(64)?;
+    // The first stride's offset from the header's address, past the header and the vertex slots.
+    let slot_bytes = fb.u32_value(IndirectDrawLayout::SLOT_BYTES)?;
+    let first = fb.binary(BinOp::IMul, count, slot_bytes)?;
+    let first_command = fb.u32_value(IndirectDrawLayout::HEADER_BYTES)?;
+    let first = fb.binary(BinOp::IAdd, first, first_command)?;
+    for placed in &plan.push.fields {
+        let field = placed.field;
+        let PushField::VertexBufferStride(slot) = field else {
+            continue;
+        };
+        if !dynamic.contains(&slot) {
+            continue;
+        }
+        let index = fb.u32_value(slot)?;
+        let own = fb.binary(BinOp::ULessThan, index, count)?;
+        let at = fb.u32_value(4 * slot)?;
+        let at = fb.binary(BinOp::IAdd, first, at)?;
+        let zero = fb.u32_value(0)?;
+        let at = fb.select(own, at, zero)?;
+        let at = fb.convert(ConvOp::UConvert, at, u64_)?;
+        let place = fb.binary(BinOp::IAdd, record, at)?;
+        let place = fb.device_place_read_only(place, u32_)?;
+        let held = fb.load(place, words())?;
+        let pushed = cx.push_field(fb, field)?;
+        let stride = fb.select(own, held, pushed)?;
+        cx.replace_push_field(fb, field, stride);
+    }
+    Ok(())
 }
 
 /// The device address of the command's record, a `u64`, made once in the function's first block.
 fn address(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
     cx.command_value(fb, CommandMemo::Address, |cx, fb| {
         let records = cx.push_field(fb, PushField::IndirectRecords)?;
+        let record = cx.plan.families.stage_io.record;
+        if record.is_some_and(|record| matches!(record.index, CommandIndex::Own { .. })) {
+            return Ok(records);
+        }
         let layout = cx.push_field(fb, PushField::IndirectLayout)?;
         let command = command(cx, fb)?;
         record_address(fb, records, layout, command)
@@ -171,7 +363,7 @@ pub(crate) fn load_past_slots(
 /// (the module docs), in the function's first block once the push fields are loaded there.
 pub(crate) fn slot_words(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
     if cx.plan.families.stage_io.record.is_none() {
-        return Ok(());
+        return spilled_slot_words(cx, fb);
     }
     let plan = cx.plan;
     let slots = (plan.push.fields.iter()).filter_map(|placed| match placed.field {
@@ -190,7 +382,7 @@ pub(crate) fn slot_words(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> B
             None => {
                 let zero = fb.u32_value(0)?;
                 let made = match slot.stage {
-                    Stage::Vertex => (field(fb, layout, bits, bits)?, zero),
+                    Stage::Vertex | Stage::Kernel => (field(fb, layout, bits, bits)?, zero),
                     _ => {
                         let count = field(fb, layout, 2 * bits, bits)?;
                         let all = field(fb, layout, 0, bits)?;
@@ -209,15 +401,57 @@ pub(crate) fn slot_words(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> B
         let at = fb.select(own, at, zero)?;
         let u64_ = fb.uint_ty(64)?;
         let at = fb.convert(ConvOp::UConvert, at, u64_)?;
-        let place = fb.binary(BinOp::IAdd, record, at)?;
+        slot_word(cx, fb, (slot, own), (record, at))?;
+    }
+    Ok(())
+}
+
+/// Makes each region a kernel's builtins and its stage-in fetch read the one its command's record
+/// holds (the module docs), in the function's first block once the push fields are loaded there:
+/// the dispatch's by its words, the stage-in one by its address in the record.
+pub(crate) fn regions(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
+    let Some(CommandRecord {
+        index: CommandIndex::Own { regions },
+        ..
+    }) = cx.plan.families.stage_io.record
+    else {
+        return Ok(());
+    };
+    for (region, _) in REGIONS.into_iter().zip(regions).filter(|(_, read)| *read) {
+        let record = address(cx, fb)?;
+        let layout = cx.push_field(fb, PushField::IndirectLayout)?;
+        let past = match region {
+            PushField::StageInRegionAddress => fb.u64_value(u64::from(
+                IndirectDispatchLayout::STAGE_IN_REGION_PAST_SLOTS,
+            ))?,
+            _ => {
+                let tiles = field(fb, layout, IndirectDispatchLayout::TILES_BIT, 1)?;
+                let zero = fb.u32_value(0)?;
+                let tiles = fb.binary(BinOp::INotEqual, tiles, zero)?;
+                let of_tiles = IndirectDispatchLayout::TILE_REGION_PAST_SLOTS;
+                let of_tiles = fb.u64_value(u64::from(of_tiles))?;
+                let of_groups = IndirectDispatchLayout::REGION_PAST_SLOTS;
+                let of_groups = fb.u64_value(u64::from(of_groups))?;
+                fb.select(tiles, of_tiles, of_groups)?
+            }
+        };
+        let slots = slot_bytes(fb, layout)?;
+        let place = fb.binary(BinOp::IAdd, record, slots)?;
+        let place = fb.binary(BinOp::IAdd, place, past)?;
+        if region == PushField::StageInRegionAddress {
+            cx.replace_push_field(fb, region, place);
+            continue;
+        }
         let u32_ = fb.uint_ty(32)?;
-        let pair = fb.module().ty(SType::Vector { elem: u32_, len: 2 })?;
-        let place = fb.device_place_read_only(place, pair)?;
-        let held = fb.load(place, words())?;
-        let field = PushField::SlotGuestBase(slot);
-        let pushed = cx.push_field(fb, field)?;
-        let word = fb.select(own, held, pushed)?;
-        cx.replace_push_field(fb, field, word);
+        let uvec4 = fb.module().ty(SType::Vector { elem: u32_, len: 4 })?;
+        let first = fb.device_place_read_only(place, uvec4)?;
+        let first = fb.load(first, words())?;
+        let half = fb.u64_value(16)?;
+        let second = fb.binary(BinOp::IAdd, place, half)?;
+        let second = fb.device_place_read_only(second, uvec4)?;
+        let second = fb.load(second, words())?;
+        let value = region_value(fb, [first, second])?;
+        cx.replace_push_field(fb, region, value);
     }
     Ok(())
 }

@@ -108,6 +108,7 @@ pub mod render_descriptors;
 pub mod repeat;
 pub mod replay;
 pub mod report;
+pub mod residency;
 pub mod resource_probes;
 pub mod rt_side;
 pub mod run;
@@ -142,6 +143,12 @@ mod metal_surface;
 #[cfg(target_os = "macos")]
 pub mod metal_work;
 
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+mod cut_work;
+#[cfg(all(test, target_os = "linux", any(m2v_gpu, m2v_cpu_icd)))]
+mod moved_blocks;
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+mod second_process;
 #[cfg(test)]
 mod tests;
 

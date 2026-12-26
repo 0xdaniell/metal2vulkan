@@ -450,10 +450,13 @@ pub enum PushField {
     /// over the records, each draw a command, the first [`PushField::IndirectBase`]. For a direct
     /// draw, the address of 64 bytes of zeros (`IndirectDrawLayout::new(0, 0)`'s record), or for a
     /// direct draw of patches such a record that holds its factors' and indices' addresses. A
-    /// multiple of 8. Placed beside the addresses, so the vertex window always holds it.
+    /// multiple of 8. Placed beside the addresses, so the vertex window always holds it. For a
+    /// kernel, whose every dispatch of an execution is one command, the address of that command's
+    /// own record (`IndirectDispatchLayout`).
     IndirectRecords,
     /// How the records at [`PushField::IndirectRecords`] lie and which of their fields the draw
-    /// takes (`u32`, `IndirectDrawLayout::push_word`), 0 for a direct draw. Placed beside them.
+    /// takes (`u32`, `IndirectDrawLayout::push_word`, a kernel's
+    /// `IndirectDispatchLayout::push_word`), 0 for a direct draw. Placed beside them.
     IndirectLayout,
     /// Region base and grid of a multi-region dispatch (`lower::dispatch`'s module docs). Under
     /// the identity domains every dispatch the host knows is a region: its first threadgroup in
@@ -510,11 +513,13 @@ pub enum PushField {
     SlotGuestBase(SlotRef),
     /// Stride of a pulled vertex buffer layout.
     VertexBufferStride(u32),
-    /// The compute encoder's stage-in region (`setStageInRegion:`): its origin `xyz` and its size
-    /// `xyz`, one `uvec4` each (`w` 0). A `[[stage_in]]` attribute stepping by thread position
-    /// clamps its element to the region and adds the region's origin, and `[[grid_origin]]` and
-    /// `[[grid_size]]` read it.
-    StageInRegion,
+    /// The address (`u64`, a multiple of 4) of the compute encoder's stage-in region, six `u32`s
+    /// in the layout of Metal's `MTLStageInRegionIndirectArguments`: its origin `xyz`, then its size
+    /// `xyz`. The consumer's copy of the region `setStageInRegion:` gave, or the bytes of the buffer
+    /// `setStageInRegionWithIndirectBuffer:indirectBufferOffset:` named. A `[[stage_in]]` attribute
+    /// stepping by thread position clamps its element to the region and adds the region's origin,
+    /// and `[[grid_origin]]` and `[[grid_size]]` read it.
+    StageInRegionAddress,
     /// The tessellation factor buffer's `instanceStride` (`u32`), a field of a tessellation
     /// pipeline's synthesized control stage.
     TessellationFactorInstanceStride,
@@ -648,6 +653,22 @@ pub enum PushField {
     /// (`lower::texture::push_sizes`). Late in the order, so of a function that spills anyway they
     /// are among the first in the block.
     TextureSize(SlotRef),
+    /// Device address (`u64`) of the indirect command buffer whose commands an execution draws
+    /// (its `gpuResourceID`, its records' header), whose vertex buffers' attribute strides a vertex
+    /// function compiled with `LoweringInputs::command_strides` reads in its command's record
+    /// (`IndirectDrawLayout::vertex_stride`) in place of `PushField::VertexBufferStride`, for each
+    /// slot the header counts. For a direct draw, and for commands that inherit the encoder's
+    /// buffers, the address of a header of zeros, which counts none.
+    CommandStrides,
+    /// Device address (`u64`) of the header of the indirect command buffer whose commands an
+    /// execution draws (its `gpuResourceID`), past which its commands lie. A vertex function
+    /// compiled under `LoweringInputs::indirect_range` without `LoweringInputs::indirect_records`
+    /// has it only where words of its buffer slots spill into its parameter block, which an
+    /// execution's commands share: it reads the word of each spilled slot the header counts in its
+    /// command's record (`IndirectDrawLayout::vertex_slot`) in place of the slot's own
+    /// [`PushField::SlotGuestBase`]. For a direct draw, and for commands that inherit the encoder's
+    /// buffers, the address of a header of zeros, which counts none.
+    CommandHeader,
     // The check's fields come last in the order: what every access reads is placed ahead of what
     // only a checked access reads, so where a function's fields spill into its parameter block
     // they are the first to go.

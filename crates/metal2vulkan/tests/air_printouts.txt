@@ -170,6 +170,7 @@ exf2_skip_one.ll 0cfa8619752c05b6
 exf_fetch_blend.ll 453b2375c2385a0b
 exf_fetch_count.ll 0b2c4e59e374fa4b
 exf_fetch_three.ll fa646ee4321e9d7c
+exported_unread_caller.ll 10036c246f8579f6
 fan_clip_distances.ll d877d06099e67eb8
 fbl_fetch_blend16.ll 4c618ea401bd7e2b
 fbl_fetch_blend16_narrow.ll 2a623bca807d8c16
@@ -221,6 +222,7 @@ fragment_discard_hoist.ll 1a08cda8bddf2d10
 fragment_discard_msl22.ll 933955d91af89a28
 fragment_discarded_effects.ll 0c67e7b3321e3fa7
 fragment_fetch.ll 33972a3611b51bc7
+fragment_field_writes.ll 0e4ffbdf57e9ced6
 fragment_float_atomics.ll 5ed3603c6a751ba0
 fragment_half_derivatives.ll 55960936c394b504
 fragment_imageblock_views.ll 32660d5a120671e1
@@ -276,6 +278,7 @@ icb_copy_encode.ll 2e17c3d396626e61
 icb_depth_indexed_encode.ll 708fa18a218fccb4
 icb_encoder_tail.ll 70ec370ce2a5afa5
 icb_encodes_read_buffers.ll b5d1fbac1b36edea
+icb_every_slot.ll e9d52b7221eb7150
 icb_imageblock_encode.ll 98b8f4fed15593d7
 icb_imageblock_template.ll f505de3dd9c3d627
 icb_indexed_extras.ll 0445fdead0e75784
@@ -308,6 +311,7 @@ icb_replay_grid_template.ll e6dff115c12c6865
 icb_replay_template.ll bb19d39edca9443d
 icb_reset_encode.ll 6470400de5c8b5a3
 icb_routed_writes.ll 0308e21f1da27edc
+icb_sized_dispatches.ll 8822a55785d010e3
 icb_stage_in_encode.ll b28c8ed4a69fa41a
 icb_stage_in_template.ll a2d698a130f24ec2
 icb_vertex_encode_indexed.ll c74c5aff1382f61a
@@ -318,6 +322,7 @@ int24_products.ll 8b5419aec20b8872
 integer_channel_writes.ll 93f12a5aac66b95e
 integer_words.ll 062fa7c04bc721b2
 interleave_bits.ll 75a0cd64e800f650
+interpolant_chosen.ll cebcbc7700ec3d3e
 interpolant_run_time_offsets.ll 1138018dcf8fdfea
 intersection_table_entries.ll 3a72a53769da400c
 ipo_primitive_order.ll 462b7b4b101fc268
@@ -391,12 +396,14 @@ mesh_layers.ll 0a067703f40f835c
 mesh_lines.ll a9fdf18c6298368e
 mesh_narrower_inputs.ll 2f30357370b2e9e2
 mesh_object_grid.ll 8cb737581520b8d5
+mesh_object_lengths.ll 149844d82f8f7566
 mesh_object_memory.ll 9cc6455aba1a1a7b
 mesh_order.ll c266ac4d8fbbe320
 mesh_outputs.ll 06c06c3095c67e12
 mesh_partial_barrier.ll 1387e528e1971196
 mesh_pipeline_limits.ll 95887f501dc23aa7
 mesh_point_sizes.ll 760648839a7bfdb7
+mesh_primitive_interpolant.ll 626e4b223c8e59b4
 mesh_provoking.ll 40c90944f9dbfc24
 mesh_resources.ll 03f8d29c3260c59f
 mesh_simd.ll 105b20cd6913d3a7
@@ -461,6 +468,7 @@ ob3_stage_input.ll bd996ad528a634da
 ob3_texture_array.ll e6726241c578db9d
 ob3_vertex_input.ll 48686240377a38b2
 offset_samples.ll ecc68613194c3d2a
+once_set_bindings.ll c65aaa807e9d6ff8
 oor_texture_reads.ll 579881ef6c84eb3d
 opengl_restart.ll 43558d4a1469aa41
 overlapping_slots.ll ef9a6f93a12e7738
@@ -493,6 +501,7 @@ px_samplers.ll 979207483623cfac
 quad_helpers.ll 8eab121de53f9942
 quad_shuffle.ll 3bfdfb99f07bfb19
 rate_map_integer.ll 042257f7641196b8
+ray_intersections.ll d5d50cee6975a5fa
 rch_guarded_effects.ll d5187303c09e3bce
 rch_helper_branch.ll adf825ea4cca0a5c
 rch_helper_select.ll ba6f217c8c2870fd
@@ -503,6 +512,7 @@ rch_vertex_math.ll 379d991120521e7a
 rdw_tile_kept.ll acf7523cc17a165f
 reconverge_sample.ll 6cc51a11b6fc88dd
 reconverge_select.ll dd07c1051a5b33ed
+reflected_types.ll 23c927832f7d8c23
 resident_draws.ll 8505185a1ade8600
 returned_plain_members.ll db75b050125d54d9
 rfb_viewports.ll 9aa48c95758d2740
@@ -547,7 +557,7 @@ rvc_simd_vertex_fill.ll 16c50e367ecc1a7d
 sample_count_metal20.ll ba8b29bd48b1f5a9
 sample_fill.ll 20e26693f63f7776
 sample_interpolants.ll 6a35ad4c12fd37cd
-sample_position_reads.ll 39d47a84b3f6ea8d
+sample_position_reads.ll 2aa2af92f328bb35
 sample_rate.ll 13154c746d3092af
 sampler_table.ll ed5cff76da4922a4
 sampling.ll c01eaf95300b1c3e

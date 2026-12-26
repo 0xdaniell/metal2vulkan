@@ -26,6 +26,20 @@
 //! | [`SURFACE_ORDER`] | private: once `commitAndWaitUntilSubmitted` of a queue's command buffer returned, another queue's command buffer reads through another texture of the same surface what the first one wrote |
 //! | [`DESCRIPTORS`] | function constants set, reset and set again, by what a kernel tells of them; a stage-in descriptor's attribute, layout and index fields, and a pipeline's buffer, as made, set by a whole object, with that object changed after, set to nil and reset; and the data type each type of a reflection answers |
 //! | [`NAMES`] | the device and the label of a fence and of a depth-stencil state, as made and named; and `programmableSamplePositionsSupported` |
+//! | [`SURFACE_CELLS`] | which textures an Apple GPU makes over a surface and which it answers nil: compressed formats, two-plane formats of an odd side read, drawn into and written, over a surface of one plane and either plane of two; the shapes that end a process are left out |
+//! | [`PLACES`] | `bufferOffset`, `bufferBytesPerRow`, `iosurfacePlane`, `buffer` and `rootResource` of a texture over a buffer, one over a surface's second plane, one of its own memory, and a view of each; private: `numFaces`, and `isCompressed` of the two over memory of another object |
+//! | [`DESCRIBED`] | `commandBufferWithDescriptor:`: what a descriptor answers as made, and what a buffer answers of its `retainedReferences` and `errorOptions`, whatever the descriptor is set to later; and `blitCommandEncoderWithDescriptor:`, by the words it copies |
+//! | [`BY_HANDLER`] | `newLibraryWithSource:options:completionHandler:` and `newLibraryWithStitchedDescriptor:completionHandler:` call their handler once, with a library or an error; a source that compiles with a warning gives no error |
+//! | [`LIBRARY_PLACES`] | `newLibraryWithFile:error:` and `newDefaultLibraryWithBundle:error:`, of a file and a bundle that are there and that are not; and `newArgumentEncoderWithBufferBinding:`, which encodes as the function's own encoder does |
+//! | [`DRAWABLES`] | a `CAMetalLayer` in no window: its drawables' textures, numbers and texels, presented by each of three calls of a command buffer and by the drawable itself; and three held at once, of another size |
+//! | [`ALIASED`] | private: which resources of one heap, of another and of none answer `doesAliasResource:`, a view and a texture over a buffer's bytes among them, the forms over a list, and `isAliasable` before and after `makeAliasable`; and `isPurgeable` through each state |
+//! | [`SWITCHES`] | private: `setExecutionEnabled:` and `setSkipRender:` of a queue, by what each of five command buffers wrote, counted, copied and signalled. With execution off, a buffer committed meanwhile completes, runs nothing and signals nothing, whenever it was made; with rendering skipped, one made meanwhile completes and signals, and none of its passes run, its blits and its kernel's among them, whenever it is committed |
+//! | [`HELD`] | private: a buffer of `commitAndHold` waits for the queue's next commit; `encodeWaitForEvent:value:timeout:` of values that are reached; an event's `enableBarrier`; and `newSharedEventWithMachPort:` of a shared event's `eventPort`, which is the same event through another object, by the host, a signal and a wait |
+//! | [`VIEW_INDEX`] | private: a texture's views made with `resourceIndex:` 0 are those of the public forms |
+//! | [`RATE_RESET`] | private: a rate map's `minFactor` is its descriptor's; `resetUsingDescriptor:` gives it another screen and other rates, and leaves its label and its least factor |
+//! | [`FUNCTION_SAYS`] | private: `renderTargetArrayIndexType`, `returnType`, which only a stitchable function names, `bitCodeHash` and `reflectionWithOptions:` of a function of each kind |
+//! | [`STORED_POSITIONS`] | samples at the program's positions, stored with `setColorStoreActionOptions:atIndex:` and without, and resolved by a later pass |
+//! | [`TWO_PLANES`] | which textures of a two-plane format an Apple GPU makes in memory of its own, of the device and of a private heap: those of the extended-range formats and no Y'CbCr one, nor of the unspecialized format |
 //!
 //! A residency set's label is not told: Metal's documentation gives it the descriptor's, and an
 //! Apple GPU's set answers nil. The order of `allAllocations` is each run's own.
@@ -57,6 +71,20 @@ pub const ARCHITECTURE: &str = "private-target-architecture";
 pub const SURFACE_ORDER: &str = "private-surface-of-two-queues";
 pub const DESCRIPTORS: &str = "descriptors-set-by-object-and-reset";
 pub const NAMES: &str = "fence-and-depth-state-names";
+pub const SURFACE_CELLS: &str = "textures-an-apple-gpu-makes-over-a-surface";
+pub const PLACES: &str = "what-a-texture-says-of-its-memory";
+pub const DESCRIBED: &str = "command-buffers-of-a-descriptor";
+pub const BY_HANDLER: &str = "libraries-made-with-a-handler";
+pub const LIBRARY_PLACES: &str = "libraries-of-a-file-and-a-bundle";
+pub const DRAWABLES: &str = "drawables-of-a-layer-in-no-window";
+pub const ALIASED: &str = "private-aliasing-of-heap-resources";
+pub const SWITCHES: &str = "private-queue-that-runs-nothing";
+pub const HELD: &str = "private-held-commits-and-event-waits";
+pub const VIEW_INDEX: &str = "private-view-at-a-resource-index";
+pub const RATE_RESET: &str = "private-rate-map-set-again";
+pub const FUNCTION_SAYS: &str = "private-answers-of-a-function";
+pub const STORED_POSITIONS: &str = "samples-stored-with-their-positions";
+pub const TWO_PLANES: &str = "two-plane-textures-an-apple-gpu-makes";
 
 /// The site every case's node sits at.
 const AT: &str = "call";
@@ -68,7 +96,7 @@ pub struct ConsumersCalls {
 }
 
 /// The family.
-pub fn all() -> [ConsumersCalls; 22] {
+pub fn all() -> [ConsumersCalls; 36] {
     [
         (FAMILIES, ConsumersCall::FamiliesAndLimits),
         (RESIDENCY, ConsumersCall::ResidencySet),
@@ -92,6 +120,20 @@ pub fn all() -> [ConsumersCalls; 22] {
         (SURFACE_ORDER, ConsumersCall::SurfaceOfTwoQueues),
         (DESCRIPTORS, ConsumersCall::DescriptorObjects),
         (NAMES, ConsumersCall::ObjectNames),
+        (SURFACE_CELLS, ConsumersCall::SurfaceCells),
+        (PLACES, ConsumersCall::TexturePlaces),
+        (DESCRIBED, ConsumersCall::DescribedCommandBuffers),
+        (BY_HANDLER, ConsumersCall::LibrariesByHandler),
+        (LIBRARY_PLACES, ConsumersCall::LibraryPlaces),
+        (DRAWABLES, ConsumersCall::LayerDrawables),
+        (ALIASED, ConsumersCall::AliasedResources),
+        (SWITCHES, ConsumersCall::QueueSwitches),
+        (HELD, ConsumersCall::HeldAndTimed),
+        (VIEW_INDEX, ConsumersCall::ViewAtAnIndex),
+        (RATE_RESET, ConsumersCall::RateMapReset),
+        (FUNCTION_SAYS, ConsumersCall::FunctionAnswers),
+        (STORED_POSITIONS, ConsumersCall::StoredPositions),
+        (TWO_PLANES, ConsumersCall::TwoPlaneTextures),
     ]
     .map(|(name, call)| ConsumersCalls { name, call })
 }

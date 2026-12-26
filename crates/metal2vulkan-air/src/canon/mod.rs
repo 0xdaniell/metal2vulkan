@@ -103,7 +103,11 @@
 //!    from a `constant T&` parameter's object, at an offset fixed at translation time, is made in
 //!    the entry block where nothing on any path before it may write device memory and no other
 //!    root shares the parameter's pointer, marked speculative, as a speculated arm's load is
-//!    (`const_hoist`). **Program-scope bindings**: each load of the pointer or handle the
+//!    (`const_hoist`). **Interpolants chosen at run time**: in a fragment function, an
+//!    interpolation function whose interpolant is a `select` or a PHI of the entry's, or loaded from
+//!    thread memory that holds them, reads each it may be, and a `select` over which it is takes the
+//!    answer (`interpolant_choice`).
+//!    **Program-scope bindings**: each load of the pointer or handle the
 //!    global of a bound buffer, texture, sampler or threadgroup memory holds becomes a read of the
 //!    entry's parameter of that argument, its own or one appended (`global_binding`). **Global built-in
 //!    variables**: each `air.get_*` read of a program-scope built-in becomes a read of a built-in
@@ -135,6 +139,7 @@ mod devirt_tests;
 pub mod discard_sink;
 #[cfg(test)]
 mod discard_sink_tests;
+mod draft;
 #[cfg(test)]
 mod dynamic_tests;
 mod erase;
@@ -149,6 +154,7 @@ mod group_copy;
 mod inline;
 mod inline_sampler;
 mod interface;
+mod interpolant_choice;
 mod legacy_matrix;
 mod link;
 #[cfg(test)]
@@ -156,10 +162,12 @@ mod link_tests;
 mod live;
 mod matmul2d;
 mod members;
+mod merge;
 pub mod opencl;
 mod opencl_1d;
 mod opencl_math;
 mod out;
+mod packed_numbers;
 mod pieces;
 pub mod plain;
 mod promote;
@@ -190,7 +198,7 @@ mod wide_switch;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::abi::{AbiInt, Access, AirAbi, BufferArg, CompileOptions, EntryPoint};
+use crate::abi::{AbiHandle, AbiInt, Access, AirAbi, BufferArg, CompileOptions, EntryPoint};
 use crate::abi::{LanguageVersion, ParamBinding, ParamRole, PatchInput, SamplerState, Stage};
 use crate::abi::{StaticSampler, StructInfo};
 use crate::budget::Meter;
@@ -593,9 +601,10 @@ pub fn specialize_dynamic(
     if let Some(calls) = calls {
         calls.release(m);
     }
-    // A kernel whose inlined body would be too large keeps its large functions with many callers as
-    // one body each.
+    // A kernel whose inlined body would be too large has the calls of its large functions merged,
+    // or, where that is not enough, keeps those with many callers as one body each.
     if recursion.is_none() && matches!(ep.stage, Stage::Kernel { .. }) {
+        scoped(m, |m, held| merge::merge(&mut parts, &stubs, func, m, held))?;
         recursion = scoped(m, |m, held| {
             let shared = share::choose(&parts.funcs, &parts.types, func, m, held)?;
             shared
@@ -685,6 +694,11 @@ pub fn specialize_dynamic(
     let (body, opencl_math) = match families.opencl_math {
         true => opencl_math::expand(body, &mut parts, ep.func, m)?,
         false => (body, false),
+    };
+    // MSL 4.1's packed numbers are integer arithmetic on their lanes.
+    let body = match families.packed_numbers {
+        true => packed_numbers::expand(body, &mut parts, ep.func, m)?,
+        false => body,
     };
     // OpenCL mode: a 1D image's operations are the 2D texture's that Apple's OpenCL binds for it,
     // but those of an image a 1D texture is bound for.
@@ -829,6 +843,17 @@ pub fn specialize_dynamic(
     } else {
         body
     };
+    // An interpolant chosen at run time: each interpolation function of it reads every one it may
+    // be, and the choice picks among their answers.
+    let body = if matches!(ep.stage, Stage::Fragment { .. }) {
+        let interpolants: Vec<u32> = (ep.params.iter())
+            .filter(|p| p.role.handle() == Some(AbiHandle::Interpolant))
+            .map(|p| p.param)
+            .collect();
+        interpolant_choice::expand(body, &mut parts, (&params, &interpolants), m)?
+    } else {
+        body
+    };
     // A simdgroup reduction before a discard that Metal's compiler moves past it is placed after
     // the discard, where the fragment lowering gives Metal's lanes.
     let body = if matches!(ep.stage, Stage::Fragment { .. }) {
@@ -925,6 +950,14 @@ pub fn specialize_dynamic(
     global_binding::left(&ep.name, &abi.global_bindings, |g| {
         pruned.gmap.get(g.index()).copied().flatten().is_some()
     })?;
+    // A constant that takes its value from outside the module, which nothing here gives.
+    if let Some(e) = external(abi, |g| {
+        pruned.gmap.get(g.index()).copied().flatten().is_some()
+    }) {
+        return Err(e
+            .at(Location::metadata(Some(name.clone()), None, Some(EXTERNAL)))
+            .into());
+    }
     ep.func = pruned.func;
     remap_control_points(&mut ep, &pruned.fmap);
     // The module's constexpr samplers and those of the linked functions it imported.
@@ -1650,6 +1683,21 @@ fn post_check(
         }
     }
     Ok(())
+}
+
+/// The metadata list of the constants that take their values from outside a module, for error
+/// locations.
+const EXTERNAL: &str = "air.external_initializations";
+
+/// The refusal of a function of the module `abi` describes that `reaches` one of its constants
+/// that take their values from outside it, naming the first.
+fn external(abi: &AirAbi, reaches: impl Fn(GlobalId) -> bool) -> Option<Unsupported> {
+    let read = abi
+        .external_initializations
+        .iter()
+        .find(|e| reaches(e.global))?;
+    let refusal = Unsupported::not_implemented(Feature::ExternalInitialization);
+    Some(refusal.naming(read.name.clone()))
 }
 
 /// Refuse the first use in `body` of a variable import that is still a declaration: no dynamic

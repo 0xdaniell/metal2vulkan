@@ -33,9 +33,9 @@ use crate::metal;
 use crate::metal::format::{ExtendedRange, WordAttachment, WordField};
 use crate::metal::{CompareFunction, TextureWriteRoundingMode};
 use crate::pipeline::artifact::{
-    ComputePipeline, ComputePipelineMetalInfo, ModuleStats, PrecisionNote, RenderPipeline,
-    RuntimeDependency, SpecConstant, SpecializationLayout, StageModule, StrategyCensus,
-    StrategyUse,
+    ComputePipeline, ComputePipelineMetalInfo, KernelBuffers, ModuleStats, PrecisionNote,
+    RenderPipeline, RuntimeDependency, SpecConstant, SpecializationLayout, StageModule,
+    StrategyCensus, StrategyUse,
 };
 use crate::pipeline::descriptor::TessellationDescriptor;
 use crate::pipeline::facts::RuntimeFact;
@@ -752,6 +752,7 @@ codec_metal_enum!(
     BindingType,
     BindingAccess,
     SamplerAddressMode,
+    PrimitiveType,
 );
 
 /// A SPIR-V capability by its grammar number; one the grammar does not name is malformed, since
@@ -855,7 +856,7 @@ codec_enum! {
     }
     PushField {
         DispatchRegion,
-        SlotBindOffset(f0), SlotGuestBase(f0), VertexBufferStride(f0), StageInRegion,
+        SlotBindOffset(f0), SlotGuestBase(f0), VertexBufferStride(f0), StageInRegionAddress,
         TessellationFactorInstanceStride, TessellationFactorScale, PatchControlPoints,
         TextureLevels(f0), InstanceCount(f0),
         ViewportCount, RenderTargetArrayLength,
@@ -888,6 +889,8 @@ codec_enum! {
         IndirectLayout,
         ConstantDataAddress,
         TextureSize(f0),
+        CommandStrides,
+        CommandHeader,
     }
     Symbol { Binding(f0), DescriptorSet(f0), Location(f0), Component(f0), SpecId(f0) }
 }
@@ -1153,6 +1156,10 @@ codec_enum! {
         StencilBitDraws,
         RobustStorageBuffers,
         CommandCopies,
+        EncodedDispatch { size, threads },
+        EncodedThreadgroupMemory { index, length },
+        EncodedBarrier,
+        EncodedDraw { primitive_type, indexed },
     }
 }
 
@@ -1178,12 +1185,13 @@ codec_struct! {
     TextureReferenceType { data_type, texture_type, access, depth }
     KernelFacts {
         max_total_threads, work_group_size, flat_local_size, static_threadgroup_bytes,
-        partition_oblivious, image_only,
+        partition_oblivious, image_only, buffers,
     }
+    KernelBuffers { read_only, written, reloaded, loaded_pointers }
     StrategyCensus { entries }
     StrategyUse { uses, words }
     ComputePipeline {
-        key, profile, stage, layout, dependencies, interface, metal_info, requirements,
+        key, profile, stage, layout, dependencies, interface, metal_info, requirements, buffers,
     }
     RenderPipeline {
         key, profile, stages, layout, vertex_input, graphics, dependencies, interface,

@@ -913,7 +913,7 @@ pub struct AccessPlan {
     pub heap_srgb_planes: bool,
     /// With [`heap_extended`](Self::heap_extended), the function is lowered under
     /// `LoweringInputs::xr_srgb_handles`: each heap handle carries whether its texture is of
-    /// `BGR10_XR_sRGB` (`lower::texture::extended_unorm::HANDLE_SRGB`), and each such access through a
+    /// `BGR10_XR_sRGB` or `BGRA10_XR_sRGB` (`lower::texture::extended_unorm::HANDLE_SRGB`), and each such access through a
     /// handle takes its colours through the sRGB transfer where it is.
     pub heap_xr_srgb: bool,
     /// The relaxed atomic loads an exit of a loop holding them depends on ([`atomic::spin`]): each
@@ -1177,9 +1177,8 @@ fn place_slots(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<Vec<Option<SlotCh
     // alignment. A slot past Metal's buffer table, which a kernel of OpenCL mode takes
     // (`air::canon::opencl`), is one always: set 0 binds the table's slots alone, and no consumer's
     // mask of slots names it.
-    let word_bound = |cx: &SelectCx<'_>, s: &SlotRef| {
-        s.index >= BUFFER_TABLE_SLOTS || cx.inputs.word_bound_buffers.contains(s)
-    };
+    let word_bound =
+        |cx: &SelectCx<'_>, s: &SlotRef| s.index >= BUFFER_TABLE_SLOTS || cx.word_bound(s);
     let shared_slot = |s: SlotRef| {
         memory
             .slots
@@ -1415,7 +1414,7 @@ fn address_alignment(cx: &SelectCx<'_>, plan: &SlotPlan) -> Option<u32> {
         return None;
     }
     // A slot bound below what its accesses state is held to its argument's.
-    let stated = cx.holds_stated() && !cx.inputs.word_bound_buffers.contains(&plan.slot);
+    let stated = cx.holds_stated() && !cx.word_bound(&plan.slot);
     let twos = (cx.memory)
         .base_twos(cx.entry, Root::Param(plan.param), stated)
         .min(4);
@@ -1566,13 +1565,20 @@ pub fn object_region(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResu
     let uvec4 = fb.module().ty(SType::Vector { elem: u32_, len: 4 })?;
     let first = fb.composite_construct(uvec4, &words)?;
     let second = fb.composite_extract(pushed, &[1])?;
+    region_value(fb, [first, second])
+}
+
+/// The value of a region's push field (`array<uvec4, 2>`) of its two `uvec4`s `halves`.
+pub(crate) fn region_value(fb: &mut FunctionBuilder<'_>, halves: [SValue; 2]) -> BResult<SValue> {
+    let u32_ = fb.uint_ty(32)?;
+    let uvec4 = fb.module().ty(SType::Vector { elem: u32_, len: 4 })?;
     let two = fb.module().scalar_const(u32_, 2)?;
     let region = fb.module().ty(SType::Array {
         elem: uvec4,
         len: two,
         stride: Some(16),
     })?;
-    fb.composite_construct(region, &[first, second])
+    fb.composite_construct(region, &halves)
 }
 
 /// The device-address lowering of a slot with `window`: the window's start fixes how the `u32`

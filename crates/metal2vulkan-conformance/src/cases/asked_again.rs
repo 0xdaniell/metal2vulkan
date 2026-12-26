@@ -39,8 +39,10 @@ use metal2vulkan::metal::{
 pub fn all() -> Vec<Scene> {
     vec![
         Scene::new("float-targets-blended-with-infinities", infinities),
-        Scene::new("commands-written-on-another-queue", other_queue)
-            .announcing(&[Degradation::HalfOutputFastMathBlend]),
+        Scene::new("commands-written-on-another-queue", other_queue).announcing(&[
+            Degradation::HalfOutputFastMathBlend,
+            Degradation::DevicePointSize,
+        ]),
         Scene::new("commands-made-for-none", none),
         Scene::new("resolved-into-a-texture-only-read", only_read),
         Scene::new("commands-set-again-behind-their-execution", set_again),
@@ -454,8 +456,8 @@ fn set_again(b: &mut Bench<'_>) {
                         executed(commands, 1),
                         RenderWork::EncodeCommand {
                             commands,
-                            index: 0,
-                            steps: steps(second, places[1], primitive, count),
+                            at: 0,
+                            command: render(steps(second, places[1], primitive, count)),
                         },
                     ]
                 }
