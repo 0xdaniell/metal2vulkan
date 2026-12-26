@@ -34,16 +34,16 @@
 //! whether it has a words twin. It holds, framed (magic, length, checksum), the key
 //! again and either the pipeline's cache data, as the helper's `vkGetPipelineCacheData` gave it, or a breach:
 //! what the helper's compile met ([`StageBreach`]). A file that does not check, names another key,
-//! or holds data that does not begin with the device's header is a miss and is removed. A hit
-//! touches the file's modification time; each write removes the entries past [`STAGE_BOUNDS`],
-//! oldest use first, and the temporary files over a minute old that writes cut short left. An
-//! entry a consumer had filled as a guess, before the program asked for its pipeline
+//! or holds data that does not begin with the device's header is a miss and is removed. A device's
+//! first make from an entry has the cache thread set the file's modification time ([`Used`]), so no
+//! make waits for a file opened to write; each write removes the entries past [`STAGE_BOUNDS`],
+//! oldest use first, and the temporary files over a minute old that writes cut short left. An entry
+//! a consumer had filled as a guess, before the program asked for its pipeline
 //! ([`Device::fill_guessed_stage`]), is written with a time [`GUESS_AGE`] back, so every guess no
 //! make has used goes before any used entry, the oldest guess first; the first hit makes it a used
-//! entry as any other. Nothing
-//! of an entry stays in memory past the call that reads or writes it, but for a fill's data the
-//! directory did not take, as on a full disk: the device holds the last [`UNWRITTEN`] of those
-//! ([`Unwritten`]), and each make from one tries the directory again.
+//! entry as any other. Nothing of an entry stays in memory past the call that reads or writes it,
+//! but for a fill's data the directory did not take, as on a full disk: the device holds the last
+//! [`UNWRITTEN`] of those ([`Unwritten`]), and each make from one tries the directory again.
 //!
 //! **A breach is final for its driver.** An entry that holds a breach refuses the pipeline
 //! ([`Gap::StageSize`]) with no helper asked again. The key holds the driver's
@@ -172,6 +172,49 @@ impl Unloaded {
         let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         kept.contains(key)
     }
+}
+
+/// The entries a device's makes used, whose files' last use the cache thread marks ([`mark_used`]),
+/// each once: the last 256 of them, as many as the directory holds.
+#[derive(Default)]
+pub(crate) struct Used(Mutex<Uses>);
+
+#[derive(Default)]
+struct Uses {
+    /// The keys handed to the cache thread, the oldest first.
+    marked: Vec<[u8; 32]>,
+    /// Those among them it has yet to mark.
+    waiting: Vec<[u8; 32]>,
+}
+
+impl Used {
+    /// Hands the cache thread `key`'s entry to mark, where this device's makes had not used it:
+    /// whether it did, and the caller then wakes the cache thread.
+    pub(crate) fn used(&self, key: &[u8; 32]) -> bool {
+        let mut uses = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if uses.marked.contains(key) {
+            return false;
+        }
+        uses.marked.push(*key);
+        uses.waiting.push(*key);
+        if uses.marked.len() > STAGE_BOUNDS.entries {
+            let oldest = uses.marked.remove(0);
+            uses.waiting.retain(|key| *key != oldest);
+        }
+        true
+    }
+
+    /// The first key the cache thread has yet to mark, taken off the list.
+    pub(crate) fn next(&self) -> Option<[u8; 32]> {
+        let mut uses = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        (!uses.waiting.is_empty()).then(|| uses.waiting.remove(0))
+    }
+}
+
+/// Marks key `key`'s entry in `dir` used now, where the directory holds it still.
+pub(crate) fn mark_used(dir: &Path, key: &[u8; 32]) {
+    let file = File::options().write(true).open(dir.join(hex(key)));
+    let _ = file.and_then(|file| file.set_modified(SystemTime::now()));
 }
 
 /// Whether the program asked for the pipeline an entry is kept for.
@@ -597,6 +640,7 @@ pub(crate) fn made(
     if core.unloaded.holds(&key) {
         return Err(unloaded);
     }
+    let start = host_time();
     let read = read_entry(
         &dir,
         &key,
@@ -604,6 +648,10 @@ pub(crate) fn made(
         core.stage_memory_ceiling,
         core.stage_life,
     );
+    (core.counters).cache_lookup(host_time().saturating_sub(start));
+    if read.is_some() && core.caches.stages_used.used(&key) {
+        core.cache_thread.poke();
+    }
     // A fill's data the directory did not take, which it is tried with again.
     let read = read.or_else(|| {
         let entry = Entry::Data(core.unwritten.get(&key)?);
@@ -1090,7 +1138,7 @@ enum Found {
 }
 
 /// The entry of key `key` in `dir`, where it checks for a device of `header` given the memory
-/// ceiling `ceiling`, in the device life `life`, touched as used; a file that does not check, a
+/// ceiling `ceiling`, in the device life `life`; a file that does not check, a
 /// memory breach kept under a ceiling below `ceiling`, an ended one kept under a helper version
 /// below [`HELPER_VERSION`], or a time or ended breach without lives of [`MET_FORMAT`], is a miss
 /// and removed; a time or ended breach of one other life is a miss, and stays (the module docs).
@@ -1115,11 +1163,7 @@ pub(crate) fn read_entry(
         }
     });
     match read {
-        Found::Hit(entry) => {
-            let touched = File::options().write(true).open(&path);
-            let _ = touched.and_then(|file| file.set_modified(SystemTime::now()));
-            Some(entry)
-        }
+        Found::Hit(entry) => Some(entry),
         Found::Ask => None,
         Found::Miss => {
             let _ = fs::remove_file(&path);

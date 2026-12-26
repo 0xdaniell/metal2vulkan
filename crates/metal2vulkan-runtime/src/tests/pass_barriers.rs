@@ -208,8 +208,9 @@ fn a_barrier_before_a_rendering_leaves_its_images_waiting() {
 enum Ordered {
     /// `Building::wrote_memory` after each such write, before the function's next one or its end.
     Marked,
-    /// Noted before the function's first such write: its command buffer is `Building::command`'s or
-    /// `ordered_command`'s, which note it, or it calls `Building::wrote_memory`.
+    /// Noted before the function's first such write: its command buffer is `Building::command`'s,
+    /// `indirect_command`'s, which takes that, or `ordered_command`'s, which note it, or it calls
+    /// `Building::wrote_memory`.
     Taken,
     /// The function's own barrier after it orders it, and `Unordered::clear` says so.
     Closed,
@@ -245,6 +246,7 @@ const WRITES: &[(&str, &str, Ordered)] = &[
     ("submit.rs", "submit", Ordered::Caller),
     // A run of fills: the blit encoder notes it as it opens and closes it with its barrier.
     ("fill.rs", "record", Ordered::Caller),
+    ("command_dispatch.rs", "record_range", Ordered::Taken),
     ("encoder.rs", "record_dispatch", Ordered::Taken),
     ("encoder.rs", "record_either", Ordered::Taken),
     ("render_encoder.rs", "begin", Ordered::Marked),
@@ -256,6 +258,7 @@ const WRITES: &[(&str, &str, Ordered)] = &[
         Ordered::Marked,
     ),
     ("render_encoder.rs", "resolve_loaded", Ordered::Marked),
+    ("render_encoder.rs", "resolve_planes", Ordered::Marked),
     ("render_encoder.rs", "shadow_copies", Ordered::Closed),
     ("render_encoder.rs", "store_converted", Ordered::Marked),
     ("visibility.rs", "write", Ordered::Marked),
@@ -341,6 +344,7 @@ fn every_write_outside_a_rendering_is_noted_for_the_next_barrier() {
     let mut ends = Vec::new();
     let mut wrong = Vec::new();
     let mut closes = false;
+    let mut indirect = [false; 2];
     for (path, text) in crate::tests::product_sources() {
         // Windows parts a path's names with a backslash.
         let file = (path.rsplit(['/', '\\']).next())
@@ -374,6 +378,19 @@ fn every_write_outside_a_rendering_is_noted_for_the_next_barrier() {
                     .iter()
                     .any(|line| line.contains(".unordered().clear()"));
             }
+            // The command buffer an indirect dispatch takes comes of `command`, and one gone on in
+            // for want of room keeps the writes the one before it noted.
+            match (file.as_str(), name) {
+                ("command.rs", "indirect_command") => {
+                    indirect[0] = body.iter().any(|line| line.contains("self.command("));
+                }
+                ("command.rs", "go_on") => {
+                    let forgets = ["unordered", "start_primary("];
+                    let mut lines = body.iter();
+                    indirect[1] = !lines.any(|line| forgets.iter().any(|call| line.contains(call)));
+                }
+                _ => {}
+            }
             let at: Vec<usize> = (0..body.len()).filter(|&at| writes(body[at])).collect();
             let (Some(&first), Some(&last)) = (at.first(), at.last()) else {
                 continue;
@@ -392,7 +409,12 @@ fn every_write_outside_a_rendering_is_noted_for_the_next_barrier() {
                     has(&body[from..to], ".wrote_memory()")
                 }),
                 Ordered::Taken => {
-                    let calls = ["ordered_command()", ".command(", ".wrote_memory()"];
+                    let calls = [
+                        "ordered_command()",
+                        ".indirect_command()",
+                        ".command(",
+                        ".wrote_memory()",
+                    ];
                     calls.iter().any(|call| has(&body[..first], call))
                 }
                 Ordered::Closed => has(&body[last..], ".unordered().clear()"),
@@ -406,6 +428,12 @@ fn every_write_outside_a_rendering_is_noted_for_the_next_barrier() {
     }
     if !closes {
         wrong.push("blit.rs: close leaves the writes before it unordered".to_owned());
+    }
+    if !indirect[0] {
+        wrong.push("command.rs: indirect_command does not take its command of `command`".into());
+    }
+    if !indirect[1] {
+        wrong.push("command.rs: go_on is missing, or drops the writes before it".into());
     }
     for (file, name, _) in WRITES {
         if !found.iter().any(|(f, n)| f == file && n == name) {

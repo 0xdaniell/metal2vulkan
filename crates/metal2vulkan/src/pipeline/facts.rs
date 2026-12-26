@@ -2,6 +2,7 @@
 //! dispatches that the pipeline's interface does not say. What the interface names (a push field, a
 //! specialization constant, a descriptor, a built-in, a pulled attribute) is no fact beside it.
 
+use crate::metal::PrimitiveType;
 use crate::pipeline::sym::SlotRef;
 
 /// A need of a pipeline that none of its push fields, specialization constants, descriptors and
@@ -85,8 +86,10 @@ pub enum RuntimeFact {
     /// (`setObjectThreadgroupMemoryLength:atIndex:`), each a `SpecKey::TgLength`: the
     /// static part of its threadgroup arena (`memory::arena::TgShape::static_bytes`) and its
     /// payload's bytes (`lower::mesh::payload_extent`), beside which the consumer places the
-    /// lengths, each rounded up to 16, and is to check the total against the object stage's
-    /// workgroup memory limit (`lower::mesh::stage_workgroup_limit`).
+    /// lengths, each rounded up to 16, and is to check the total, with the 12 bytes the entry keeps
+    /// its mesh grid in, against `maxTaskSharedMemorySize`, and with the payload's too, whole words
+    /// and 32 at least, against `maxTaskPayloadAndSharedMemorySize`
+    /// (`lower::mesh::stage_workgroup_limit`).
     ObjectThreadgroupArena {
         static_bytes: u32,
         payload: Option<u32>,
@@ -159,6 +162,37 @@ pub enum RuntimeFact {
     /// states of the commands of buffers made without `inheritPipelineState` beside their records
     /// keeps the destination command's, where Metal copies the source's.
     CommandCopies,
+    /// The kernel encodes a dispatch (`compute_command::concurrent_dispatch_threadgroups`, or
+    /// `concurrent_dispatch_threads` where `threads`) at a threadgroup size of `size`, one fact for
+    /// each size it names as a constant, or of one it finds as it runs (`None`). A command's record
+    /// holds its size, and the pipeline that runs it is made for one: the consumer joins these to
+    /// what the CPU encoded of the commands the kernel may write, and runs each command under the
+    /// pipeline of the size its record holds.
+    EncodedDispatch {
+        size: Option<[u32; 3]>,
+        threads: bool,
+    },
+    /// The kernel sets a dispatch's threadgroup memory length
+    /// (`compute_command::set_threadgroup_memory_length`): `length` at `index`, `None` for either
+    /// it finds as it runs. No record holds one: the consumer makes the pipelines of the commands
+    /// the kernel may write with at least that much.
+    EncodedThreadgroupMemory {
+        index: Option<u32>,
+        length: Option<u32>,
+    },
+    /// The function encodes a draw of `primitive_type` into an indirect command buffer
+    /// (`render_command::draw_primitives`, or where `indexed` `draw_indexed_primitives`): one it
+    /// names as a constant, or none where it finds the type as it runs. A command's record holds a
+    /// word for each type (`IndirectDrawLayout::draws`), and a pipeline draws one topology: the
+    /// consumer joins these to the types the CPU gave the commands the function may write, and
+    /// where there are several draws each command once under each, its count that type's word.
+    EncodedDraw {
+        primitive_type: Option<PrimitiveType>,
+        indexed: bool,
+    },
+    /// The kernel sets a dispatch's barrier (`compute_command::set_barrier`). No record holds one:
+    /// the consumer runs each command the kernel may write after the one before it.
+    EncodedBarrier,
 }
 
 impl RuntimeFact {
@@ -187,6 +221,10 @@ impl RuntimeFact {
             RuntimeFact::StencilBitDraws => "StencilBitDraws",
             RuntimeFact::RobustStorageBuffers => "RobustStorageBuffers",
             RuntimeFact::CommandCopies => "CommandCopies",
+            RuntimeFact::EncodedDispatch { .. } => "EncodedDispatch",
+            RuntimeFact::EncodedThreadgroupMemory { .. } => "EncodedThreadgroupMemory",
+            RuntimeFact::EncodedDraw { .. } => "EncodedDraw",
+            RuntimeFact::EncodedBarrier => "EncodedBarrier",
         }
     }
 }

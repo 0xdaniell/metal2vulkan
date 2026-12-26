@@ -7,7 +7,7 @@
 //! one by one, which is what Metal's range call is.
 
 use super::compute::usage;
-use super::{keep, waited_for, RtSide, WAIT};
+use super::{keep, on_a_thread, waited_for, RtSide, WAIT};
 use crate::case::{Answer, Failure, Handle, PassOutcome, Side};
 use crate::compute_pass::{ComputePass, ComputeStep};
 use crate::function_facts::{ConstantAt, ConstantValue};
@@ -47,6 +47,17 @@ fn option_of(plane: Plane) -> Answer<rt::BlitOption> {
         Plane::Stencil => Ok(rt::BlitOption::StencilFromDepthStencil),
         Plane::RowLinearPvrtc => Err(Failure::unavailable("MTLBlitOptionRowLinearPVRTC")),
     }
+}
+
+/// Whether `piece` writes from the host where it stands in its list.
+fn written_by_the_host(piece: &RenderWork) -> bool {
+    matches!(
+        piece,
+        RenderWork::ModifyBuffer { .. }
+            | RenderWork::ReplaceRegion { .. }
+            | RenderWork::ReplaceSlice { .. }
+            | RenderWork::EncodeCommand { .. }
+    )
 }
 
 /// What a committed command buffer ended with, waited for within [`WAIT`].
@@ -431,9 +442,16 @@ impl RtSide<'_> {
 
     /// One command buffer of `work` in order, committed and waited for within [`WAIT`].
     pub(super) fn run_render(&mut self, work: &[RenderWork]) -> Answer<PassOutcome> {
-        let command_buffer = self.queue()?.command_buffer().map_err(of_rt)?;
-        let refused = self.encode_work(&command_buffer, work, None);
-        command_buffer.commit().map_err(of_rt)?;
+        let queue = self.queue()?.clone();
+        let mut command_buffer = queue.command_buffer().map_err(of_rt)?;
+        self.pieces_wait(work.iter().any(written_by_the_host));
+        let refused = on_a_thread(self.encodes_elsewhere(), || {
+            self.encode_work(&queue, &mut command_buffer, work, None)
+        });
+        {
+            self.ahead_of_the_commits()?;
+            command_buffer.commit().map_err(of_rt)?;
+        }
         Ok(ended(&command_buffer, refused))
     }
 
@@ -449,18 +467,32 @@ impl RtSide<'_> {
             if *other {
                 self.other_queue()?;
             }
-            let command_buffer = self.queue()?.command_buffer().map_err(of_rt);
+            let queue = self.queue().cloned();
             if *other {
                 self.other_queue()?;
             }
-            let command_buffer = command_buffer?;
-            let refused = self.encode_work(&command_buffer, work, Some(&event));
+            let queue = queue?;
+            let mut command_buffer = queue.command_buffer().map_err(of_rt)?;
+            self.pieces_wait(match commits {
+                CommitsAt::AsEncoded => work.iter().any(written_by_the_host),
+                CommitsAt::AfterTheLast => {
+                    (queued.iter()).any(|queued| queued.work.iter().any(written_by_the_host))
+                }
+            });
+            let refused = on_a_thread(self.encodes_elsewhere(), || {
+                self.encode_work(&queue, &mut command_buffer, work, Some(&event))
+            });
             if commits == CommitsAt::AsEncoded {
+                self.ahead_of_the_commits()?;
                 command_buffer.commit().map_err(of_rt)?;
+            }
+            if commits == CommitsAt::AfterTheLast {
+                self.takes_its_place(&command_buffer)?;
             }
             made.push((command_buffer, refused));
         }
         if commits == CommitsAt::AfterTheLast {
+            self.ahead_of_the_commits()?;
             for (command_buffer, _) in &made {
                 command_buffer.commit().map_err(of_rt)?;
             }
@@ -474,17 +506,24 @@ impl RtSide<'_> {
     /// event commands name, where the call has one.
     fn encode_work(
         &mut self,
-        command_buffer: &rt::CommandBuffer,
+        queue: &rt::CommandQueue,
+        command_buffer: &mut rt::CommandBuffer,
         work: &[RenderWork],
         event: Option<&rt::SharedEvent>,
     ) -> Vec<Option<Failure>> {
         let no_event = || Failure::named("NoEvent", "a command buffer of `render` names none");
         let mut refused = Vec::with_capacity(work.len());
-        for piece in work {
+        for (at, piece) in work.iter().enumerate() {
+            if at > 0 {
+                if let Err(failure) = self.ahead_of_an_encoder(queue, command_buffer) {
+                    refused.push(Some(failure));
+                    continue;
+                }
+            }
             let answered = match piece {
                 RenderWork::Pass(pass) => {
                     let mut notes = Vec::new();
-                    let encoded = self.encode_pass(command_buffer, pass, &mut notes);
+                    let encoded = self.encode_pass(queue, command_buffer, pass, &mut notes);
                     self.encoder_notes.extend(notes);
                     encoded
                 }
@@ -565,15 +604,6 @@ impl RtSide<'_> {
                     super::work::write_at(buffer, *offset, bytes)?;
                     (buffer.did_modify_range(*offset, bytes.len() as u64)).map_err(of_rt)
                 })(),
-                RenderWork::EncodeCommand {
-                    commands,
-                    index,
-                    steps,
-                } => (|| {
-                    let made = self.held_commands(*commands)?;
-                    let encoded = made.indirect_render_command(*index).map_err(of_rt)?;
-                    (steps.iter()).try_for_each(|step| self.encode_render_command(&encoded, step))
-                })(),
                 RenderWork::ReplaceRegion {
                     texture,
                     origin,
@@ -616,7 +646,7 @@ impl RtSide<'_> {
                 RenderWork::Fenced(fenced) => {
                     self.fencing = Some((fenced.fence, fenced.waits, fenced.updates));
                     let command = std::slice::from_ref(&*fenced.command);
-                    let encoded = self.encode_work(command_buffer, command, None);
+                    let encoded = self.encode_work(queue, command_buffer, command, None);
                     self.fencing = None;
                     encoded.into_iter().flatten().next().map_or(Ok(()), Err)
                 }
@@ -748,6 +778,14 @@ impl RtSide<'_> {
                             (encoder.set_texture(Some(self.held_texture(*held)?), index as u32))
                                 .map_err(of_rt)?;
                         }
+                        for (arguments, commands) in &self.argument_commands {
+                            if dispatch.buffers.iter().any(|(held, _)| held == arguments) {
+                                let commands = self.held_commands(*commands)?;
+                                let commands = rt::Resource::IndirectCommandBuffer(commands);
+                                (encoder.use_resource(commands, rt::ResourceUsage::WRITE))
+                                    .map_err(of_rt)?;
+                            }
+                        }
                         (encoder.dispatch_threads(dispatch.grid, dispatch.threads)).map_err(of_rt)
                     })();
                     self.updates(|fence| encoder.update_fence(fence))?;
@@ -809,10 +847,64 @@ impl RtSide<'_> {
                     blit.end_encoding();
                     optimized.map_err(of_rt)
                 })(),
-                RenderWork::ComputeCommands { .. }
-                | RenderWork::InheritedComputeCommands { .. } => Err(Failure::unavailable(
-                    "newIndirectCommandBufferWithDescriptor:",
-                )),
+                RenderWork::ComputeCommands {
+                    commands,
+                    first,
+                    count,
+                    used,
+                } => (|| {
+                    let commands = self.held_commands(*commands)?;
+                    let range = super::states::command_range(*first, *count);
+                    self.of_compute_commands(command_buffer, used, |encoder| {
+                        encoder.execute_commands_in_buffer(commands, range)
+                    })
+                })(),
+                RenderWork::ComputeCommandsOfRange {
+                    commands,
+                    range,
+                    offset,
+                    used,
+                } => (|| {
+                    let commands = self.held_commands(*commands)?;
+                    let range = self.held(*range)?;
+                    self.of_compute_commands(command_buffer, used, |encoder| {
+                        encoder.execute_commands_in_buffer_with_range(commands, range, *offset)
+                    })
+                })(),
+                RenderWork::EncodeCommand {
+                    commands,
+                    at,
+                    command,
+                } => (|| {
+                    let commands = self.held_commands(*commands)?;
+                    let at = super::states::command_range(*at, 0).start;
+                    let refused = self.encode_command(commands, at, command)?;
+                    refused.into_iter().flatten().next().map_or(Ok(()), Err)
+                })(),
+                RenderWork::InheritedComputeCommands {
+                    pipeline,
+                    buffers,
+                    commands,
+                    first,
+                    count,
+                } => (|| {
+                    let state = self.held_pipeline(*pipeline)?;
+                    let commands = self.held_commands(*commands)?;
+                    let range = super::states::command_range(*first, *count);
+                    let mut encoder = (command_buffer
+                        .compute_command_encoder(rt::DispatchType::Serial))
+                    .map_err(of_rt)?;
+                    let encoded = (|| {
+                        encoder.set_compute_pipeline_state(state).map_err(of_rt)?;
+                        for (index, (held, offset)) in buffers.iter().enumerate() {
+                            (encoder.set_buffer(Some(self.held(*held)?), *offset, index as u32))
+                                .map_err(of_rt)?;
+                        }
+                        (encoder.execute_commands_in_buffer(commands, range)).map_err(of_rt)
+                    })();
+                    encoder.end_encoding();
+                    encoded
+                })(),
             };
             if answered.is_ok() {
                 match piece {
@@ -874,12 +966,38 @@ impl RtSide<'_> {
         refused
     }
 
+    /// One compute encoder of `command_buffer` that makes the buffers `used` resident, each with
+    /// whether the commands write it, and calls `execute`.
+    fn of_compute_commands(
+        &self,
+        command_buffer: &rt::CommandBuffer,
+        used: &[(Handle, bool)],
+        execute: impl FnOnce(&mut rt::ComputeCommandEncoder) -> Result<(), rt::Error>,
+    ) -> Answer<()> {
+        let mut encoder =
+            (command_buffer.compute_command_encoder(rt::DispatchType::Serial)).map_err(of_rt)?;
+        let encoded = (|| {
+            for (held, written) in used {
+                let usage = match written {
+                    true => rt::ResourceUsage::READ | rt::ResourceUsage::WRITE,
+                    false => rt::ResourceUsage::READ,
+                };
+                let used = rt::Resource::Buffer(self.held(*held)?);
+                encoder.use_resource(used, usage).map_err(of_rt)?;
+            }
+            execute(&mut encoder).map_err(of_rt)
+        })();
+        encoder.end_encoding();
+        encoded
+    }
+
     /// One render pass of `pass` encoded into `command_buffer`: its encoder ended with the steps
     /// before the first that was refused, which is the answer. Once its encoder is made, the
     /// pass's static notes (`RenderPassDescriptor::precision_notes`) go into `notes`.
     fn encode_pass(
         &self,
-        command_buffer: &rt::CommandBuffer,
+        queue: &rt::CommandQueue,
+        command_buffer: &mut rt::CommandBuffer,
         pass: &RenderPass,
         notes: &mut Vec<rt::PrecisionNote>,
     ) -> Answer<()> {
@@ -967,7 +1085,11 @@ impl RtSide<'_> {
             false => Ok(()),
         };
         let encoded = started.map_err(of_rt).and_then(|()| {
-            (pass.steps.iter()).try_for_each(|step| self.step(&mut encoder, step, mode))
+            (pass.steps.iter()).try_for_each(|step| {
+                self.ahead_of_a_step(queue, command_buffer, &mut encoder, Some(step))?;
+                self.step(&mut encoder, step, mode)
+            })?;
+            self.ahead_of_a_step(queue, command_buffer, &mut encoder, None)
         });
         encoder.end_encoding();
         encoded
@@ -1091,7 +1213,9 @@ impl RtSide<'_> {
                 };
                 (encoder.set_visibility_result_mode(mode, *offset)).map_err(of_rt)
             }
-            RenderStep::DepthClip(mode) => encoder.set_depth_clip_mode(*mode).map_err(of_rt),
+            RenderStep::DepthClip(mode) | RenderStep::DepthClipPrivately(mode) => {
+                encoder.set_depth_clip_mode(*mode).map_err(of_rt)
+            }
             RenderStep::StencilReferences { front, back } => {
                 encoder.set_stencil_front_back_reference_value(*front, *back);
                 Ok(())
@@ -1172,6 +1296,17 @@ impl RtSide<'_> {
                 texture: held,
                 index,
             } => (encoder.set_fragment_texture(Some(texture(*held)?), *index)).map_err(of_rt),
+            RenderStep::FragmentTextureSampled {
+                texture: held,
+                texture_index,
+                sampler: with,
+                sampler_index,
+            } => {
+                let (held, with) = (texture(*held)?, sampler(*with)?);
+                (encoder.set_fragment_texture(Some(held), *texture_index))
+                    .and_then(|()| encoder.set_fragment_sampler_state(Some(with), *sampler_index))
+                    .map_err(of_rt)
+            }
             RenderStep::VertexTextures { textures, first } => (textures.iter().zip(*first..))
                 .try_for_each(|(held, index)| {
                     (encoder.set_vertex_texture(Some(texture(*held)?), index)).map_err(of_rt)
@@ -1484,7 +1619,9 @@ impl RtSide<'_> {
             }
             // The scope and the stages only narrow what Metal orders: the runtime's barrier orders
             // every access of the encoder's draws so far before its later ones.
-            RenderStep::BarrierScope { .. } => encoder.memory_barrier().map_err(of_rt),
+            RenderStep::BarrierScope { .. } | RenderStep::TextureBarrier => {
+                encoder.memory_barrier().map_err(of_rt)
+            }
             // The runtime's calls name no stages: a use declares the access for every one, and a
             // barrier orders every one.
             RenderStep::BarrierResources { resources, .. } => {

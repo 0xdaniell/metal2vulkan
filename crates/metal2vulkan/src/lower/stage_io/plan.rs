@@ -446,8 +446,9 @@ fn interpolation_functions(cx: &SelectCx<'_>) -> bool {
 /// which the `InterpolationFunction` capability declares, enabled by `sampleRateShading` (and on
 /// a portability-subset device `shaderSampleRateInterpolationFunctions`): without them the
 /// function needs them. An interpolant no vertex output writes is zero at every read
-/// ([`Source::Absent`]). One used any other way ([`interpolant_reads`]), or one its mesh function
-/// writes per primitive, is not lowered (`Feature::PullModelInterpolation`).
+/// ([`Source::Absent`]). One its mesh function writes per primitive is declared `Flat`, and each
+/// function reads the primitive's value. One used any other way ([`interpolant_reads`]) is not
+/// lowered (`Feature::PullModelInterpolation`).
 fn interpolant(cx: &mut SelectCx<'_>, b: &ParamBinding, v: &Varying) -> Result<(), Error> {
     let AirInterp::Smooth { perspective, .. } = v.interpolation else {
         return Err(cx.invariant("an interpolant without its perspective"));
@@ -459,10 +460,9 @@ fn interpolant(cx: &mut SelectCx<'_>, b: &ParamBinding, v: &Varying) -> Result<(
         read_from(cx, b, Source::Absent(f));
         return Ok(());
     }
-    if read_per_primitive(cx, &key) {
-        return Err(Unsupported::not_implemented(Feature::PullModelInterpolation).into());
-    }
-    if reads.iter().any(|at| *at != InterpolateAt::Center) {
+    // One its mesh function writes per primitive holds the primitive's value wherever it is read.
+    let flat = read_per_primitive(cx, &key);
+    if !flat && reads.iter().any(|at| *at != InterpolateAt::Center) {
         let lacks = cx.profile.interpolation_function_needs();
         if !lacks.is_empty() {
             return Err(
@@ -478,26 +478,32 @@ fn interpolant(cx: &mut SelectCx<'_>, b: &ParamBinding, v: &Varying) -> Result<(
         packed: true,
         ..IoDecor::default()
     };
-    if !perspective {
+    if flat {
+        deco.interpolation = SInterp::Flat;
+    } else if !perspective {
         deco.interpolation = SInterp::NoPerspective;
     }
     let center = reads.contains(&InterpolateAt::Center);
-    let interp = Interpolation::Smooth {
-        sampling: Sampling::Interpolant {
-            center,
-            centroid: reads.contains(&InterpolateAt::Centroid),
-            sample: reads.contains(&InterpolateAt::Sample),
+    let interp = match flat {
+        true => Interpolation::Flat,
+        false => Interpolation::Smooth {
+            sampling: Sampling::Interpolant {
+                center,
+                centroid: reads.contains(&InterpolateAt::Centroid),
+                sample: reads.contains(&InterpolateAt::Sample),
+            },
+            perspective,
         },
-        perspective,
     };
     note_device_interpolation(cx, interp);
     if perspective
+        && !flat
         && (reads.contains(&InterpolateAt::Sample) || reads.contains(&InterpolateAt::Offset))
     {
         note_extrapolated_read(cx);
     }
     // The center read's pixel form, as a center varying's.
-    let at_center = center && cx.inputs.multisampled;
+    let at_center = center && !flat && cx.inputs.multisampled;
     let at_pixel = at_center && interpolation_functions(cx);
     let sp = &mut cx.families.stage_io;
     sp.interface.varyings_at_pixel |= at_pixel;
@@ -522,6 +528,7 @@ fn interpolant(cx: &mut SelectCx<'_>, b: &ParamBinding, v: &Varying) -> Result<(
                 form: f,
             },
             at_pixel,
+            flat,
         },
     });
     Ok(())
@@ -529,9 +536,9 @@ fn interpolant(cx: &mut SelectCx<'_>, b: &ParamBinding, v: &Varying) -> Result<(
 
 /// Where the interpolation functions read interpolant parameter `param`, and the type they
 /// return, the interpolant's: every use of the parameter must be the interpolant operand of an
-/// `air.interpolate_*` call, all of one result type. Any other use (a `select` or `phi` choosing
-/// the interpolant at run time, a store, a call, another operand) is not lowered
-/// (`Feature::PullModelInterpolation`). Where a read at a sample or an offset lies, and so whether
+/// `air.interpolate_*` call, all of one result type: canonicalization made a call of an interpolant
+/// chosen at run time one of each it may be. Any other use (a store, a call, another operand) is not
+/// lowered (`Feature::PullModelInterpolation`). Where a read at a sample or an offset lies, and so whether
 /// it is made at the entry, is the fragment family's (`lower::fragment`'s `interpolate`).
 pub(super) fn interpolant_reads(
     cx: &SelectCx<'_>,
@@ -2008,7 +2015,12 @@ fn indirect_range(cx: &mut SelectCx<'_>) {
         cx.push.insert(PushField::IndirectSequence);
         cx.push.insert(PushField::IndirectBase);
     }
+    if !cx.inputs.command_strides.is_empty() {
+        cx.push.insert(PushField::CommandStrides);
+    }
+    let strides = cx.inputs.command_strides.clone();
     let sp = &mut cx.families.stage_io;
+    sp.command_strides = strides;
     sp.indirect_range = Some(sp.invariant);
 }
 

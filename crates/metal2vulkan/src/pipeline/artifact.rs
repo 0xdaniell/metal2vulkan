@@ -98,6 +98,10 @@ pub struct ComputePipeline {
     /// Answers for Metal's per-pipeline compute queries.
     pub metal_info: ComputePipelineMetalInfo,
     pub requirements: Requirements,
+    /// How the kernel uses the buffers of its slots, for a report of a run that went wrong: it
+    /// describes the kernel's AIR, and nothing about how to run the pipeline.
+    /// [`content_digest`](Self::content_digest) leaves it out.
+    pub buffers: KernelBuffers,
 }
 
 impl ComputePipeline {
@@ -242,6 +246,28 @@ pub struct ModuleStats {
     /// process the consumer caps. 0 for a stage the link makes itself.
     #[cfg_attr(feature = "serde", serde(default))]
     pub entry_weight: u64,
+}
+
+/// How a kernel uses the buffers of its slots (`[[buffer(n)]]`, an element of an array of buffers
+/// among them), counted once as it is compiled, over the function after inlining and
+/// specialization. A buffer no instruction uses counts nowhere. Zero for a pipeline of another
+/// kind of function.
+///
+/// The counts are of the instructions there are, not of what a run does: one behind a branch
+/// counts, and [`reloaded`](Self::reloaded) is about the order of instructions, not about addresses.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct KernelBuffers {
+    /// The buffers it reads and never writes.
+    pub read_only: u32,
+    /// The buffers it writes, those it also reads among them.
+    pub written: u32,
+    /// Of [`written`](Self::written), those with a load that can run after a store to the same
+    /// buffer in one invocation: later in a block, in a block after it, or in a loop's next turn.
+    pub reloaded: u32,
+    /// It also uses memory through a pointer it loads from memory or makes from an integer (an
+    /// argument buffer's, say), which none of the counts holds.
+    pub loaded_pointers: bool,
 }
 
 /// The specialization constants a module declares.
@@ -441,8 +467,8 @@ pub enum PrecisionNote {
     /// the decoded steps. An 8-bit code read within a third of a code of Metal's value where
     /// measured; a filter of `BGR10_XR_sRGB` codes of unlike texels can lie far from it.
     SrgbTexelDecode,
-    /// A vertex or fragment function keeps more private memory than the floor, 16 KiB a thread, up
-    /// to the 192 KiB Metal was measured to hold (`device::function_storage`). Vulkan states no
+    /// A vertex, fragment, object or mesh function keeps more private memory than the floor, 16 KiB
+    /// a thread, up to the 192 KiB Metal was measured to hold (`device::function_storage`). Vulkan states no
     /// amount a driver holds: past it a driver can answer wrongly or hang the GPU with no error.
     FunctionStorageAssumed,
     /// A fragment function runs a non-quad simdgroup operation before a discard, in a shape where

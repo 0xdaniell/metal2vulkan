@@ -6,7 +6,12 @@
 //!   row over one of them, what the first stores and what the second loads crossed; every place is
 //!   copied out, so an action given to a neighbour shows there.
 //! - `pass-actions-of-samples-at-each-place`: two passes over four samples, each resolving into another
-//!   place of one texture, a 3D one apart, the second loading what the first kept or clearing again.
+//!   place of one texture, the second loading what the first kept or clearing again.
+//! - `samples-resolved-into-planes`: the same over a 3D texture, into two of its planes.
+//! - `memoryless-samples-resolved-into-planes`: its passes that clear, over samples of memoryless
+//!   storage, which nothing but the pass itself can resolve.
+//! - `samples-resolved-into-planes-of-a-view`: `_sRGB` samples, resolved into two planes through an
+//!   `_sRGB` view of a texture without the curve. Each channel is 0 or 1, exact in both.
 //!
 //! Each target holds whole codes and each edge lies between texels, and the samples of a texel are
 //! alike, so a resolve is exact. What a pass does not store is not compared.
@@ -22,15 +27,19 @@ use crate::render::{
     RenderStep, RenderWork, TargetShape, TargetSpec,
 };
 use crate::scene::{Bench, Scene};
+use crate::texture_views::{ViewCall, ViewRequest};
 use crate::transcript::Element;
 use crate::values::{LoadAction, StoreAction};
-use metal2vulkan::metal::{PixelFormat, TextureType};
+use metal2vulkan::metal::{PixelFormat, TextureSwizzleChannels, TextureType};
 
 /// Every case of the family.
 pub fn all() -> Vec<Scene> {
     vec![
         Scene::new("pass-actions-at-each-place", at_each_place),
         Scene::new("pass-actions-of-samples-at-each-place", of_samples),
+        Scene::new("samples-resolved-into-planes", of_planes),
+        Scene::new("memoryless-samples-resolved-into-planes", of_memoryless),
+        Scene::new("samples-resolved-into-planes-of-a-view", of_a_view),
     ]
 }
 
@@ -119,6 +128,12 @@ impl Shape {
     /// The texture, every place of it cleared to codes of its own.
     fn made(&self, b: &mut Bench<'_>) -> Result<Handle, Abort> {
         let texture = b.target(&TargetSpec::read(FORMAT, self.size).shaped(self.shape))?;
+        self.cleared(b, texture)?;
+        Ok(texture)
+    }
+
+    /// Clears every place of `texture` to codes of its own.
+    fn cleared(&self, b: &mut Bench<'_>, texture: Handle) -> Result<(), Abort> {
         let clears: Vec<_> = (1u32..)
             .zip(self.places())
             .map(|(at, place)| {
@@ -126,8 +141,7 @@ impl Shape {
                 RenderWork::Pass(RenderPass::clearing(vec![color]))
             })
             .collect();
-        b.render(&clears)?;
-        Ok(texture)
+        b.render(&clears)
     }
 
     /// The sides of `place`.
@@ -246,38 +260,106 @@ fn of_samples(b: &mut Bench<'_>) {
     }
 }
 
-/// The two rows of `shape`, whose passes resolve into its places.
-fn resolved(b: &mut Bench<'_>, shape: &Shape) {
-    for (name, kept) in [("resolved", false), ("resolved-and-kept", true)] {
-        b.row(&format!("{}/{name}", shape.name), |b| {
-            let texture = shape.made(b)?;
-            let size = shape.sides(shape.places[0]);
-            let held = b.target(&TargetSpec::plain(FORMAT, size).multisampled(4))?;
-            let colors = [Some(ColorState::new(FORMAT))];
-            let spec = RenderPipelineSpec::new("pc_boxes", "pc_solid", &colors).multisampled(4);
-            let solid = b.pipeline(FIXTURE, &spec)?;
+fn of_planes(b: &mut Bench<'_>) {
+    let planes = |shape: &&Shape| shape.shape.texture_type == TextureType::Type3D;
+    for shape in SHAPES.iter().filter(planes) {
+        resolved(b, shape);
+    }
+}
+
+fn of_memoryless(b: &mut Bench<'_>) {
+    let planes = |shape: &&Shape| shape.shape.texture_type == TextureType::Type3D;
+    for shape in SHAPES.iter().filter(planes) {
+        resolves(b, shape, "resolved", false, |size| {
+            TargetSpec::plain(FORMAT, size).multisampled(4).memoryless()
+        });
+    }
+}
+
+fn of_a_view(b: &mut Bench<'_>) {
+    const ENCODED: PixelFormat = PixelFormat::RGBA8UnormSRGB;
+    /// The codes of each pass, 0 or 1 a channel.
+    const COLORS: [[f64; 4]; 2] = [[1.0, 0.0, 1.0, 1.0], [0.0, 1.0, 0.0, 1.0]];
+    let planes = |shape: &&Shape| shape.shape.texture_type == TextureType::Type3D;
+    for shape in SHAPES.iter().filter(planes) {
+        b.row(shape.name, |b| {
+            let made = TargetSpec::read(FORMAT, shape.size).shaped(shape.shape);
+            let texture = b.target(&made.viewed())?;
+            shape.cleared(b, texture)?;
+            let view = b.view(
+                texture,
+                &ViewRequest {
+                    call: ViewCall::LevelsSlices,
+                    format: ENCODED,
+                    texture_type: TextureType::Type3D,
+                    first_level: 0,
+                    level_count: 1,
+                    first_slice: 0,
+                    slice_count: 1,
+                    swizzle: TextureSwizzleChannels::DEFAULT,
+                },
+            )?;
             let mut work = Vec::new();
-            for (turn, place) in shape.places.into_iter().enumerate() {
-                let mut color = PassColor::cleared(held, codes(20 + turn as u32))
-                    .resolving(texture)
-                    .placed(resolved_into(place));
-                color.store = match kept {
-                    true => StoreAction::StoreAndMultisampleResolve,
-                    false => StoreAction::MultisampleResolve,
-                };
-                if kept && turn > 0 {
-                    color.load = LoadAction::Load;
-                }
-                let (at, word) = match turn {
-                    0 => ([1, 1, size[0] / 2, size[1] / 2], 100),
-                    _ => ([3, 2, 4, size[1] / 2], 200),
-                };
-                let steps = filled(b, solid, size, at, word)?;
-                let pass = RenderPass::clearing(vec![color]).drawing(steps);
-                work.push(RenderWork::Pass(pass));
+            for (place, codes) in shape.places.into_iter().zip(COLORS) {
+                let size = shape.sides(place);
+                let samples = b.target(&TargetSpec::plain(ENCODED, size).multisampled(4))?;
+                let color = PassColor::cleared(samples, codes)
+                    .resolving(view)
+                    .placed(resolved_into(place))
+                    .stored(StoreAction::MultisampleResolve);
+                work.push(RenderWork::Pass(RenderPass::clearing(vec![color])));
             }
             b.render(&work)?;
             shape.shows(b, texture, None)
         });
     }
+}
+
+/// The two rows of `shape`, whose passes resolve into its places.
+fn resolved(b: &mut Bench<'_>, shape: &Shape) {
+    let samples = |size| TargetSpec::plain(FORMAT, size).multisampled(4);
+    for (name, kept) in [("resolved", false), ("resolved-and-kept", true)] {
+        resolves(b, shape, name, kept, samples);
+    }
+}
+
+/// The row `name` of `shape`: two passes over the target `samples` gives, each resolving into
+/// another of its places, the second loading what the first stored where they are `kept`.
+fn resolves(
+    b: &mut Bench<'_>,
+    shape: &Shape,
+    name: &str,
+    kept: bool,
+    samples: impl Fn([u32; 2]) -> TargetSpec,
+) {
+    b.row(&format!("{}/{name}", shape.name), |b| {
+        let texture = shape.made(b)?;
+        let size = shape.sides(shape.places[0]);
+        let held = b.target(&samples(size))?;
+        let colors = [Some(ColorState::new(FORMAT))];
+        let spec = RenderPipelineSpec::new("pc_boxes", "pc_solid", &colors).multisampled(4);
+        let solid = b.pipeline(FIXTURE, &spec)?;
+        let mut work = Vec::new();
+        for (turn, place) in shape.places.into_iter().enumerate() {
+            let mut color = PassColor::cleared(held, codes(20 + turn as u32))
+                .resolving(texture)
+                .placed(resolved_into(place));
+            color.store = match kept {
+                true => StoreAction::StoreAndMultisampleResolve,
+                false => StoreAction::MultisampleResolve,
+            };
+            if kept && turn > 0 {
+                color.load = LoadAction::Load;
+            }
+            let (at, word) = match turn {
+                0 => ([1, 1, size[0] / 2, size[1] / 2], 100),
+                _ => ([3, 2, 4, size[1] / 2], 200),
+            };
+            let steps = filled(b, solid, size, at, word)?;
+            let pass = RenderPass::clearing(vec![color]).drawing(steps);
+            work.push(RenderWork::Pass(pass));
+        }
+        b.render(&work)?;
+        shape.shows(b, texture, None)
+    });
 }

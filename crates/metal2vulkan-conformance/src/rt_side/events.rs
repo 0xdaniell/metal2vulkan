@@ -8,7 +8,7 @@
 //! buffer held by an event the host raises is released before any refusal after its commit is
 //! answered, so no refusal leaves it held.
 
-use super::{waited_for, RtSide, QUEUE_COMMAND_BUFFERS};
+use super::{host_address, waited_for, RtSide, QUEUE_COMMAND_BUFFERS};
 use crate::case::{Answer, Failure};
 use crate::event_orders::{
     CrossQueueWait, HeldCommandBuffer, SignalBeforeWait, Status, WaitBehindRunningSignal,
@@ -61,8 +61,7 @@ pub(super) fn fill(
 /// The first `length` bytes of a Shared buffer, read once the command buffers that wrote them
 /// were waited for.
 pub(super) fn read(buffer: &rt::Buffer, length: u64) -> Answer<Vec<u8>> {
-    let contents = (buffer.contents())
-        .ok_or_else(|| Failure::named("NoContents", "a buffer the host does not reach"))?;
+    let contents = host_address(buffer)?;
     // SAFETY: the probe made the buffer `length` bytes long, the host reaches them, and the caller
     // waited for the command buffers that wrote them.
     let bytes = unsafe { std::slice::from_raw_parts(contents.as_ptr(), length as usize) };
@@ -288,14 +287,14 @@ impl RtSide<'_> {
     /// it completed.
     fn held_while(
         &self,
-        encode: impl FnOnce(&rt::CommandBuffer) -> Answer<()>,
+        encode: impl FnOnce(&rt::CommandQueue, &mut rt::CommandBuffer) -> Answer<()>,
         host: impl FnOnce() -> Answer<()>,
     ) -> Answer<Status> {
         let event = self.on.device.new_shared_event().map_err(of_rt)?;
         let queue = self.own_queue()?;
-        let held = queue.command_buffer().map_err(of_rt)?;
+        let mut held = queue.command_buffer().map_err(of_rt)?;
         (held.encode_wait_for_event(event.as_event(), 1)).map_err(of_rt)?;
-        encode(&held)?;
+        encode(&queue, &mut held)?;
         held.commit().map_err(of_rt)?;
         let raise = Raise(&event);
         std::thread::sleep(SETTLING);
@@ -330,7 +329,7 @@ impl RtSide<'_> {
         let texture = (device.new_texture(&descriptor, Some(index))).map_err(of_rt)?;
         write(&texture, BEFORE)?;
         let status = self.held_while(
-            |held| {
+            |_, held| {
                 let mut blit = held.blit_command_encoder().map_err(of_rt)?;
                 let layout = rt::BufferLayout {
                     offset: 0,
@@ -368,7 +367,7 @@ impl RtSide<'_> {
         commands.reset(0..2).map_err(of_rt)?;
         draw(0)?;
         let status = self.held_while(
-            |held| {
+            |queue, held| {
                 let pass = rt::RenderPassDescriptor {
                     render_target_width: 16,
                     render_target_height: 16,
@@ -380,6 +379,7 @@ impl RtSide<'_> {
                 let params = PARAMS.map(u32::to_le_bytes).concat();
                 render.set_vertex_bytes(&params, 0).map_err(of_rt)?;
                 (render.set_vertex_buffer(Some(&drawn), 0, 1)).map_err(of_rt)?;
+                self.ahead_of_a_draw(queue, held, &mut render)?;
                 (render.execute_commands_in_buffer(&commands, 0..2)).map_err(of_rt)?;
                 render.end_encoding();
                 Ok(())
@@ -407,7 +407,7 @@ impl RtSide<'_> {
         let index = self.on.next_index(rt::IndexClass::Texture);
         let mut made = None;
         let status = self.held_while(
-            |held| {
+            |_, held| {
                 let mut compute =
                     (held.compute_command_encoder(rt::DispatchType::Serial)).map_err(of_rt)?;
                 compute.set_compute_pipeline_state(state).map_err(of_rt)?;
@@ -423,8 +423,7 @@ impl RtSide<'_> {
                     (device.new_heap_texture(&descriptor, Some(index), heap, 0)).map_err(of_rt)?;
                 write(&texture, AFTER)?;
                 let id = texture.gpu_resource_id().to_bits().to_le_bytes();
-                let contents = (names.contents())
-                    .ok_or_else(|| Failure::named("NoContents", "the argument buffer"))?;
+                let contents = host_address(&names)?;
                 // SAFETY: the buffer holds 8 bytes, and the one command that reads them waits
                 // for the event the host has not yet set.
                 unsafe { contents.as_ptr().copy_from_nonoverlapping(id.as_ptr(), 8) };
@@ -488,6 +487,10 @@ impl RtSide<'_> {
         let signalling_while_it_runs = status(&signalling);
         // Last: 0 says nothing above was read after the event's signal landed.
         let landed_before_the_reading = landed.signaled_value() != 0;
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        if let Some(read) = &self.read_while_running {
+            let _ = read.send(());
+        }
         log.wait_for(COMPLETED, COMPLETION);
         let waiting_handlers_at_the_end = log.names();
         let waiting_at_the_end = match waiting_handlers_at_the_end.iter().any(|n| n == COMPLETED) {

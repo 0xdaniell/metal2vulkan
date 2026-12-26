@@ -41,6 +41,7 @@ impl Refusal {
             Refusal::EncoderOpen => RefusalBasis::MetalDocumented,
             Refusal::NoPipeline => RefusalBasis::MetalDocumented,
             Refusal::CommandRange => RefusalBasis::MetalDocumented,
+            Refusal::CommandKind => RefusalBasis::MetalDocumented,
             Refusal::CommandSlots { .. } => RefusalBasis::MetalMeasured,
             Refusal::InheritedPipelineState => RefusalBasis::MetalDocumented,
             Refusal::CommandAttributeStride => RefusalBasis::MetalDocumented,
@@ -181,7 +182,6 @@ impl Gap {
         match self {
             Gap::IndirectCommandBuffers { .. } => RefusalBasis::Ours,
             Gap::KernelInput { .. } => RefusalBasis::Ours,
-            Gap::StageIn { .. } => RefusalBasis::Ours,
             Gap::ImageblockLength => RefusalBasis::Ours,
             Gap::PartialSimdgroups { .. } => RefusalBasis::Ours,
             Gap::PartialThreadgroups { .. } => RefusalBasis::Ours,

@@ -685,10 +685,13 @@ pub enum Feature {
         /// The module block's record code.
         code: u32,
     },
-    /// An instruction record outside the closed instruction set.
+    /// An instruction record outside the closed instruction set, or of a form the typed model has
+    /// not.
     Instruction {
         /// The function block's record code.
         code: u32,
+        /// What of the record is refused.
+        form: InstructionForm,
     },
     /// A type outside the typed model.
     Type {
@@ -831,10 +834,9 @@ pub enum Feature {
     SampleRateShading,
     /// Metal's pull-model interpolation (`interpolant` fragment inputs and their
     /// `interpolate_at_center`, `_centroid`, `_sample` and `_offset` functions) in a form not
-    /// lowered: an interpolant read other than as the interpolant of one of its functions (chosen
-    /// at run time, stored or passed on), or one a mesh function writes per primitive. On a device
-    /// without `sampleRateShading` (which the `InterpolationFunction` capability needs), refused as
-    /// needing it.
+    /// lowered: an interpolant read other than as the interpolant of one of its functions (stored or
+    /// passed on). On a device without `sampleRateShading` (which the `InterpolationFunction`
+    /// capability needs), refused as needing it.
     PullModelInterpolation,
     /// The pixel's coverage (`[[sample_mask]]` read) in a fragment function that runs once per
     /// sample: Metal hands every invocation the whole pixel's coverage, while a Vulkan invocation
@@ -899,10 +901,11 @@ pub enum Feature {
     /// render-target array index or follows tessellation, or any on a device without
     /// `shaderOutputViewportIndex`, `shaderDrawParameters` and `multiViewport`.
     RasterizationRateMap,
-    /// An indirect command encoded by a shader in a form not built (a compute command, a pipeline
-    /// state, a barrier, an object or mesh buffer, a buffer's own stride, or a draw of another
-    /// primitive type than triangles), or on a device without a feature it needs (the stage's
-    /// stores, `shaderDrawParameters`).
+    /// An indirect command encoded by a shader in a form not built (a pipeline state, a compute
+    /// command's copy or imageblock size, one encoded by a vertex or fragment function, a draw's
+    /// barrier, an object or mesh buffer, a buffer's own stride, or a draw of another primitive
+    /// type than triangles), or on a device without a feature it needs (the stage's stores,
+    /// `shaderDrawParameters`).
     GpuEncodedIndirectCommands,
 
     // ---- Device ----
@@ -1016,8 +1019,8 @@ pub enum Feature {
     /// A stage whose private memory (its `thread` variables and arrays, and the constants it
     /// holds per thread) takes more Function storage a thread than the device holds correctly
     /// (`VkLimit::FunctionStorageBytesPerThread`): its measured value, or on a device not measured
-    /// the floor of 16 KiB, and for a vertex or fragment function there the 192 KiB Metal was
-    /// measured to hold. A stage with a call stack is refused as `Recursion` instead.
+    /// the floor of 16 KiB, and for a vertex, fragment, object or mesh function there the 192 KiB
+    /// Metal was measured to hold. A stage with a call stack is refused as `Recursion` instead.
     PrivateMemory,
     /// Reflection of an argument whose answer Metal's has not been measured for (`reflection`):
     /// a type the MSL type grammar does not cover, a binding kind no probe has asked Metal about
@@ -1059,6 +1062,10 @@ pub enum Feature {
     /// textures included), a read of an acceleration structure or a function table bound there, and
     /// one of an argument whose index a function constant sets.
     ProgramScopeRead,
+    /// A read of a program-scope constant that takes its value from outside the module
+    /// (`!air.external_initializations`). Metal documents no way for a program to give the value, so
+    /// what a function reads is not known.
+    ExternalInitialization,
     /// A generic pointer (MSL 4.1's `addrspace(8)`) that canonicalization cannot make a pointer of
     /// one address space, by how it comes to hold a space only the run knows
     /// ([`GenericPointer`]). Vulkan's logical addressing has no pointer that may point into either
@@ -1195,6 +1202,32 @@ pub enum ConstantRecord {
     /// the type table refuses too.
     Byte,
     /// A `ptrtoaddr` cast constant expression (`CST_CODE_CE_CAST` with `CAST_PTRTOADDR`, 13).
+    PtrToAddr,
+}
+
+/// What of an instruction record is refused (`Feature::Instruction`): the record's code says which
+/// instruction it is, and most codes have forms that are read beside the one refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum InstructionForm {
+    /// The code itself: no form of it is read.
+    Code,
+    /// An `alloca` of an argument passed `inalloca`.
+    InAlloca,
+    /// An `alloca` that is a `swifterror` value.
+    SwiftError,
+    /// A `getelementptr` over a vector of pointers or indices.
+    VectorPointers,
+    /// A `switch` whose cases are ranges.
+    CaseRanges,
+    /// An `atomicrmw` of an operation the typed model has not.
+    AtomicOperation,
+    /// A `cmpxchg` that does not state whether it is weak, as writers before LLVM 3.5 spell it: it
+    /// yields the loaded value without the success bit.
+    LoadedValueAlone,
+    /// A call's argument that is a label or metadata.
+    LabelOrMetadata,
+    /// A `ptrtoaddr` cast.
     PtrToAddr,
 }
 

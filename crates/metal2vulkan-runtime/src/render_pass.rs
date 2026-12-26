@@ -11,8 +11,8 @@
 //!   and input attachment of one subpass (`VUID-VkSubpassDescription2-layout-02528`), and depends
 //!   on itself, from colour attachment writes to input attachment reads, by region, so a barrier
 //!   may be recorded inside it. A pass takes it where each colour it attaches below that bound is
-//!   its own input ([`own_input`]): its view takes the input attachment usage and the pass renders
-//!   it in place. A draw of it reads such a colour at its own pixel in place
+//!   its own input ([`own_input`]): its view takes the input attachment usage, is of no 3D image,
+//!   and the pass renders it in place. A draw of it reads such a colour at its own pixel in place
 //!   (`crate::render_encoder`).
 //! - No inputs: the subpass takes no input attachment and has no dependency. Every other pass
 //!   takes it, and a draw of it reads an attachment through the copy form.
@@ -757,8 +757,8 @@ impl Shape {
 }
 
 /// Whether `t`, a colour attachment below `Capabilities::in_place_colors`, is its subpass's own input
-/// attachment in a pass of the own inputs form: its view takes the input attachment usage, and the
-/// pass renders it in place, not through a stand-in.
+/// attachment in a pass of the own inputs form: its view takes the input attachment usage and is
+/// of no 3D image, and the pass renders it in place, not through a stand-in.
 pub(crate) fn own_input(t: &Target) -> bool {
     t.stand_in.is_none()
         && t.attachment.aspects == vk::ImageAspectFlags::COLOR
@@ -1111,11 +1111,11 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass, defer: bool) -> Result<Begun,
     };
     let mut resolve = |r| push(resolved(r));
     let resolves: Vec<Option<u32>> =
-        match (pass.colors.iter().flatten()).any(|t| t.resolve.is_some()) {
+        match (pass.colors.iter().flatten()).any(|t| t.resolve_in_rendering().is_some()) {
             true => (pass.colors.iter())
                 .map(|t| {
                     t.as_ref()
-                        .and_then(|t| t.resolve.as_deref())
+                        .and_then(|t| t.resolve_in_rendering())
                         .map(&mut resolve)
                 })
                 .chain(pass.planes.iter().map(|_| None))

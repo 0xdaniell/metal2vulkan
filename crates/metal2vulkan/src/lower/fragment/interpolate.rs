@@ -49,6 +49,9 @@
 //!   `interpolate_at_sample(0)` at one sample equals it bit for bit, while
 //!   `interpolate_at_offset(0.5, 0.5)` differs from it in the last bits: the center read is the
 //!   center varying's, never an offset.
+//!
+//! An interpolant chosen at run time is a read of each it may be (`canon`'s `interpolant_choice` in
+//! the AIR front end), so the calls here name one parameter each.
 
 use crate::air::intrinsics::{AirIntrinsic, Fragment as AirFragment, Interpolate, InterpolateAt};
 use crate::air::ir::{Callee, InstId, InstKind, Value};
@@ -88,6 +91,11 @@ pub(super) fn select(
         .find(|p| p.param == param)
         .map(|p| p.source);
     let object = match planned {
+        // The primitive's value, wherever it is read.
+        Some(Source::Interpolant { flat: true, .. }) => {
+            let at = InterpolantAt::Center;
+            return Ok(FragmentStrategy::Interpolate(InterpolantRead { param, at }));
+        }
         Some(Source::Interpolant { link, .. }) => Some(link.object),
         Some(Source::Absent(_)) => None,
         _ => return Err(cx.invariant("an interpolation function of no interpolant")),

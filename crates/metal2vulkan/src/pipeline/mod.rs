@@ -77,6 +77,7 @@ pub(crate) mod descriptor;
 pub(crate) mod extended_blend;
 pub(crate) mod facts;
 pub(crate) mod graphics;
+mod indirect_dispatches;
 mod indirect_draws;
 pub(crate) mod interface;
 pub(crate) mod layout;
@@ -97,9 +98,9 @@ pub(crate) mod testing;
 pub(crate) mod vertex;
 
 pub use artifact::{
-    ComputePipeline, ComputePipelineMetalInfo, ModuleStats, PrecisionNote, RenderPipeline,
-    RuntimeDependency, SpecConstant, SpecializationLayout, StageModule, StrategyCensus,
-    StrategyUse,
+    ComputePipeline, ComputePipelineMetalInfo, KernelBuffers, ModuleStats, PrecisionNote,
+    RenderPipeline, RuntimeDependency, SpecConstant, SpecializationLayout, StageModule,
+    StrategyCensus, StrategyUse,
 };
 pub use descriptor::{
     ColorAttachmentDescriptor, ComputePipelineDescriptor, DynamicLibraries, FunctionDescriptor,
@@ -109,7 +110,9 @@ pub use descriptor::{
     VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
 };
 pub use graphics::{BlendState, ColorAttachmentState, GraphicsState, TessellationState};
+pub use indirect_dispatches::IndirectDispatchLayout;
 pub use indirect_draws::IndirectDrawLayout;
+pub(crate) use indirect_draws::{type_word, TypeWord};
 pub use interface::{
     AccessSet, AttributeFetch, BufferForm, BufferKind, BufferSlot, NumberedSampler, PatchDomain,
     PipelineInterface, PlacedField, PushLoc, PushPlacement, SamplerSlot, SlotInterface,
@@ -131,9 +134,9 @@ pub use lower_inputs::{
     VertexFetch, VertexFetchProjection, XrSrgbSamplers, XrSrgbState,
 };
 pub use own::{
-    own_draw, own_kernel, own_level_draw, own_ycbcr_draw, AstcDecodeBlock, ConvertedLayout,
-    ConvertedPlanes, ExecutionCounts, LevelBlock, LevelSource, OwnDrawModules, OwnKernel, SampleAspect,
-    SampleBytes, SampleWrite, TexelBytes, TexelOrder, VisibilityResults, YCbCrDraw,
+    own_draw, own_kernel, own_level_draw, own_ycbcr_draw, AstcDecodeBlock, ConvertedLayout, ConvertedPlanes,
+    ExecutionCounts, LevelBlock, LevelSource, OwnDrawModules, OwnKernel, RangeDispatches,
+    SampleAspect, SampleBytes, SampleWrite, TexelBytes, TexelOrder, VisibilityResults, YCbCrDraw,
     YCbCrStoreBlock,
 };
 pub use table::FunctionHandle;
@@ -148,11 +151,12 @@ pub use compile::{
 pub use facts::RuntimeFact;
 // The `DispatchRegion` push field's bytes, which a consumer of the identity domains pushes with
 // each dispatch, the tile a kernel's grid tiles cover a grid with (`RuntimeFact::GridTiles`), the
-// depth past which a threadgroup runs as one row (`SpecKey::DeepThreadgroup`), every
-// specialization constant a kernel's threadgroup size decides, and the count a size is checked by.
+// depth past which a threadgroup runs as one row (`SpecKey::DeepThreadgroup`), a size as a region
+// packs it, every specialization constant a kernel's threadgroup size decides, and the count a size
+// is checked by.
 pub use crate::lower::dispatch::{
-    grid_tile, nonuniform_region_bytes, region_bytes, threadgroup_constants, total_count,
-    DEEP_THREADGROUP, GRID_TILE_THREADS, NONUNIFORM,
+    grid_tile, nonuniform_region_bytes, pack_nominal, region_bytes, threadgroup_constants,
+    total_count, DEEP_THREADGROUP, GRID_TILE_THREADS, NONUNIFORM,
 };
 // A module's specialization constants made the fixed constants of their values, which a consumer
 // hands the driver in place of a `VkSpecializationInfo`.

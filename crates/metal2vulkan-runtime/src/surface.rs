@@ -3,7 +3,9 @@
 //! that writes decoded pictures into it, or an encoder that reads the pictures rt renders. Metal
 //! has no counterpart, as it has none of exports: the consumer's own path.
 //!
-//! The surface takes one of two forms, decided at its make by the device's queries alone:
+//! The surface takes one of two forms, decided at its make by the device's queries, and by the
+//! driver-bug row `floor::DriverBug::OpaqueSurfaceCompression`, which takes an opaque handle's to
+//! the copy form:
 //!
 //! - **In place.** Each plane's texture is a linear image in the shared memory, laid where the
 //!   answer says. A dma-buf's planes are images of the DRM format modifier
@@ -33,6 +35,7 @@ use crate::device::{Core, Device};
 use crate::error::{Error, Limit, Refusal};
 use crate::export::{Export, ExportHandle};
 use crate::facts::ImageQuery;
+use crate::floor::DriverBug;
 use crate::handed::{Aliases, Handed};
 use crate::hazard::HeapId;
 #[cfg(unix)]
@@ -196,10 +199,14 @@ pub enum SurfaceForm {
 }
 
 /// No Metal counterpart: why a surface took the copy form, decided by the device's queries and
-/// the images it made.
+/// the images it made, or by a row of the driver-bug table.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SurfaceCopy {
+    /// A driver-bug row that applies to the device's driver
+    /// ([`DriverBug::OpaqueSurfaceCompression`]): its linear images read other bytes than another
+    /// API wrote into an opaque handle's memory.
+    DriverBug(DriverBug),
     /// A dma-buf on a device without `VK_EXT_image_drm_format_modifier`.
     NoModifier,
     /// The plane's format in the handle's tiling (`DRM_FORMAT_MOD_LINEAR` for a dma-buf, `LINEAR`
@@ -1117,7 +1124,8 @@ impl Device {
     /// dma-buf's import).
     ///
     /// **Form.** In place where the device's queries and the images made hold the layout exactly
-    /// (the crate's guide says what each handle asks); else the copy form, whose reason the
+    /// (the crate's guide says what each handle asks) and no driver-bug row says that the driver
+    /// reads such images wrong; else the copy form, whose reason the
     /// answer names, laid alike at the tightest pitch the multiples allow. Decided at the make.
     /// The call makes no submission and waits for nothing. The memory is the runtime's until its
     /// making: in place, each plane's image moves out of the undefined layout to the general one
@@ -1196,11 +1204,16 @@ impl Device {
             pitch_multiple: spec.pitch_multiple,
             start_multiple: spec.start_multiple,
         }))?;
-        let in_place = |plans: &[PlanePlan]| match handle {
-            ExportHandle::DmaBuf if !core.exports.modifiers => Ok(Err(SurfaceCopy::NoModifier)),
-            #[cfg(unix)]
-            ExportHandle::DmaBuf => self.dma_buf_in_place(spec, plans, multiple),
-            _ => self.opaque_in_place(spec, plans, multiple),
+        let bug = DriverBug::OpaqueSurfaceCompression;
+        let bug = (!handle.foreign() && core.has_bug(bug)).then_some(bug);
+        let in_place = |plans: &[PlanePlan]| match bug {
+            Some(bug) => Ok(Err(SurfaceCopy::DriverBug(bug))),
+            None => match handle {
+                ExportHandle::DmaBuf if !core.exports.modifiers => Ok(Err(SurfaceCopy::NoModifier)),
+                #[cfg(unix)]
+                ExportHandle::DmaBuf => self.dma_buf_in_place(spec, plans, multiple),
+                _ => self.opaque_in_place(spec, plans, multiple),
+            },
         };
         #[cfg(unix)]
         let modified = match spec.modifiers.is_empty() {
@@ -1220,7 +1233,8 @@ impl Device {
             Ok(_)
                 | Err(SurfaceCopy::Tiling { .. }
                     | SurfaceCopy::Usage { .. }
-                    | SurfaceCopy::NoModifier)
+                    | SurfaceCopy::NoModifier
+                    | SurfaceCopy::DriverBug(_))
         );
         if !laid && plans.iter().any(|plan| plan.looped || plan.inputs) {
             let plain: Vec<PlanePlan> = (plans.iter())

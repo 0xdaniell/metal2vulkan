@@ -153,7 +153,7 @@ fn call_observes(callee: &Callee) -> bool {
             Fragment::Discard
             | Fragment::MapCoordinates { .. }
             | Fragment::NumSamples { .. }
-            | Fragment::SamplePosition,
+            | Fragment::SamplePosition { .. },
         )
         | AirIntrinsic::Tensor(_)
         | AirIntrinsic::AccelerationStructure(_)
@@ -172,6 +172,7 @@ fn call_observes(callee: &Callee) -> bool {
         | AirIntrinsic::VectorData(_)
         | AirIntrinsic::Shuffle(_)
         | AirIntrinsic::OpenClMath(_)
+        | AirIntrinsic::PackedNumbers(_)
         | AirIntrinsic::PointerSpace(_)
         | AirIntrinsic::PatchControlPoints
         | AirIntrinsic::Texture(_)

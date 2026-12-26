@@ -476,6 +476,15 @@ impl<'a> SelectCx<'a> {
             && self.profile.binds_kernel_buffers()
     }
 
+    /// Whether buffer slot `slot` is held to no more than its accesses need, a multiple of 4: the
+    /// dispatch or the draw binds it so (`LoweringInputs::word_bound_buffers`), or it is a kernel's
+    /// slot an indirect command may bind (`LoweringInputs::indirect_records`), at an address no
+    /// consumer checks against the kernel.
+    pub fn word_bound(&self, slot: &SlotRef) -> bool {
+        self.inputs.word_bound_buffers.contains(slot)
+            || self.inputs.indirect_records && slot.stage == Stage::Kernel
+    }
+
     /// The alignment proven for every byte offset at which pointer value `v` reaches its word
     /// memory ([`MemoryPlan::proven_align`]), a buffer's bind address held to what its accesses
     /// state where [`holds_stated`](Self::holds_stated).
@@ -824,6 +833,14 @@ fn route_air(cx: &SelectCx<'_>, op: &AirIntrinsic, decl: FuncId) -> Route {
         ),
         // And every one of these its arithmetic.
         A::OpenClMath(_) => Route::Refuse(invariant("a maths function survived canonicalization")),
+        // And every packed numbers' function its own, but a pack whose rounding or saturation is no
+        // constant, which MSL cannot spell, and an extract whose first number is none or no whole
+        // number of extracts in, whose pipeline Metal refuses.
+        A::PackedNumbers(_) => Route::Refuse(
+            Unsupported::not_implemented(Feature::Lowering(LowerFamily::Arith))
+                .naming(decl_name(cx, decl))
+                .into(),
+        ),
         A::PatchControlPoints => Route::Family(LowerFamily::Tessellation),
         // Canonicalization answers every space query of a generic pointer (`canon::generic`).
         A::PointerSpace(_) => Route::Refuse(invariant(
@@ -1074,7 +1091,7 @@ pub fn selector_form(
 /// stacks among them, and each
 /// constant held as a `Private` variable that an access indexes at run time), may take a thread
 /// up to `device::function_storage::ceiling`: the profile's `function_storage`, or Metal's 192 KiB
-/// for a vertex or fragment function. Past it the entry is `Unsupported{PrivateMemory}`, or
+/// for a function of a render pipeline. Past it the entry is `Unsupported{PrivateMemory}`, or
 /// `Unsupported{Recursion}` with a call stack, needing more. Past the profile's own value (the
 /// floor, 16 KiB) an entry within that ceiling records `PrecisionNote::FunctionStorageAssumed`,
 /// which it returns. A private arena past its `u32` offsets is first the translator's own bound, a
@@ -1547,6 +1564,8 @@ fn finish(
 
     // An object function's partial threadgroups read its region; so do a kernel's under its input.
     mesh::plan_partial_groups(&mut cx)?;
+    // A kernel an indirect command dispatches reads its regions of its command's record.
+    stage_io::record::plan_kernel(&mut cx);
     let slots = access::finish_slots(&mut cx, m)?;
     if let Some(body) = (cx.entry.module.func(cx.entry.func)).and_then(|f| f.body.as_ref()) {
         cx.families.access.joined = access::joined::plan(&cx, &sel.strategy, body, m)?;
@@ -1559,7 +1578,12 @@ fn finish(
     }
 
     texture::push_sizes(&mut cx);
-    let placement = push::place(stage, push::base(&cx), p.push_window(), &cx.push);
+    let mut placement = push::place(stage, push::base(&cx), p.push_window(), &cx.push);
+    // A vertex function reads the slots its commands bind past its push window in its command's
+    // record. The field that finds it lies past every slot's word, so no pushed field moves.
+    if stage_io::record::plan_spilled_slots(&mut cx, &placement) {
+        placement = push::place(stage, push::base(&cx), p.push_window(), &cx.push);
+    }
     access::accept_placement(&cx, &placement)?;
     // On the floor every stage that pushes more than one short field ends with its tail, a hole
     // above the others, so every load a driver widens from them stays inside its upload.
@@ -1665,7 +1689,7 @@ fn identity_unsourced(f: &RuntimeFact) -> bool {
 /// integer channel widths, its level count
 /// and the first element of its levels' run in set 1's storage array (`PushField::TextureLevels`,
 /// `PushField::TextureLevelBase`), the compute
-/// encoder's stage-in region (`PushField::StageInRegion`) and the stride a kernel's stage-in layout
+/// encoder's stage-in region's address (`PushField::StageInRegionAddress`) and the stride a kernel's stage-in layout
 /// of `MTLBufferLayoutStrideDynamic` reads its buffer's bind at (`PushField::StageInStride`), the
 /// stride of a vertex layout whose
 /// attributes the function pulls (`PushField::VertexBufferStride`): a post-tessellation function's
@@ -1748,7 +1772,7 @@ fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
         | PushField::BicubicTexels(_)
         | PushField::TextureRows(_)
         | PushField::ConstexprSampler(_)
-        | PushField::StageInRegion
+        | PushField::StageInRegionAddress
         | PushField::StageInStride(_)
         | PushField::VertexBufferStride(_)
         | PushField::AlphaTestReference
@@ -1766,7 +1790,9 @@ fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
         | PushField::IndirectSequence
         | PushField::IndirectBase
         | PushField::IndirectRecords
-        | PushField::IndirectLayout => true,
+        | PushField::IndirectLayout
+        | PushField::CommandStrides
+        | PushField::CommandHeader => true,
         PushField::TessellationFactorInstanceStride
         | PushField::TessellationFactorScale
         | PushField::PatchControlPoints

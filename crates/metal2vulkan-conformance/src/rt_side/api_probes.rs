@@ -7,7 +7,7 @@
 
 use super::events::{of_rt, read, settled};
 use super::reflection::all;
-use super::{RtSide, QUEUE_COMMAND_BUFFERS};
+use super::{host_address, RtSide, QUEUE_COMMAND_BUFFERS};
 use crate::api_probes::{
     chain_words, listened, ramp, ApiProbe, Encoders, Facts, ADDED, ASKED_OF_THE_GPU, ASKED_REACHED,
     ASKED_TOGETHER, BOUND, CHANGED, DRAWING, FRAMES, GPU_SIGNALS, HELD_AT, HOST_SETS, KERNEL,
@@ -65,8 +65,7 @@ pub(super) fn write_words(buffer: &rt::Buffer, at: usize, words: &[u32]) -> Answ
 
 /// The same, as bytes.
 pub(super) fn write_bytes(buffer: &rt::Buffer, at: usize, bytes: &[u8]) -> Answer<()> {
-    let to = (buffer.contents())
-        .ok_or_else(|| Failure::named("NoContents", "a buffer the host does not reach"))?;
+    let to = host_address(buffer)?;
     // SAFETY: the probe made the buffer to hold these bytes from `at`.
     unsafe {
         std::ptr::copy_nonoverlapping(
@@ -166,7 +165,9 @@ impl RtSide<'_> {
                 if at > 0 && encoders == Encoders::OfTheirOwn {
                     made.push(queue.command_buffer().map_err(of_rt)?);
                 }
-                let command_buffer = made.last().expect("one was made above");
+                // A pass is cut only where nothing before it waits for its commit.
+                let alone = made.len() == 1;
+                let command_buffer = made.last_mut().expect("one was made above");
                 let after = (at > 0 && by_fence).then(|| &fences[at - 1]);
                 match at {
                     0 | 2 => {
@@ -210,6 +211,9 @@ impl RtSide<'_> {
                         encoder.set_render_pipeline_state(&drawing).map_err(of_rt)?;
                         (encoder.set_vertex_buffer(Some(&params), 0, 0)).map_err(of_rt)?;
                         (encoder.set_fragment_buffer(Some(&params), 16, 0)).map_err(of_rt)?;
+                        if alone {
+                            self.ahead_of_a_draw(&queue, command_buffer, &mut encoder)?;
+                        }
                         (encoder.draw_primitives(rt::PrimitiveType::Triangle, 0, 6, 1, 0))
                             .map_err(of_rt)?;
                         if by_fence {

@@ -23,15 +23,15 @@ use crate::pipeline::descriptor::{
 use crate::pipeline::sym::{SampledType, SlotRef, VaryingKey};
 use crate::vk;
 
-/// The state a function's `BGR10_XR_sRGB` textures at slots are sampled under, which picks the filter
+/// The state a function's `BGR10_XR_sRGB` and `BGRA10_XR_sRGB` textures at slots are sampled under, which picks the filter
 /// of their decoded texels it holds (`LoweringInputs::xr_srgb_state`). The default says nothing of
 /// it, and holds of every state: the function then holds the filter of any.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct XrSrgbState {
-    /// Every such texture reads a channel in each color lane and 1 in alpha, as one of no swizzle
-    /// does.
+    /// Every such texture is of `BGR10_XR_sRGB` and reads a channel in each color lane and 1 in
+    /// alpha, as one of no swizzle does.
     pub channels: bool,
     /// Every such texture holds one mip level.
     pub one_level: bool,
@@ -239,6 +239,14 @@ pub struct LoweringInputs {
     /// compiles as without it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub indirect_range: bool,
+    /// The buffers whose attributes the vertex function fetches at the stride its command's record
+    /// holds (`IndirectDrawLayout::vertex_stride`, found by `PushField::CommandStrides`) where the
+    /// command binds them itself, and at `PushField::VertexBufferStride` elsewhere: those of a
+    /// layout of `MTLBufferLayoutStrideDynamic`, stepped by vertex or by instance, in a pipeline
+    /// made for indirect command buffers. `Device::compile_render_pipeline` sets it beside
+    /// [`indirect_range`](Self::indirect_range). Empty for any other function.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub command_strides: BTreeSet<u32>,
     /// The function finds what an indirect command states in the command's own record
     /// (`VariantKey::indirect_records`, `IndirectDrawLayout`), for a consumer that runs an
     /// execution as multi-draws over the records: the record of command `DrawIndex` plus
@@ -252,6 +260,15 @@ pub struct LoweringInputs {
     /// a record of zeros, and reads its own slots and builtins.
     /// `Device::compile_render_variant` sets it for the vertex function, and for a fragment
     /// function with buffer arguments behind one compiled under it. Needs `shaderDrawParameters`.
+    ///
+    /// A kernel compiled under it is one that a command of an indirect command buffer dispatches
+    /// (`IndirectDispatchLayout`), pushed its own command's record at `PushField::IndirectRecords`
+    /// with `PushField::IndirectLayout`: a buffer slot the command binds itself is at the record's
+    /// word, any other at its pushed one, each reached by its address and held to a multiple of 4;
+    /// and its dispatch's region and its stage-in region are the record's, with no
+    /// `PushField::DispatchRegion` and no `PushField::StageInRegionAddress`. `metal2vulkan-runtime` sets
+    /// it for the kernel of a compute pipeline state an execution runs, and never for a direct
+    /// dispatch's.
     #[cfg_attr(feature = "serde", serde(default))]
     pub indirect_records: bool,
     /// How each color attachment of the fragment function's render pipeline holds what the function
@@ -642,15 +659,16 @@ pub struct LoweringInputs {
     /// without either of the two it changes nothing.
     #[cfg_attr(feature = "serde", serde(default))]
     pub two_plane_srgb: bool,
-    /// Texture slots bound to a texture of `BGR10_XR_sRGB`, whose image holds `BGR10_XR`'s codes
+    /// Texture slots bound to a texture of `BGR10_XR_sRGB` or `BGRA10_XR_sRGB`, whose image holds
+    /// the linear twin's codes
     /// (`metal::format::FormatEmulation::ExtendedRangeUnorm`): under the identity domains each read,
     /// sample and gather of a `float` or `half` sampled colour image at such a slot takes its mapped
-    /// colours through the signed sRGB transfer where the slot's resource ID's word names the format
+    /// colours through the signed sRGB transfer where the slot's resource ID's word names one
     /// (`lower::texture::extended_unorm`). A filtered sample of a 2D or 2D array texture there takes
     /// a filter of the decoded texels in a function of at most 16 of them
     /// ([`xr_srgb_state`](Self::xr_srgb_state)); any other decodes the device's filter of the codes
     /// (`PrecisionNote::SrgbTexelDecode`). A function lowered
-    /// without the slot holds no transfer and reads such a texture's raw UNORM fields. A slot of
+    /// without the slot holds no transfer and leaves it out of such a texture's reads. A slot of
     /// another image type or access is ignored.
     #[cfg_attr(feature = "serde", serde(default))]
     pub xr_srgb_slots: BTreeSet<SlotRef>,
@@ -661,9 +679,9 @@ pub struct LoweringInputs {
     /// `xr_srgb_slots` names a slot.
     #[cfg_attr(feature = "serde", serde(default))]
     pub xr_srgb_state: XrSrgbState,
-    /// The function may reach a texture of `BGR10_XR_sRGB` through a handle (an argument buffer's
+    /// The function may reach a texture of `BGR10_XR_sRGB` or `BGRA10_XR_sRGB` through a handle (an argument buffer's
     /// texture, a resource ID), as [`xr_srgb_slots`](Self::xr_srgb_slots) names one at a slot: under
-    /// the identity domains each texture handle it loads carries whether its texture is of the
+    /// the identity domains each texture handle it loads carries whether its texture is of either
     /// format, and each such read, sample and gather through a handle takes the transfer where it
     /// is, a sample after the device's filter of the codes. A function that reaches no such image
     /// through a handle (`StageInterface::handle_float_images`) compiles as without it.
@@ -978,13 +996,13 @@ impl ExtendedUnormBlend {
     }
 
     /// Whether this blend stores its source as it is at an attachment of `pf`: one and zero,
-    /// added, for the color, and for the alpha of `BGRA10_XR` (`BGR10_XR` stores no alpha, and
+    /// added, for the color, and for the alpha of a `BGRA10_XR` format (`BGR10_XR` stores no alpha, and
     /// `RGB10A8_2P_XR10` its alpha in its alpha plane, [`stores_alpha`](Self::stores_alpha)).
     pub(crate) fn stores_source(&self, pf: metal::PixelFormat) -> bool {
         use metal::{BlendFactor as F, BlendOperation as O};
         let identity = |src, dst, op| (src, dst, op) == (F::One, F::Zero, O::Add);
         identity(self.source_rgb, self.destination_rgb, self.rgb_operation)
-            && (pf != metal::PixelFormat::BGRA10XR || self.stores_alpha())
+            && (!metal::format::ExtendedRange::alpha_codes(pf) || self.stores_alpha())
     }
 
     /// Whether this blend's alpha stores its source as it is: one and zero, added.

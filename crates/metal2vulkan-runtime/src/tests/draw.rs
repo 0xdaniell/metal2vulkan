@@ -3712,10 +3712,13 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
 
     /// How [`two_instances`] draws its instances. An indirect draw's arguments are copied into
     /// place, 16 bytes into their buffer, by a blit earlier in its command buffer.
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Drawn {
         /// `draw_primitives` of two instances.
         Direct,
+        /// The same behind two of its kind from base instance 0, which leave the encoder's next
+        /// draw as little to ask as their state lets it.
+        Behind,
         /// `draw_primitives_indirect`, of `count` instances.
         Indirect { count: u32 },
         /// `draw_indexed_primitives_indirect` of two instances: index 1 on of 16-bit indices
@@ -3763,7 +3766,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
         // The indirect arguments: Metal's words, written by the host into one buffer and copied
         // by the GPU into another, which the draw reads.
         let words: Vec<u32> = match drawn {
-            Drawn::Direct => Vec::new(),
+            Drawn::Direct | Drawn::Behind => Vec::new(),
             Drawn::Indirect { count } => vec![3, count, 1, base_instance],
             Drawn::IndexedIndirect => vec![3, 2, 1, 1, base_instance],
         };
@@ -3787,6 +3790,12 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
         let triangle = PrimitiveType::Triangle;
         let drawn = match drawn {
             Drawn::Direct => encoder.draw_primitives(triangle, 1, 3, 2, base_instance),
+            Drawn::Behind => {
+                for _ in 0..2 {
+                    draw(encoder.draw_primitives(triangle, 1, 3, 2, 0));
+                }
+                encoder.draw_primitives(triangle, 1, 3, 2, base_instance)
+            }
             Drawn::Indirect { .. } => encoder.draw_primitives_indirect(triangle, &arguments, 16),
             Drawn::IndexedIndirect => {
                 let indices = IndexBuffer {
@@ -3913,24 +3922,26 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
             for (at, words) in from_zero.iter().enumerate() {
                 assert_eq!(*words, [0xA0, 1, 1, 1], "{name}: from 0: texel {at}");
             }
-            match two_instances(name, &device, &state, 1, Drawn::Direct) {
-                Ok(texels) => {
-                    assert!(nonzero, "{name}: a base instance of 1 drew");
-                    for (at, words) in texels.iter().enumerate() {
-                        assert_eq!(
-                            *words,
-                            [0xA1, 1, upper_or_lower(at), 1],
-                            "{name}: from 1: texel {at}"
-                        );
+            for drawn in [Drawn::Direct, Drawn::Behind] {
+                match two_instances(name, &device, &state, 1, drawn) {
+                    Ok(texels) => {
+                        assert!(nonzero, "{name}: a base instance of 1 drew");
+                        for (at, words) in texels.iter().enumerate() {
+                            assert_eq!(
+                                *words,
+                                [0xA1, 1, upper_or_lower(at), 1],
+                                "{name}: from 1, {drawn:?}: texel {at}"
+                            );
+                        }
+                        println!("{name}: at rate 2, the first mark from base instance 0 and the second from 1");
                     }
-                    println!("{name}: at rate 2, the first mark from base instance 0 and the second from 1");
+                    Err(Error::Unsupported(Gap::Draw {
+                        kind: DrawKind::DividedBaseInstance,
+                    })) if !nonzero => {
+                        println!("{name}: at rate 2, the first mark from base instance 0; base instance 1 refused");
+                    }
+                    Err(other) => panic!("{name}: from base instance 1: {other}"),
                 }
-                Err(Error::Unsupported(Gap::Draw {
-                    kind: DrawKind::DividedBaseInstance,
-                })) if !nonzero => {
-                    println!("{name}: at rate 2, the first mark from base instance 0; base instance 1 refused");
-                }
-                Err(other) => panic!("{name}: from base instance 1: {other}"),
             }
         });
     }
@@ -6515,17 +6526,17 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr add
     /// The most user-space instructions a draw of [`HELD_ENCODERS`] encoders of [`HELD_DRAWS`]
     /// draws may retire on the encoding thread, each encoder's open, setters and end included, on
     /// a device opened without the validation layer, in an optimised build, every encoder setting
-    /// the same values: lavapipe's 8 611 in the lavapipe image (llvmpipe, LLVM 23.1.1, 128 bits,
+    /// the same values: lavapipe's 8 661 in the lavapipe image (llvmpipe, LLVM 23.1.1, 128 bits,
     /// on an AMD Zen 4), plus 50. A change that adds more to a draw goes over it, and a draw's
     /// count moves by up to 26 between commits that change nothing of it: a commit that means to
     /// add more, or that takes some away, sets the bar anew. No card measured it: an RTX 5080
     /// Laptop GPU, an RTX 3090, an RTX 2080, an Iris Xe, a Radeon 780M, an RX 7900 XTX and an RX 550
     /// have no count of it, so it holds where the device's type is a CPU's (lavapipe's) alone.
-    const HELD_STATE_INSTRUCTIONS: u64 = 8_661;
+    const HELD_STATE_INSTRUCTIONS: u64 = 8_711;
 
-    /// The same, the encoders setting cull `Back` and `None` in turn: lavapipe's 8 660 in the
+    /// The same, the encoders setting cull `Back` and `None` in turn: lavapipe's 8 711 in the
     /// lavapipe image, plus 50, measured on no card.
-    const HELD_STATE_ALTERNATING_INSTRUCTIONS: u64 = 8_710;
+    const HELD_STATE_ALTERNATING_INSTRUCTIONS: u64 = 8_761;
 
     /// The user-space instructions a draw retires on the encoding thread in work shaped as the
     /// middle of the recorded streams ([`HELD_ENCODERS`]): 32 command buffers of 3 render encoders

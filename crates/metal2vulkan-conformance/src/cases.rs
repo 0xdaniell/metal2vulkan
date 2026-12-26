@@ -47,6 +47,7 @@ pub mod asked_more;
 pub mod asked_once;
 pub mod astc_textures;
 pub mod attached_depth_reads;
+pub mod attribute_classes;
 pub mod attribute_formats;
 pub mod attribute_strides;
 pub mod bicubic_samples;
@@ -72,6 +73,7 @@ pub mod buffer_textures;
 pub mod chain_probes;
 pub mod chroma_pairs;
 pub mod color_attachment_maps;
+pub mod color_chains;
 pub mod color_hand_overs;
 pub mod color_write_masks;
 pub mod command_buffer_errors;
@@ -184,6 +186,7 @@ pub mod host_writes;
 pub mod imageblock_cells;
 pub mod imageblock_sizes;
 pub mod imageblock_slice_past_grid;
+pub mod indirect_command_changes;
 pub mod indirect_command_depth;
 pub mod indirect_command_states;
 pub mod indirect_commands;
@@ -193,6 +196,7 @@ pub mod int_attributes;
 pub mod integer_color_outputs;
 pub mod integer_storage_writes;
 pub mod kernel_encoded_commands;
+pub mod kernel_encoded_dispatches;
 pub mod kernel_words;
 pub mod late_aspect_stores;
 pub mod layered_attachment_reads;
@@ -223,18 +227,21 @@ pub mod mesh_ids_and_indices;
 pub mod mesh_lines;
 pub mod mesh_members;
 pub mod mesh_narrower_inputs;
+pub mod mesh_object_lengths;
 pub mod mesh_partial_barriers;
 pub mod mesh_pipeline_descriptors;
 pub mod mesh_pipeline_reflection;
 pub mod mesh_point_sizes;
 pub mod mesh_resources;
 pub mod mesh_simd_groups;
+pub mod multisample_reads;
 pub mod nan_integer_conversions;
 pub mod nearest_positions;
 pub mod nil_layers;
 pub mod nil_texture_slots;
 pub mod norm_storage_writes;
 pub mod objects_let_go;
+pub mod once_set_bindings;
 pub mod one_level_filters;
 pub mod one_pass_limits;
 pub mod open_gl_passes;
@@ -430,6 +437,7 @@ pub mod wide_points;
 pub mod write_after_read;
 pub mod written_buffers;
 pub mod xr10_surface_planes;
+pub mod ycbcr_bytes;
 pub mod ycbcr_converted_targets;
 pub mod ycbcr_gathers;
 pub mod ycbcr_minify;
@@ -466,6 +474,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
             stage_in_regions::stage_in_region_unset(),
         ]),
         boxed([stage_in_regions::StageInRegionReads]),
+        boxed([stage_in_regions::StageInRegionWritten]),
         boxed(compressed_decode::all()),
         boxed(etc_textures::all()),
         boxed(astc_textures::all()),
@@ -577,6 +586,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed([mesh_point_sizes::MeshPointSizes]),
         boxed(mesh_resources::all()),
         boxed([mesh_simd_groups::MeshSimdGroups]),
+        boxed([mesh_object_lengths::MeshObjectLengths]),
         boxed([mesh_clip_distances::MeshClipDistances]),
         boxed([mesh_ids_and_indices::MeshIdsAndIndices]),
         boxed([mesh_narrower_inputs::MeshNarrowerInputs]),
@@ -624,6 +634,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed([scheduled_handlers::WithAnEncoderOpen]),
         chroma_pairs::all(),
         ycbcr_textures::all(),
+        boxed(ycbcr_bytes::all()),
         boxed(two_plane_usages::all()),
         boxed(ycbcr_minify::all()),
         ycbcr_gathers::all(),
@@ -644,6 +655,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed([self_pointing_structs::SelfPointingReflection]),
         boxed(linked_functions::all()),
         boxed([debug_info_library::DebugInfoLibrary]),
+        boxed(debug_info_library::of_globals()),
         boxed(queue_orders::all()),
         boxed(refusals::all()),
         boxed(surface_turns::all()),
@@ -735,6 +747,8 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(frame_queues::all()),
         boxed(frame_rounds::all()),
         boxed(indirect_command_states::all()),
+        boxed(indirect_command_changes::all()),
+        boxed(kernel_encoded_dispatches::all()),
         boxed(color_attachment_maps::all()),
         boxed(cube_reads::all()),
         boxed(long_threadgroups::all()),
@@ -755,6 +769,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         sample_position_reads::all(),
         boxed(fetch_ordered::all()),
         boxed([fetch_commands::FetchCommands]),
+        boxed([color_chains::ColorChains]),
         boxed(srgb_fetch::all()),
         boxed(shader_handles::all()),
         boxed(shader_words::all()),
@@ -804,9 +819,11 @@ pub fn all() -> Vec<Box<dyn Case>> {
         stencil_resolved_sample::all(),
         boxed([resolve_one_aspect::ResolveOneAspect]),
         boxed([late_aspect_stores::LateAspectStores]),
+        boxed(multisample_reads::all()),
         boxed(pull_model_reads::all()),
         boxed([whole_copy_pairs::WholeCopyPairs]),
         boxed([vertex_unread_attributes::VertexUnreadAttributes]),
+        attribute_classes::all(),
         target_views::all(),
         drawn_textures::all(),
         bicubic_samples::all(),
@@ -864,6 +881,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(extended_range_offsets::all()),
         boxed(own_color_types::all()),
         boxed(refused_constants::all()),
+        boxed(once_set_bindings::all()),
         viewport_cuts::all(),
         viewport_maps::all(),
     ];

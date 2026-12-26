@@ -370,7 +370,9 @@ impl BlitCommandEncoder {
     /// [`copy_from_buffer_to_buffer`](Self::copy_from_buffer_to_buffer) does (the same bytes copy
     /// nothing), and one between a texture buffer and another texture copies its row in its
     /// buffer as [`copy_from_buffer`](Self::copy_from_buffer) or
-    /// [`copy_from_texture_to_buffer`](Self::copy_from_texture_to_buffer) does.
+    /// [`copy_from_texture_to_buffer`](Self::copy_from_texture_to_buffer) does. Two textures over
+    /// surfaces of two YCbCr planes ([`Buffer::new_ycbcr_texture`]) copy both planes, by a copy
+    /// each, their chroma planes the pairs of the region's texels.
     ///
     /// Where either is a texture of `Memoryless` storage, whatever the size, the call records
     /// nothing and answers `Ok`, and the command buffer fails with
@@ -380,7 +382,9 @@ impl BlitCommandEncoder {
     /// Err: [`Refusal::OtherDevice`] for another device's texture;
     /// [`Refusal::TextureRegion`] for a level, slice or region outside either texture or off its
     /// format's block grid;
-    /// [`Refusal::TextureCopyMismatch`]; [`Gap::TextureCopy`]; [`Gap::OverlappingCopy`], counted,
+    /// [`Refusal::TextureCopyMismatch`]; [`Gap::TextureCopy`]; [`Gap::TextureBytes`] of
+    /// [`TextureBytesCause::YCbCrPlanes`] for a region of a texture over two YCbCr planes that
+    /// covers a part of a chroma pair's texels; [`Gap::OverlappingCopy`], counted,
     /// for regions of two textures over one buffer whose rows meet where neither a cut along one
     /// axis nor rows one at a time order them (one destination row on a source row before its own
     /// and another on one after its own), and for a whole level into a whole level between two
@@ -426,6 +430,10 @@ impl BlitCommandEncoder {
         let Some(copy) = texture_copy(&sides.0, from, size, &sides.1, to, same)? else {
             return Ok(());
         };
+        let chroma = (
+            source.chroma_place(from.origin, size)?,
+            destination.chroma_place(to.origin, size)?,
+        );
         if copy.slabs.is_none() {
             let pixel_format = sides.0.descriptor.pixel_format;
             return Err(Error::Unsupported(Gap::OverlappingCopy { pixel_format }));
@@ -441,7 +449,19 @@ impl BlitCommandEncoder {
             return self.copy_through_a_block((source, destination), into, &copy, &moves, unit);
         }
         let commands = copy.regions().map(|region| [region]);
-        self.record_texture_copies(source, destination, into, copy.layouts(), &moves, commands)
+        self.record_texture_copies(source, destination, into, copy.layouts(), &moves, commands)?;
+        // Two textures held as their planes copy their chroma planes too, as this call does.
+        match chroma {
+            (Some((source, from, size)), Some((destination, to, _))) => {
+                let at = |origin| TexturePlace {
+                    slice: 0,
+                    level: 0,
+                    origin,
+                };
+                self.copy_from_texture(&source, at(from), size, &destination, at(to))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Whether the device copies `copy`, of `pixel_format`, between images of its two textures'
@@ -539,7 +559,8 @@ impl BlitCommandEncoder {
     /// copy reaches the destination.
     ///
     /// Err: [`Gap::TextureCopy`] for the stencil of a multisample texture where the driver copies
-    /// part of it (`floor::DriverBug::MultisampleStencilCopy`); [`Error::Vulkan`] where the command buffer
+    /// part of it (`floor::DriverBug::MultisampleStencilCopy`) and for two multisample images of
+    /// two formats on one that loses the device (`floor::DriverBug::MultisampleFormatCopy`); [`Error::Vulkan`] where the command buffer
     /// cannot record.
     #[inline(always)]
     fn record_texture_copies(
@@ -552,7 +573,7 @@ impl BlitCommandEncoder {
         commands: impl Iterator<Item = impl AsRef<[vk::ImageCopy]>>,
     ) -> Result<(), Error> {
         let (core, building) = self.parts();
-        stencil_copies(core, source.descriptor())?;
+        samples_copied(core, source, destination)?;
         let command = building.touch(&[
             (
                 Touched::Texture(source, Reached::Texture(source.object())),
@@ -1610,7 +1631,7 @@ impl BlitCommandEncoder {
         Ok(())
     }
 
-    /// `resetCommandsInBuffer:withRange:`: commands `range` of `buffer` reset, each drawing nothing
+    /// `resetCommandsInBuffer:withRange:`: commands `range` of `buffer` reset, each running nothing
     /// with every slot bound to nothing, by copies from the device's template of reset commands of
     /// the buffer's layout (`crate::indirect`): one `vkCmdCopyBuffer`, a region for each run of
     /// as many commands as the template holds, between a fill's two barriers. An empty range
@@ -1686,17 +1707,19 @@ impl BlitCommandEncoder {
     /// records until it retires.
     ///
     /// Err: [`Refusal::OtherDevice`] for another device's buffer; [`Refusal::CommandRange`] for a
-    /// range past either buffer's commands; [`Refusal::CommandSlots`] for two buffers whose
-    /// commands hold different numbers of buffer slots; [`Refusal::CommandStates`] for a buffer
-    /// whose commands inherit the encoder's pipeline state and one whose commands set their own;
+    /// range past either buffer's commands; [`Refusal::CommandKind`] for a buffer of draws and one
+    /// of dispatches; [`Refusal::CommandSlots`] for two buffers whose commands hold different
+    /// numbers of buffer slots, or of which one's alone hold strides
+    /// (`supportDynamicAttributeStride`); [`Refusal::CommandStates`] for a buffer whose commands
+    /// inherit the encoder's pipeline state and one whose commands set their own;
     /// [`Gap::IndirectCommandBuffers`] of
     /// [`IndirectCommandsKind::StateAfterExecution`](crate::IndirectCommandsKind::StateAfterExecution)
-    /// for a copy of another pipeline state, primitive type or stride over a command that another
-    /// command buffer not yet committed executes or copies, and of
-    /// [`IndirectCommandsKind::WrittenByFunction`](crate::IndirectCommandsKind::WrittenByFunction)
-    /// for one of a primitive type other than triangles, or of a stride, into a buffer a command
-    /// buffer not yet committed declares with a write; [`Limit::OverlappingCopy`] for commands of
-    /// one buffer copied so few places on that it takes more than 65,536 copies; [`Error::Vulkan`]
+    /// for a copy of another pipeline state, primitive type or barrier over a command that another
+    /// command buffer not yet committed executes or copies, and for one of commands that functions
+    /// may have given what they gave none of `destination`'s, a primitive type or a threadgroup
+    /// size among it, while such a command buffer, or one of another queue not yet complete,
+    /// executes or copies some of `destination`'s; [`Limit::OverlappingCopy`] for commands of one
+    /// buffer copied so few places on that it takes more than 65,536 copies; [`Error::Vulkan`]
     /// where the command buffer cannot record.
     pub fn copy_indirect_command_buffer(
         &mut self,
@@ -1711,33 +1734,40 @@ impl BlitCommandEncoder {
         }
         let copied = source_range.clone();
         let copy = command_copy(source, source_range, destination, destination_index)?;
-        let Some(chunks) = copy else {
+        if copy.iter().all(Option::is_none) {
             return Ok(());
-        };
+        }
         let by = building.uncommitted();
         let into = (destination.states(), destination.size());
         let first = CommandStates::copy(by, source.states(), copied, into, destination_index)?;
         destination.keeps(first);
         building.keep_commands(source);
         building.keep_commands(destination);
-        let copies = chunks.regions().map(|region| vec![region]);
+        // The commands of a chunk of the records are those of the chunk of what lies past them.
+        let mut parts = copy.map(|chunks| chunks.into_iter().flat_map(BufferChunks::regions));
+        let copies = std::iter::from_fn(move || {
+            let regions = Vec::from_iter(parts.iter_mut().filter_map(Iterator::next));
+            (!regions.is_empty()).then_some(regions)
+        });
         let (from, to) = (source.records().0, destination.records().0);
-        // SAFETY: the command buffer keeps both blocks until it retires; each chunk's region lies
-        // in both buffers' records and does not overlap its source (`command_copy`).
+        // SAFETY: the command buffer keeps both blocks until it retires; each chunk's regions lie
+        // in both buffers' records and overlap neither source (`command_copy`).
         unsafe { self.write_commands(from, to, copies) }
     }
 
     /// No Metal counterpart: the records of commands `range` of `commands`, as every command before
-    /// this one left them, copied to `offset` of `destination`, one `vkCmdCopyBuffer` between a
+    /// this one left them, copied to `offset` of `destination`, by two `vkCmdCopyBuffer`s between a
     /// fill's two barriers. The [`CommandRecords`] it answers reads them there, once the command
     /// buffer completed, whichever of the CPU, a function and a blit encoded them
-    /// ([`CommandRecords::commands`]); they take
+    /// ([`CommandRecords::commands`] draws, [`CommandRecords::dispatches`] dispatches); they take
     /// [`IndirectCommandBuffer::records_length`] bytes, whose layout is this build's own. An empty
     /// range records nothing.
     ///
     /// Err: [`Refusal::OtherDevice`] for another device's object; [`Refusal::CommandRange`] for a
     /// range past the buffer's commands; [`Refusal::BufferCopyRange`] for records past the end of
-    /// `destination`; [`Error::Vulkan`] where the command buffer cannot record.
+    /// `destination`; [`Gap::IndirectCommandBuffers`] of [`IndirectCommandsKind::EncodedSizes`](crate::IndirectCommandsKind::EncodedSizes) for
+    /// dispatches a function gave a threadgroup memory length it found as it ran;
+    /// [`Error::Vulkan`] where the command buffer cannot record.
     pub fn copy_indirect_commands_to_buffer(
         &mut self,
         commands: &IndirectCommandBuffer,
@@ -1763,13 +1793,45 @@ impl BlitCommandEncoder {
             base: at,
             len: destination.length(),
         };
-        let first = layout.command(range.start);
-        let length = commands.records_length(range.end - range.start);
-        let chunks = buffer_to_buffer(from, first, to, offset, length, false)?;
+        let count = range.end - range.start;
+        let size = commands.records_length(count);
+        if offset.checked_add(size).is_none_or(|end| end > to.len) {
+            return Err(Error::Refused(Refusal::BufferCopyRange {
+                offset,
+                size,
+                len: to.len,
+            }));
+        }
+        let length = u64::from(count) * u64::from(layout.stride());
+        let copies = [
+            (layout.command(range.start), offset, length),
+            (
+                layout.strips(commands.size(), range.start),
+                offset + length,
+                size - length,
+            ),
+        ];
+        let copies =
+            copies.map(|(first, into, size)| buffer_to_buffer(from, first, to, into, size, false));
+        let [of_records, of_strips] = copies;
+        let copies = [of_records?, of_strips?];
         let runs = (commands.states()).snapshot(building.uncommitted(), range.clone());
-        let read = CommandRecords::new((layout, commands.draws(), commands.nil()), range, runs);
-        if let Some(chunks) = chunks {
+        if let Some(encoded) = runs
+            .first()
+            .and_then(|run| run.dispatches()?.encoded.as_deref())
+        {
+            encoded.known_lengths()?;
+        }
+        let read = CommandRecords::new(
+            (commands.layout(), commands.draws(), commands.nil()),
+            commands.threadgroup_slots(),
+            range,
+            runs,
+        );
+        if copies.iter().any(Option::is_some) {
             building.keep_commands(commands);
+        }
+        for chunks in copies.into_iter().flatten() {
             let sides = reaches((records, reached), chunks);
             // SAFETY: each chunk's region lies in the records and in the buffer's device range and
             // its source and destination share no byte (`buffer_to_buffer`).
@@ -1842,7 +1904,7 @@ impl BlitCommandEncoder {
         // The blit filters the image's own format, so a view in another format's levels, a
         // target held in its word's format (`Plan`'s `attachment_word`), or a format the image
         // holds through a conversion that is not linear, would be filtered as other values: the
-        // runtime's own draw makes the first's.
+        // runtime's own draw makes the first two's.
         use vk::FormatFeatureFlags2 as F;
         let filters = F::BLIT_SRC | F::BLIT_DST | F::SAMPLED_IMAGE_FILTER_LINEAR;
         let held = (pixel_format, texture.emulation());
@@ -3244,18 +3306,27 @@ pub(crate) fn buffer_copy(
     }))
 }
 
-/// Whether the driver copies the whole of a texture of `d` between two images: not a multisample
-/// one's with a stencil where the device has `floor::DriverBug::MultisampleStencilCopy`.
+/// Whether the driver copies the samples of `source`'s image into `destination`'s: of one sample a
+/// texel always; of more, not a stencil where the device has
+/// `floor::DriverBug::MultisampleStencilCopy`, nor between images of two formats where it has
+/// `floor::DriverBug::MultisampleFormatCopy`.
 ///
 /// Err: [`Gap::TextureCopy`].
-fn stencil_copies(core: &Core, d: &TextureDescriptor) -> Result<(), Error> {
+fn samples_copied(core: &Core, source: &Texture, destination: &Texture) -> Result<(), Error> {
+    let (s, d) = (source.descriptor(), destination.descriptor());
+    if s.sample_count == 1 {
+        return Ok(());
+    }
     let stencil = || {
-        (formats::aspects(d.pixel_format).map(vk::ImageAspectFlags::from))
+        (formats::aspects(s.pixel_format).map(vk::ImageAspectFlags::from))
             .is_some_and(|aspects| aspects.contains(vk::ImageAspectFlags::STENCIL))
     };
-    match d.sample_count > 1 && core.has_bug(DriverBug::MultisampleStencilCopy) && stencil() {
+    let formats = || source.image_format() != destination.image_format();
+    match (core.has_bug(DriverBug::MultisampleStencilCopy) && stencil())
+        || (core.has_bug(DriverBug::MultisampleFormatCopy) && formats())
+    {
         true => Err(Error::Unsupported(Gap::TextureCopy {
-            source: d.pixel_format,
+            source: s.pixel_format,
             destination: d.pixel_format,
         })),
         false => Ok(()),
@@ -3562,9 +3633,9 @@ pub(crate) fn mipmapped(pf: PixelFormat) -> bool {
 
 /// Whether the average of texels of an image that holds `pf` as `emulation` is the average of the
 /// pixel format's values: the image holds each channel as one channel, of the same values or of
-/// linear codes of them, as the extended-range formats' are but `BGR10_XR_sRGB`'s.
+/// linear codes of them, as the extended-range formats' are but the `_sRGB` ones'.
 pub(crate) fn averaged(pf: PixelFormat, emulation: FormatEmulation) -> bool {
-    pf != PixelFormat::BGR10XRSRGB
+    !crate::texture::srgb_codes(pf)
         && matches!(
             emulation,
             FormatEmulation::Direct

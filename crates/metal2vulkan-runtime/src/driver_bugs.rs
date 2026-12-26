@@ -182,6 +182,26 @@ const ROWS: &[Row] = rows! {
         versions: 0x0019_485c..,
         repro: "crates/metal2vulkan-devtools/examples/multisample_stencil_copy_repro.rs",
     },
+    // Intel's driver for Windows: `vkCmdCopyImage` between two multisample images of different
+    // formats of one size-compatible class loses the device where a texel is 4 bytes. On a UHD
+    // Graphics 630 at 101.2140 five device tests of the runtime lost it, each at its
+    // first command buffer with such a copy, of `R32_UINT` into `R8G8B8A8_UNORM` or
+    // `B8G8R8A8_UNORM`, at 2 samples and at 4. That the copy is the cause is found by elimination,
+    // not by a run of the copy alone: in the same run the same draw through an `R32_UINT` view and
+    // the copy after it between two `R8G8B8A8_UNORM` images of 2, 4, 8 and 16 samples passed
+    // (`tests::texture_contents`, `tests::multisample_copies`), and so did the copies of `R8_UINT`
+    // into `R8_UNORM` and `R8_SNORM` and of `R16_UINT` into `R8G8_UNORM`. Longer texels were not
+    // reached. The repro has not run on that driver, as it is expected to lose the device there; it
+    // copies every texel on lavapipe. The range starts at the version met, and is open at the end,
+    // as no fixed driver is known. There a blit's copy between two multisample textures is refused
+    // where their images are of two formats, whatever the texel's bytes. The runtime's own copies
+    // are of one format on every device (`Plan::passing`).
+    DriverBug {
+        bug: DriverBug::MultisampleFormatCopy,
+        driver: vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
+        versions: 0x0019_485c..,
+        repro: "crates/metal2vulkan-devtools/examples/multisample_format_copy_repro.rs",
+    },
     // Intel's driver for Windows on the 6th to 10th generation chips: now and then a submission, from
     // some point to its end, reads another 4 KiB page's bytes for a page, and the next one is right.
     // Measured on one UHD Graphics 630 at 101.2140, by a program of the repro's reads, eight threads
@@ -290,6 +310,34 @@ const ROWS: &[Row] = rows! {
         driver: vk::DriverId::MESA_LLVMPIPE,
         versions: 0..,
         repro: "crates/metal2vulkan-devtools/examples/input_attachment_layer_repro.rs",
+    },
+    // NVIDIA's driver: a linear image over device-local memory exported through an opaque handle
+    // reads other bytes than CUDA copied into it from device memory. Measured by the row's author
+    // on Linux, on an RTX 4060 Laptop GPU at 580.196.07: a 3840x2160 `R16_UNORM` linear image in an
+    // opaque fd's allocation, written by `cuMemcpy2D` from device memory with a pattern that
+    // compresses, read none of 8,294,400 texels right through `vkCmdCopyImageToBuffer`, where CUDA
+    // read every one back, and a copy of the same bytes from host memory read right. That the
+    // memory holds them compressed is inferred from those reads. Decoded pictures with green blocks
+    // were reported on an RTX 5060 Laptop GPU at 580.178.04
+    // (https://github.com/steelbrain/reims-vgpu/issues/184), where the row starts; their cause was
+    // not measured there. The repro, a program that writes such memory through CUDA and reads it
+    // through the image, a buffer over the same bytes and CUDA, read right in all 420 cases on an
+    // RTX 5080 Laptop GPU at 615.71.09 and in all 340 it ran on an RTX 2080 at 620.85.02. It has
+    // not run on an affected driver, so whether a buffer reads right there is not measured, nor is
+    // any version below 580.178.04 or between 580.196.07 and 615.71.09. The row ends at 615.71.09,
+    // the first version measured right, not a version known to hold a fix.
+    // There an opaque handle's surface takes the copy form, and an opaque handle's block is in the
+    // Shared memory type, the host's memory on a card with its own (`memory::export`).
+    // NVIDIA's open kernel module compresses no such memory: at 580.196.07
+    // `memmgrComprSupported_IMPL` (src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr.c:1568) allows it for
+    // system memory only on chips that share one memory with the host. That this reads right on an
+    // affected driver is not measured.
+    DriverBug {
+        bug: DriverBug::OpaqueSurfaceCompression,
+        driver: vk::DriverId::NVIDIA_PROPRIETARY,
+        versions: 0x912c_8100..0x99d1_c240,
+        repro: "https://github.com/steelbrain/metal2vulkan/pull/127#issuecomment-7959594511",
+        dies: "each_row_applies_to_its_own_driver_alone",
     },
 };
 

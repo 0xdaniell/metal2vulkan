@@ -474,40 +474,54 @@ pub enum Refusal {
     /// draw a render pipeline state).
     NoPipeline,
     /// A range of an indirect command buffer's commands past them, in an execution
-    /// ([`RenderCommandEncoder::execute_commands_in_buffer`](crate::RenderCommandEncoder::execute_commands_in_buffer)),
+    /// ([`RenderCommandEncoder::execute_commands_in_buffer`](crate::RenderCommandEncoder::execute_commands_in_buffer),
+    /// [`ComputeCommandEncoder::execute_commands_in_buffer`](crate::ComputeCommandEncoder::execute_commands_in_buffer)),
     /// a copy's source or destination, a reset or an optimization
     /// ([`BlitCommandEncoder::copy_indirect_command_buffer`](crate::BlitCommandEncoder::copy_indirect_command_buffer),
     /// [`BlitCommandEncoder::reset_commands_in_buffer`](crate::BlitCommandEncoder::reset_commands_in_buffer),
     /// [`BlitCommandEncoder::optimize_indirect_command_buffer`](crate::BlitCommandEncoder::optimize_indirect_command_buffer)),
     /// or an execution range a buffer holds at an offset that is not a multiple of 4 or whose 8
     /// bytes leave the buffer
-    /// ([`RenderCommandEncoder::execute_commands_in_buffer_with_range`](crate::RenderCommandEncoder::execute_commands_in_buffer_with_range)).
+    /// ([`RenderCommandEncoder::execute_commands_in_buffer_with_range`](crate::RenderCommandEncoder::execute_commands_in_buffer_with_range),
+    /// [`ComputeCommandEncoder::execute_commands_in_buffer_with_range`](crate::ComputeCommandEncoder::execute_commands_in_buffer_with_range)).
     ///
     /// Basis: metal-documented (each call names commands of the buffer, and the offset of a range
     /// a buffer holds must be a multiple of 4 bytes).
     CommandRange,
+    /// A render command, or a render encoder's execution, of an indirect command buffer of
+    /// dispatches; a compute command, or a compute encoder's execution, of one of draws; a copy
+    /// between one of each; or commands copied out that are read as the other kind
+    /// ([`CommandRecords`](crate::CommandRecords)).
+    ///
+    /// Basis: metal-documented (a buffer holds the command types its descriptor names, and each
+    /// kind has the encoder that executes it).
+    CommandKind,
     /// A copy between two indirect command buffers
     /// ([`BlitCommandEncoder::copy_indirect_command_buffer`](crate::BlitCommandEncoder::copy_indirect_command_buffer))
-    /// whose commands hold different numbers of buffer slots (`maxVertexBufferBindCount` or
-    /// `maxFragmentBufferBindCount`).
+    /// whose commands hold different numbers of buffer slots (`maxVertexBufferBindCount`,
+    /// `maxFragmentBufferBindCount` or `maxKernelBufferBindCount`), or, of draws, of which
+    /// one's alone hold a stride for each (`supportDynamicAttributeStride`).
     ///
     /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1: a copy between buffers of different
     /// descriptors writes garbled commands, and Metal's validation does not stop it).
     CommandSlots {
-        /// The source's vertex and fragment buffer slots a command.
+        /// The source's vertex and fragment buffer slots a command, or its kernel buffer slots and
+        /// 0.
         source: [u32; 2],
         /// The destination's.
         destination: [u32; 2],
     },
     /// A pipeline state set
-    /// ([`IndirectRenderCommand::set_render_pipeline_state`](crate::IndirectRenderCommand::set_render_pipeline_state))
+    /// ([`IndirectRenderCommand::set_render_pipeline_state`](crate::IndirectRenderCommand::set_render_pipeline_state),
+    /// [`IndirectComputeCommand::set_compute_pipeline_state`](crate::IndirectComputeCommand::set_compute_pipeline_state))
     /// on a command of an indirect command buffer made with `inheritPipelineState`.
     ///
-    /// Basis: metal-documented (the property says whether the commands' render pipeline state is
+    /// Basis: metal-documented (the property says whether the commands' pipeline state is
     /// inherited from the encoder, so such a command has none of its own).
     InheritedPipelineState,
-    /// A vertex buffer bound with a stride
-    /// ([`IndirectRenderCommand::set_vertex_buffer_with_attribute_stride`](crate::IndirectRenderCommand::set_vertex_buffer_with_attribute_stride))
+    /// A buffer bound with a stride
+    /// ([`IndirectRenderCommand::set_vertex_buffer_with_attribute_stride`](crate::IndirectRenderCommand::set_vertex_buffer_with_attribute_stride),
+    /// [`IndirectComputeCommand::set_kernel_buffer_with_attribute_stride`](crate::IndirectComputeCommand::set_kernel_buffer_with_attribute_stride))
     /// on a command of an indirect command buffer made without `supportDynamicAttributeStride`.
     ///
     /// Basis: metal-documented (the property says whether commands may set the stride).
@@ -678,13 +692,15 @@ pub enum Refusal {
         /// The height asked for.
         height: u32,
     },
-    /// An indirect dispatch's or draw's argument offset that is not a multiple of 4, which Metal's
-    /// `indirectBufferOffset` must be
-    /// ([`ComputeCommandEncoder::dispatch_threadgroups_with_indirect_buffer`](crate::ComputeCommandEncoder::dispatch_threadgroups_with_indirect_buffer)
+    /// An indirect dispatch's or draw's argument offset, or an indirect stage-in region's, that is
+    /// not a multiple of 4, which Metal's `indirectBufferOffset` must be
+    /// ([`ComputeCommandEncoder::dispatch_threadgroups_with_indirect_buffer`](crate::ComputeCommandEncoder::dispatch_threadgroups_with_indirect_buffer),
+    /// [`ComputeCommandEncoder::set_stage_in_region_with_indirect_buffer`](crate::ComputeCommandEncoder::set_stage_in_region_with_indirect_buffer)
     /// and the indirect draws of [`RenderCommandEncoder`](crate::RenderCommandEncoder)).
     ///
     /// Basis: metal-documented (MTLComputeCommandEncoder.h for
-    /// `dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:`, and
+    /// `dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:` and
+    /// `setStageInRegionWithIndirectBuffer:indirectBufferOffset:`, and
     /// MTLRenderCommandEncoder.h for the indirect `drawPrimitives` and `drawIndexedPrimitives`:
     /// "indirectBufferOffset must be a multiple of 4"; Apple's page for the indirect
     /// `drawPatches` sends its offset to the feature set tables, whose minimum constant buffer
@@ -697,8 +713,8 @@ pub enum Refusal {
     },
     /// An indirect dispatch's or draw's arguments, at an offset that is a multiple of 4, that run
     /// past the buffer's end: fewer than the arguments' bytes lie after the offset, 12 for a
-    /// dispatch (three 32-bit counts), 20 for an indexed draw, 16 for another draw. The calls'
-    /// Metal headers state no such rule.
+    /// dispatch (three 32-bit counts), 20 for an indexed draw, 16 for another draw, 24 for a
+    /// stage-in region. The calls' Metal headers state no such rule.
     ///
     /// Basis: ours (`vkCmdDispatchIndirect`, `vkCmdDrawIndirect` and `vkCmdDrawIndexedIndirect`
     /// read their arguments inside the buffer, `VUID-vkCmdDispatchIndirect-offset-00407`,
@@ -1735,15 +1751,6 @@ pub enum Gap {
         /// What the kernel reads, named where the runtime found it.
         kind: KernelInputKind,
     },
-    /// A form of a kernel's `[[stage_in]]` that is not built, `kind` naming which: a stage-in
-    /// region the GPU reads. Metal's counterpart is
-    /// `setStageInRegionWithIndirectBuffer:indirectBufferOffset:`.
-    ///
-    /// Basis: ours (not built).
-    StageIn {
-        /// The form, named where the runtime found it.
-        kind: StageInKind,
-    },
     /// An imageblock length Metal answers by a rule no case measures: a compute state's
     /// `imageblockMemoryLengthForDimensions:` where its kernel declares an imageblock (one
     /// recording answers one extent of one kernel, which settles no rule), or its
@@ -1865,12 +1872,11 @@ pub enum Gap {
     /// texture whose image the device's blits do not filter, and whose levels the runtime's own
     /// draw does not make: the format query lacks blits from or to the image's format, or its
     /// linear filtering, or the texture is a view in another format than its image's, whose blit
-    /// would filter the image's, and it is swizzled, or its image takes no colour attachment (a 3D
-    /// texture's made without `PixelFormatView` or `RenderTarget` usage) or no read, or it is a
-    /// cube on a device whose set 1 has no fetch tail, or a full one; or the image holds the pixel format through a
-    /// conversion (an extended-range or YCbCr format), or is a render target's that renders
-    /// through its word (`metal::format::WordAttachment`), whose image is of the word's unsigned
-    /// integer format. Also
+    /// would filter the image's, or a render target's that renders through its word
+    /// (`metal::format::WordAttachment`), and it is swizzled, or its image takes no colour
+    /// attachment (a 3D texture's made without `PixelFormatView` or `RenderTarget` usage) or no
+    /// read, or it is a cube on a device whose set 1 has no fetch tail, or a full one; or the image
+    /// holds the pixel format through a conversion (an extended-range or YCbCr format). Also
     /// [`Buffer::new_tiled_texture`](crate::Buffer::new_tiled_texture) of more than one level,
     /// whose levels past the first are made by the same blits, of such an image or of a format
     /// other than an integer one and `RGB9E5Float` that `generate_mipmaps` refuses
@@ -1904,7 +1910,10 @@ pub enum Gap {
     /// that the floor's `vkCmdCopyImage` does not make: one pixel format held in two Vulkan
     /// formats, which the two textures' usages chose; a 1D texture with one of another type; the
     /// stencil of a multisample texture on a driver that copies part of it
-    /// ([`DriverBug::MultisampleStencilCopy`](crate::floor::DriverBug::MultisampleStencilCopy)); or
+    /// ([`DriverBug::MultisampleStencilCopy`](crate::floor::DriverBug::MultisampleStencilCopy));
+    /// two multisample textures whose images are of two formats, one of them a view in the other's,
+    /// on a driver that loses the device at it
+    /// ([`DriverBug::MultisampleFormatCopy`](crate::floor::DriverBug::MultisampleFormatCopy)); or
     /// a compressed region of whole blocks that ends inside one level's last block past its edge
     /// and not inside the other's (the one 4 x 4 block of a level of 4 x 2 texels into a level of
     /// 8 x 4), which plain Metal copies whole and one command's one extent cannot stop at one
@@ -2254,9 +2263,9 @@ pub enum TextureBytesCause {
     /// that element.
     MultisampleUnread,
     /// A texture held as its planes ([`Buffer::new_ycbcr_texture`](crate::Buffer::new_ycbcr_texture)),
-    /// by [`Texture::replace_region`](crate::Texture::replace_region),
-    /// [`Texture::get_bytes`](crate::Texture::get_bytes) or a blit copy: its texels are two planes'
-    /// codes, which no copy unit names, and its bytes are its surface's, which the consumer reaches.
+    /// in a blit between two such textures whose region covers a part of a chroma pair's texels in
+    /// either: it starts on an odd texel of an axis the format halves, or ends on one that is not
+    /// the texture's last.
     YCbCrPlanes,
 }
 
@@ -2285,10 +2294,12 @@ pub enum IndirectCommandsKind {
     Extension,
     /// Command types other than draws (`MTLIndirectCommandTypeDraw`,
     /// `MTLIndirectCommandTypeDrawIndexed`, `MTLIndirectCommandTypeDrawPatches` and
-    /// `MTLIndirectCommandTypeDrawIndexedPatches`, one or several), or none: mesh draws
+    /// `MTLIndirectCommandTypeDrawIndexedPatches`, one or several) or dispatches
+    /// (`MTLIndirectCommandTypeConcurrentDispatch`,
+    /// `MTLIndirectCommandTypeConcurrentDispatchThreads` or both), or none: mesh draws
     /// (`MTLIndirectCommandTypeDrawMeshThreadgroups`, `MTLIndirectCommandTypeDrawMeshThreads`),
-    /// which take a command layout of their own; and dispatches, which take another command
-    /// layout.
+    /// which take a command layout of their own; and draws beside dispatches, which no encoder
+    /// executes together.
     CommandTypes {
         /// The descriptor's `commandTypes`, Metal's bits.
         types: IndirectCommandType,
@@ -2304,46 +2315,66 @@ pub enum IndirectCommandsKind {
     /// A command given another pipeline state
     /// (`-[MTLIndirectRenderCommand setRenderPipelineState:]`), another primitive type
     /// (`drawPrimitives:...`, `drawIndexedPrimitives:...`), another index type of a strip's draw or
-    /// its indices in another block, or another stride of a vertex buffer
-    /// (`setVertexBuffer:offset:attributeStride:atIndex:`), a barrier or none again (`setBarrier`,
-    /// `clearBarrier`), or any of them by a blit's copy over it, while a command buffer not yet
-    /// committed executes or copies it: the execution was recorded with what the command had when
-    /// it was encoded, where Metal draws with what it has when the GPU reaches it. The same set
-    /// again is no change, and once every such command buffer is committed the command takes any.
+    /// its indices in another block, a barrier or none again (`setBarrier`,
+    /// `clearBarrier`), a dispatch's kernel state, threadgroup size, threadgroup memory length,
+    /// imageblock size or stride of a kernel buffer (`MTLIndirectComputeCommand`), or any of them
+    /// by a blit's copy over it, while a command buffer not yet committed executes or copies it; or
+    /// by a function what it may give a command that none before it could, a primitive type or a
+    /// threadgroup size among it, while such a command buffer, or one of another queue not yet
+    /// complete, does: the execution was recorded with what the command had when it was encoded,
+    /// where Metal draws with what it has when the GPU reaches it. The same set again is no change,
+    /// and once every such command buffer is committed the command takes any.
     StateAfterExecution,
     /// A dispatch or a draw of a function that copies render commands
     /// (`render_command::copy_command`) while an indirect command buffer lives on the device whose
-    /// commands set their own pipeline state (`inheritPipelineState` false), or of which the CPU
-    /// gave one a primitive type other than triangles, a stride of a vertex buffer or a barrier: the
+    /// commands set their own pipeline state (`inheritPipelineState` false), or of which one has a
+    /// barrier or was given a primitive type other than triangles: the
     /// runtime keeps those on the CPU, and which command the function copies only the GPU reads.
     CommandCopies,
-    /// A buffer that holds a command the CPU gave a primitive type other than triangles or a
-    /// stride of a vertex buffer, declared with a write (`useResource:usage:`), or such a command
-    /// encoded while a command buffer not yet committed declares its buffer so: a function encodes
-    /// triangles without strides alone, and whether it encodes that command only the GPU knows,
-    /// where the runtime keeps the type and the strides on the CPU. The CPU's reset of the command
-    /// takes both away.
-    WrittenByFunction,
-    /// More than 31 vertex or fragment buffers a command binds (`maxVertexBufferBindCount` or
-    /// `maxFragmentBufferBindCount`).
+    /// More than 31 vertex, fragment or kernel buffers a command binds (`maxVertexBufferBindCount`,
+    /// `maxFragmentBufferBindCount` or `maxKernelBufferBindCount`).
     BindCount,
     /// On a device that runs generated commands, a command count past its most commands of one
     /// execution (`maxIndirectSequenceCount`).
     Capacity,
     /// An execution with a pipeline state made without `supportIndirectCommandBuffers`, whose
     /// vertex function does not skip the commands outside the range, or a command given such a
-    /// state (`-[MTLIndirectRenderCommand setRenderPipelineState:]`).
+    /// state (`-[MTLIndirectRenderCommand setRenderPipelineState:]`,
+    /// `-[MTLIndirectComputeCommand setComputePipelineState:]`); and an execution of dispatches
+    /// with the state of a kernel the consumer compiled, which has no content that reads a
+    /// command's record.
     UnflaggedState,
     /// An execution whose pipeline state's buffer slots need more tokens than the device takes in
     /// one command (`maxIndirectCommandsTokenCount`): one per buffer slot of the command its
-    /// functions read, the sequence index, the index buffer and the draw. Multi-draws over the
+    /// functions read whose word their push constants hold, the sequence index, the index buffer and the draw. Multi-draws over the
     /// commands' records, on a device without generated commands, take none.
     Tokens,
     /// An execution whose pipeline state reads what a command cannot carry: on a device that runs
-    /// generated commands, a buffer slot the command binds placed outside the push constants (in a
-    /// parameter block); on any, a fixed-function vertex binding, or a draw that must be at base
+    /// generated commands, a fragment buffer slot the command binds placed outside the push constants
+    /// (in a parameter block); on any, a fixed-function vertex binding, or a draw that must be at base
     /// instance 0.
     DrawInput,
+    /// An execution of dispatches that bind their own buffers with the state of a kernel that has a
+    /// texture or a sampler argument, which no command carries.
+    DispatchInput,
+    /// A command that dispatches more workgroups along an axis than the device's
+    /// `maxComputeWorkGroupCount`: its counts lie in its record, which one `vkCmdDispatchIndirect`
+    /// reads, where a direct dispatch past the limit is cut into several.
+    DispatchCounts,
+    /// What a kernel encodes of a dispatch (`compute_command`) that the pipeline which runs it is
+    /// made for, where the runtime does not know it as the execution is encoded: a threadgroup size
+    /// the kernel finds as it runs, not one it names as a constant, for a state whose kernel
+    /// observes its threadgroups; and such a threadgroup memory length, or the index of one
+    /// (`set_threadgroup_memory_length`), for a kernel that takes any, and for the commands copied
+    /// out
+    /// ([`BlitCommandEncoder::copy_indirect_commands_to_buffer`](crate::BlitCommandEncoder::copy_indirect_commands_to_buffer)).
+    EncodedSizes,
+    /// A dispatch of a kernel that encodes dispatches, or a dispatch or draw of a function that
+    /// encodes draws of another primitive type than triangles, by an encoder that declares no
+    /// indirect command buffer of that kind with a write (`useResource:usage:`): which buffer it
+    /// writes only the GPU reads, and an execution of it would leave out a size or a type the
+    /// runtime was not told of.
+    UndeclaredCommands,
 }
 
 /// What a render pipeline state asks that the runtime does not build ([`Gap::RenderPipeline`]).
@@ -2514,18 +2545,6 @@ pub enum KernelInputKind {
     },
 }
 
-/// The form of a kernel's `[[stage_in]]` the runtime does not build ([`Gap::StageIn`]). Every
-/// variant names its Metal counterpart.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum StageInKind {
-    /// A stage-in region the GPU reads from a buffer, in `MTLStageInRegionIndirectArguments`'
-    /// layout
-    /// ([`ComputeCommandEncoder::set_stage_in_region_with_indirect_buffer`](crate::ComputeCommandEncoder::set_stage_in_region_with_indirect_buffer)).
-    /// Metal's counterpart is `setStageInRegionWithIndirectBuffer:indirectBufferOffset:`.
-    IndirectRegion,
-}
-
 /// Which sample positions a render pass refuses ([`Refusal::SamplePositions`]).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2635,16 +2654,6 @@ pub enum DrawKind {
     /// (`VUID-VkGraphicsPipelineCreateInfo-sampleLocationsEnable-01524`). Metal interpolates such a
     /// varying at the sample's own position.
     SamplePositions,
-    /// `drawMeshThreadgroupsWithIndirectBuffer:` through a mesh render pipeline state with an
-    /// object function
-    /// ([`RenderCommandEncoder::draw_mesh_threadgroups_indirect`](crate::RenderCommandEncoder::draw_mesh_threadgroups_indirect)):
-    /// its object grid is the GPU's to read, and one past the device's task limits
-    /// (`maxTaskWorkGroupCount` along an axis, `maxTaskWorkGroupTotalCount` in all) runs in pieces
-    /// whose number only the counts decide, which the runtime never reads on the host and no
-    /// command inside the pass can write. Metal draws it. The same grid drawn directly runs, and
-    /// so does an indirect draw of a state without an object function, whose launcher reads the
-    /// counts on the GPU.
-    IndirectObjectGrid,
     /// A draw through a pipeline state whose vertex function the consumer compiled
     /// ([`StageSource::Compiled`]), whose vertex descriptor has a
     /// layout of `MTLBufferLayoutStrideDynamic`, at a stride its bind set
@@ -2756,8 +2765,12 @@ pub enum RenderPassKind {
     /// level is not the attachment level's width and height; of an attachment of one sample; of
     /// an extended-range color attachment but `BGR10_XR` and `BGRA10_XR` (whose codes average as
     /// their values do), or a bfloat or YCbCr one, whose image Vulkan's average would read in its
-    /// own encoding; or of a depth and a stencil attachment into two views
-    /// (VUID-VkRenderingInfo-pDepthAttachment-06086).
+    /// own encoding; of a depth and a stencil attachment into two views
+    /// (VUID-VkRenderingInfo-pDepthAttachment-06086); or of a colour into depth planes of a 3D
+    /// texture that the resolve command does not take, where either image is of another format than
+    /// the view of it, renders through a word, or lies in a heap over bytes another resource holds.
+    /// The runtime resolves into such planes by `vkCmdResolveImage` alone, as a rendering's own
+    /// resolve can leave one as it was (the runtime's README, Known gaps of textures).
     Resolve,
     /// A resolve into a texture made without `RenderTarget` usage (and not of Metal's unknown
     /// usage) whose image has no attachment usage and that has no resolve image: a depth or
@@ -2846,9 +2859,8 @@ pub enum RenderPassKind {
     OpenGlMode,
     /// An attachment that is neither a level of a 2D texture, a 2D array, a cube, a cube array or a
     /// 2D multisample texture or array, nor depth planes of a 3D texture's level that a color
-    /// attachment renders: a 1D texture's; a 3D texture's as a depth or stencil attachment, or as
-    /// a resolve texture, whatever its `resolveDepthPlane`, which Metal with its validation layer
-    /// off reads of a 3D resolve texture alone.
+    /// attachment renders or resolves into: a 1D texture's; a 3D texture's as a depth or stencil
+    /// attachment.
     TextureType,
     /// `MTLStoreActionCustomSampleDepthStore`, set on the pass or by the encoder's
     /// `setColorStoreAction:atIndex:` family.
@@ -3002,7 +3014,7 @@ pub enum TextureFormatCause {
     /// format for none of the forms the runtime takes of it with the usages asked.
     FormatQuery,
     /// The device holds the format only in a form whose texels need a conversion in the shader
-    /// that the identity domains do not make; or, of `BGR10_XR_sRGB`, that a function the consumer
+    /// that the identity domains do not make; or, of `BGR10_XR_sRGB` or `BGRA10_XR_sRGB`, that a function the consumer
     /// compiled, or a mesh state's, does not: a draw or dispatch binds such a texture at a slot
     /// that function reads, or, while one shaders may read lives on the device, runs such a
     /// function that may reach a `float` colour texture through a handle.
@@ -3050,7 +3062,7 @@ pub enum YCbCrPlanesGap {
     RenderTarget,
     /// A swizzle other than each channel from itself, which would apply to the converted texel.
     Swizzle,
-    /// A view of the texture in another format or of another type than its own, and any that
+    /// A view of the texture of another type than its own, and any that
     /// [`Texture::retarget_views`](crate::Texture::retarget_views) would move onto it.
     View,
     /// A render pass into a two-plane RGB or converted texture whose index a later texture took
@@ -4036,20 +4048,26 @@ impl fmt::Display for Refusal {
                 "the range lies past the indirect command buffer's commands, or the range \
                  buffer's offset is not a multiple of 4 or leaves the buffer",
             ),
+            Refusal::CommandKind => f.write_str(
+                "a render command or encoder is given an indirect command buffer of dispatches, a \
+                 compute one a buffer of draws, a copy one of each, or commands copied out are read as \
+                 the other kind",
+            ),
             Refusal::CommandSlots {
                 source: [vertex, fragment],
                 destination: [into_vertex, into_fragment],
             } => write!(
                 f,
                 "commands of {vertex} vertex and {fragment} fragment buffer slots are copied over \
-                 commands of {into_vertex} and {into_fragment}"
+                 commands of {into_vertex} and {into_fragment}, or over ones that hold strides where \
+                 they do not"
             ),
             Refusal::InheritedPipelineState => f.write_str(
                 "a pipeline state is set on a command of an indirect command buffer whose \
                  commands inherit the encoder's",
             ),
             Refusal::CommandAttributeStride => f.write_str(
-                "a vertex buffer is bound with a stride on a command of an indirect command \
+                "a buffer is bound with a stride on a command of an indirect command \
                  buffer made without support for one",
             ),
             Refusal::CommandStates => f.write_str(
@@ -4536,9 +4554,6 @@ impl fmt::Display for Gap {
                 f,
                 "the kernel reads an input the compute encoder does not supply yet: {kind:?}"
             ),
-            Gap::StageIn { kind } => {
-                write!(f, "a kernel's stage input of a form not built yet: {kind:?}")
-            }
             Gap::ImageblockLength => {
                 f.write_str("the state's imageblock length is not measured against Metal's")
             }
