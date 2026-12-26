@@ -1212,7 +1212,7 @@ pub enum Refusal {
     /// ([`Buffer::new_texture`](crate::Buffer::new_texture)), or part of a level of another
     /// texture placed in a heap
     /// ([`BlitCommandEncoder::copy_from_texture`](crate::BlitCommandEncoder::copy_from_texture)).
-    /// The whole-level copy is [`Gap::OverlappingCopy`].
+    /// The whole-level copy goes through a texture of the runtime's own.
     ///
     /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1, probe `overlapping_alias_copies.m`
     /// in the conformance crate: Metal's validation layer stops a copy between a buffer and a
@@ -1298,6 +1298,17 @@ pub enum Refusal {
     TiledTextureNotShared {
         /// The buffer's storage mode.
         storage_mode: StorageMode,
+    },
+    /// A call on a tiled texture made with its bytes to come
+    /// ([`Device::new_tiled_texture`](crate::Device::new_tiled_texture)), or a naming of bytes for
+    /// a texture that takes none: `cause` says which. The consumer's own order of calls, never a
+    /// Metal program's.
+    ///
+    /// Basis: ours (Metal makes the texture over a buffer whose bytes it holds; the consumer that
+    /// names them later holds them itself).
+    TiledTextureSource {
+        /// Which call, and why.
+        cause: TiledSourceCause,
     },
     /// A texture in place over host memory's import whose make the caller's
     /// [`RestoreFence`](crate::RestoreFence) refused: its `before` answered `reason`, on the make's
@@ -1873,10 +1884,11 @@ pub enum Gap {
     /// draw does not make: the format query lacks blits from or to the image's format, or its
     /// linear filtering, or the texture is a view in another format than its image's, whose blit
     /// would filter the image's, or a render target's that renders through its word
-    /// (`metal::format::WordAttachment`), and it is swizzled, or its image takes no colour
-    /// attachment (a 3D texture's made without `PixelFormatView` or `RenderTarget` usage) or no
-    /// read, or it is a cube on a device whose set 1 has no fetch tail, or a full one; or the image
-    /// holds the pixel format through a conversion (an extended-range or YCbCr format). Also
+    /// (`metal::format::WordAttachment`), and its image takes no colour attachment (a 3D texture's
+    /// made without `PixelFormatView` or `RenderTarget` usage) or no read, or it is a cube,
+    /// swizzled or a target made without `ShaderRead` on a device whose set 1 has no fetch tail,
+    /// or a full one; or the image holds the pixel format through a conversion (an extended-range
+    /// format but the `_sRGB` ones of one plane, or a YCbCr format) or beside a second plane. Also
     /// [`Buffer::new_tiled_texture`](crate::Buffer::new_tiled_texture) of more than one level,
     /// whose levels past the first are made by the same blits, of such an image or of a format
     /// other than an integer one and `RGB9E5Float` that `generate_mipmaps` refuses
@@ -1911,8 +1923,8 @@ pub enum Gap {
     /// formats, which the two textures' usages chose; a 1D texture with one of another type; the
     /// stencil of a multisample texture on a driver that copies part of it
     /// ([`DriverBug::MultisampleStencilCopy`](crate::floor::DriverBug::MultisampleStencilCopy));
-    /// two multisample textures whose images are of two formats, one of them a view in the other's,
-    /// on a driver that loses the device at it
+    /// two multisample textures of 4 bytes a texel or more whose images are of two formats, one of
+    /// them a view in the other's, on a driver that loses the device at it
     /// ([`DriverBug::MultisampleFormatCopy`](crate::floor::DriverBug::MultisampleFormatCopy)); or
     /// a compressed region of whole blocks that ends inside one level's last block past its edge
     /// and not inside the other's (the one 4 x 4 block of a level of 4 x 2 texels into a level of
@@ -1925,32 +1937,6 @@ pub enum Gap {
         source: PixelFormat,
         /// The destination texture's pixel format.
         destination: PixelFormat,
-    },
-    /// A blit copy whose source and destination share memory where no copy command orders it as
-    /// from the source before the copy, which Metal leaves undefined
-    /// ([`BlitCommandEncoder::copy_from_texture`](crate::BlitCommandEncoder::copy_from_texture),
-    /// [`BlitCommandEncoder::copy_from_buffer`](crate::BlitCommandEncoder::copy_from_buffer) and
-    /// [`BlitCommandEncoder::copy_from_texture_to_buffer`](crate::BlitCommandEncoder::copy_from_texture_to_buffer)
-    /// and their options forms): rows of a texture in place over a buffer
-    /// ([`Buffer::new_texture`](crate::Buffer::new_texture)), or of an exported surface's plane
-    /// in place and its buffer, that meet the other side's rows so that neither a cut into slabs along one axis
-    /// nor the rows one at a time keep the order: rows of two pitches where one destination row
-    /// lies on a source row before its own and another on a source row after its own; or a
-    /// whole level into a whole level between two textures placed in a heap
-    /// ([`Device::new_heap_texture`](crate::Device::new_heap_texture)), whose texels the device
-    /// lays out as it chooses, whose memory meets. Metal's validation takes that copy as one of
-    /// entire texture surfaces (`copyFromTexture:toTexture:`,
-    /// [`BlitCommandEncoder::copy_from_texture_to_texture`](crate::BlitCommandEncoder::copy_from_texture_to_texture)),
-    /// and an Apple M3 Max gives the source's bytes from before the copy with the two
-    /// 0, 128 and 8320 bytes apart (probe `overlapping_alias_copies.m` in the conformance crate);
-    /// any other copy between a heap texture and memory it aliases is [`Refusal::AliasingCopy`].
-    ///
-    /// Basis: ours (no copy command reads bytes it writes, `VUID-vkCmdCopyImage-pRegions-00124`
-    /// and its twins, and the device's layout of two heap textures leaves no cut; rows of two
-    /// pitches that cross, and the whole level between two heap textures, are not built).
-    OverlappingCopy {
-        /// The textures' pixel format.
-        pixel_format: PixelFormat,
     },
     /// A texture over a buffer ([`Buffer::new_texture`](crate::Buffer::new_texture)) the runtime
     /// does not make: other than 2D of one level, sample and slice, or a texture buffer; of a
@@ -2016,10 +2002,12 @@ pub enum Gap {
     },
     /// A draw or dispatch whose function declares `access::read_write` at texture slot `slot` and
     /// reads it, where the texture bound there has a swizzle other than each channel's own (a view made
-    /// with one, [`Texture::new_texture_view_with_swizzle`](crate::Texture::new_texture_view_with_swizzle)):
-    /// such a slot reads through the texture's storage element, which maps each channel to
-    /// itself as Vulkan requires of a storage image
-    /// (VUID-VkWriteDescriptorSet-descriptorType-00336), so its `read` would answer the texel
+    /// with one, [`Texture::new_texture_view_with_swizzle`](crate::Texture::new_texture_view_with_swizzle))
+    /// and the runtime does not lower the function: one the consumer compiled, or an object or mesh
+    /// function. Vulkan gives a storage image no component mapping
+    /// (VUID-VkWriteDescriptorSet-descriptorType-00336), so the function applies the swizzle to what
+    /// it reads, in a content the runtime lowers for the texture
+    /// (`LoweringInputs::storage_swizzles`), and any other function would read the texel
     /// unswizzled, where Metal reads it through the swizzle. Found when the pipeline state or a
     /// binding changes, for the read-write slots a function reads alone
     /// (`TextureSlot::storage` with a read). A write is not swizzled: Apple defines the swizzle
@@ -2101,12 +2089,12 @@ pub enum Gap {
     /// A dispatch or a draw whose function samples texture slot `slot` through a constexpr
     /// sampler with Metal's bicubic filter (`filter::bicubic`), where the texture bound there is
     /// of a pixel format whose treatment under that filter the runtime does not establish: a
-    /// format of no family Metal's bicubic filter was measured on (compressed, YUV, stencil,
-    /// integer and extended-range formats), or of 8-bit sRGB codes, whose taps the filter sums
-    /// decoded. The function reads how the filter treats the bound format's texels (its inner
-    /// taps, its clamp and its border texels) from a field the runtime writes from the bound
-    /// texture (`metal2vulkan::metal::format::bicubic_texels_word`). Found when the pipeline
-    /// state or a binding changes.
+    /// padded plane format (`R10Unorm_X6` and its kind, whose texels Metal's own filter reads as
+    /// zero), or a format no filter samples (a stencil or an integer one). The function reads how
+    /// the filter treats the bound format's texels (its inner taps, its clamp and its border
+    /// texels) from a field the runtime writes from the bound texture
+    /// (`metal2vulkan::metal::format::bicubic_texels_word`). Found when the pipeline state or a
+    /// binding changes.
     ///
     /// Basis: ours (each refused format's treatment is not established).
     BicubicTexels {
@@ -2190,6 +2178,26 @@ pub enum StageGap {
     /// A render pipeline's vertex or fragment stage past the render stages' bound, 99,109: no
     /// helper compiles render stages.
     RenderStage,
+}
+
+/// Which call of a tiled texture whose bytes are named later is refused, and why
+/// ([`Refusal::TiledTextureSource`]).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TiledSourceCause {
+    /// A commit of a command buffer whose encoders name such a texture before it was given bytes
+    /// ([`Texture::set_tiled_source`](crate::Texture::set_tiled_source)) or contents
+    /// ([`Texture::import_contents`](crate::Texture::import_contents)): its first use would read
+    /// nothing. `tiled_textures_without_source` of the [`CommandBuffer`](crate::CommandBuffer)
+    /// lists them.
+    Never,
+    /// `replace_region` or `get_bytes` of its first level, which Metal makes in the buffer: those
+    /// bytes are the consumer's to write and read.
+    Bytes,
+    /// `did_modify_data` of it, where the consumer names the bytes again.
+    Modified,
+    /// `set_tiled_source` of a texture made otherwise, which takes no bytes so.
+    Texture,
 }
 
 /// Why a texture's contents are not saved or restored ([`Refusal::NoTextureContents`]).
@@ -2322,8 +2330,10 @@ pub enum IndirectCommandsKind {
     /// by a function what it may give a command that none before it could, a primitive type or a
     /// threadgroup size among it, while such a command buffer, or one of another queue not yet
     /// complete, does: the execution was recorded with what the command had when it was encoded,
-    /// where Metal draws with what it has when the GPU reaches it. The same set again is no change,
-    /// and once every such command buffer is committed the command takes any.
+    /// where Metal draws with what it has when the GPU reaches it. An execution of dispatches over
+    /// a range with a command that held none is recorded at the commit, and its commands take any
+    /// ([`Metrics::indirect_deferred_executions`](crate::Metrics::indirect_deferred_executions)).
+    /// The same set again is no change, and once every such command buffer is committed the command takes any.
     StateAfterExecution,
     /// A dispatch or a draw of a function that copies render commands
     /// (`render_command::copy_command`) while an indirect command buffer lives on the device whose
@@ -2595,8 +2605,9 @@ pub enum DrawKind {
     /// range past `[0, 1]` where the draw's pass has a depth attachment or its fragment function
     /// may read `[[position]]`'s z or w. No twin draws it for a vertex function that writes
     /// `[[viewport_array_index]]` while the viewports set need different maps or have different
-    /// ranges, for a vertex function the consumer compiled, for a mesh draw, or, for the depth
-    /// range, under the `Clamp` depth clip mode.
+    /// ranges, for a vertex function the consumer compiled, for a mesh draw, or, under the `Clamp`
+    /// depth clip mode, for a depth range all of which lies past `[0, 1]` where the fragment
+    /// function may read `[[position]]`'s z or w.
     Viewport,
     /// A pipeline state whose colour, depth or stencil formats are not its pass's attachments',
     /// or whose `rasterSampleCount` is not their sample count: Metal's validation stops such
@@ -2623,10 +2634,10 @@ pub enum DrawKind {
     },
     /// A draw through a pipeline state whose fragment function reads a colour attachment
     /// (`[[color(n)]]`, framebuffer fetch) whose texture the draw cannot read it through: one that
-    /// is neither a 2D texture (a 2D multisample texture in a multisampled pass) whose first level
-    /// and slice the pass renders, nor a 2D array texture (a multisample one) whose slices the pass
-    /// renders at its first level from its first slice, that no shader reaches (made with no
-    /// index), whose image another attachment of the pass shares (two planes of one surface), that
+    /// is of a 3D texture on a device without the feedback loop, that no shader reaches (made with no index), whose image another
+    /// attachment of the pass shares (two planes of one surface), that the pass renders at another
+    /// level or first slice than the texture's first, or as a cube's faces, where set 1 has no fetch
+    /// tail, or a full one, or on a device that reads it through a copy, that
     /// the pass renders in a stand-in, as `AttachmentRead` says, or that the device reads no
     /// attachment through, as `AttachmentRead` says, a drawable's texture among them; and a read of
     /// an `RGB10A8_2P_XR10` texture's alpha over a surface's bytes with 256 other such textures so
@@ -2763,14 +2774,12 @@ pub enum RenderPassKind {
     /// A resolve the runtime does not build: into a resolve texture of another pixel format than
     /// its attachment's (the format's sRGB twin among them), of more than one sample, or whose
     /// level is not the attachment level's width and height; of an attachment of one sample; of
-    /// an extended-range color attachment but `BGR10_XR` and `BGRA10_XR` (whose codes average as
-    /// their values do), or a bfloat or YCbCr one, whose image Vulkan's average would read in its
-    /// own encoding; of a depth and a stencil attachment into two views
-    /// (VUID-VkRenderingInfo-pDepthAttachment-06086); or of a colour into depth planes of a 3D
-    /// texture that the resolve command does not take, where either image is of another format than
-    /// the view of it, renders through a word, or lies in a heap over bytes another resource holds.
-    /// The runtime resolves into such planes by `vkCmdResolveImage` alone, as a rendering's own
-    /// resolve can leave one as it was (the runtime's README, Known gaps of textures).
+    /// a bfloat or YCbCr color attachment, whose image Vulkan's average would read in its own
+    /// encoding; of a `BGR10_XR_sRGB` or `BGRA10_XR_sRGB` one, whose samples the runtime's own draw
+    /// averages, on a device whose set 1 has no fetch tail, or a full one, and of a view of one
+    /// over samples of the linear format whose image takes no sampled usage; or of a depth and a
+    /// stencil attachment into two views
+    /// (VUID-VkRenderingInfo-pDepthAttachment-06086).
     Resolve,
     /// A resolve into a texture made without `RenderTarget` usage (and not of Metal's unknown
     /// usage) whose image has no attachment usage and that has no resolve image: a depth or
@@ -3062,7 +3071,8 @@ pub enum YCbCrPlanesGap {
     RenderTarget,
     /// A swizzle other than each channel from itself, which would apply to the converted texel.
     Swizzle,
-    /// A view of the texture of another type than its own, and any that
+    /// A view of the texture of a type that is neither its own nor, of 8-bit codes, a 2D array of
+    /// its slice, and one of its own type that
     /// [`Texture::retarget_views`](crate::Texture::retarget_views) would move onto it.
     View,
     /// A render pass into a two-plane RGB or converted texture whose index a later texture took
@@ -4377,6 +4387,24 @@ impl fmt::Display for Refusal {
                 "a tiled texture over a {storage_mode:?} buffer, where Metal makes one only over a \
                  Shared buffer, or a Managed buffer with unified memory"
             ),
+            Refusal::TiledTextureSource { cause } => f.write_str(match cause {
+                TiledSourceCause::Never => {
+                    "the command buffer uses a tiled texture whose bytes were never named \
+                     (Texture::set_tiled_source)"
+                }
+                TiledSourceCause::Bytes => {
+                    "the first level's bytes of a tiled texture made with them to come are the \
+                     consumer's to reach"
+                }
+                TiledSourceCause::Modified => {
+                    "a tiled texture made with its bytes to come is told of a change by naming \
+                     them again (Texture::set_tiled_source)"
+                }
+                TiledSourceCause::Texture => {
+                    "only a tiled texture made with its bytes to come (Device::new_tiled_texture) \
+                     takes them named"
+                }
+            }),
             Refusal::RestoreFenceRefused { reason } => write!(
                 f,
                 "the caller's restore fence refused the make of a texture in place over host \
@@ -4618,11 +4646,6 @@ impl fmt::Display for Gap {
                 f,
                 "this copy from a texture of {source:?} to one of {destination:?} is not built"
             ),
-            Gap::OverlappingCopy { pixel_format } => write!(
-                f,
-                "this copy of {pixel_format:?} whose source and destination share memory in no \
-                 order a copy command keeps is not built"
-            ),
             Gap::TextureOverBuffer { pixel_format } => write!(
                 f,
                 "this texture of {pixel_format:?} over a buffer is not held in place on this device"
@@ -4641,7 +4664,8 @@ impl fmt::Display for Gap {
             ),
             Gap::SwizzledReadWrite { slot } => write!(
                 f,
-                "a read_write texture slot {slot} bound to a swizzled texture is not built"
+                "a read_write texture slot {slot} bound to a swizzled texture is not built for a \
+                 function the runtime does not lower"
             ),
             Gap::OpenClLineTexture { slot } => write!(
                 f,

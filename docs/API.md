@@ -125,13 +125,16 @@ the runtime's, the command line's, the compile worker's and every validation too
   element again up to 16 bytes, since NVIDIA's compiler lays such arrays end to end and fetches four
   words side by side from 16-byte boundaries alone (615.71.09, an RTX 5080 Laptop GPU). A
   function's constants of 4 KiB or more together are the pipeline's instead, in every stage:
-  the blob, with each of them in it, is `StageModule::constant_data`, whose bytes the consumer keeps
+  the blob, with each of them in it, is `StageModule::constant_data`, a `ConstantData`, whose bytes
+  for the address it lies at (`ConstantData::at`) the consumer keeps
   in memory nothing writes for as long as the pipeline runs, and whose address it pushes
   (`PushField::ConstantDataAddress`, a `u64`, a multiple of 16). Its loads are checked against its
   length the same way, so an index past a table's end reads no other memory. A function where one
   pointer may be either such a constant or an address loaded from memory has that constant there
   too, of any size, and reads through that pointer at the address, as through every loaded pointer,
-  with no length checked. An access of the slot whose byte offset is not a
+  with no length checked. Constants that hold the addresses of others, which the function loads (a
+  table of tables, a structure of a table and its length, a list), are there too, with those they
+  name: `ConstantData::at` makes each address they hold from the one it is given. An access of the slot whose byte offset is not a
   translation-time constant is checked against the slot's buffer (`PushField::SlotBounds`), from
   the buffer's start to its end, as Metal's domain is the buffer: an offset before the bind
   offset reads and writes the buffer's bytes there. Outside the buffer, a load reads zero and a
@@ -289,6 +292,10 @@ the runtime's, the command line's, the compile worker's and every validation too
   `LoweringInputs::extended_range` entry and bind its unsigned image.
   `metal::format::ExtendedRange::linear_padded_plane` identifies these formats. Its
   `padded_plane_clear` gives the integer clear values with zero padding.
+  For a `read_write` slot a function reads, bound to a texture that reads through a swizzle, supply
+  the slot's `LoweringInputs::storage_swizzles` entry: Vulkan gives a storage image no component
+  mapping, so the function applies the swizzle to each texel it reads there. Its writes and
+  atomics are the same with the entry and without it.
   For a function of any stage that may reach one through a handle, set
   `LoweringInputs::padded_handles` and supply the full texture resource ID, including its word
   (docs/RESOURCE-ID.md says what an ID without it does).
@@ -320,8 +327,8 @@ the runtime's, the command line's, the compile worker's and every validation too
   texels) from the word the consumer pushes for that slot (`PushField::BicubicTexels`:
   `metal::format::bicubic_texels_word` of the bound texture's format and swizzle,
   `metal::format::BICUBIC_TEXELS_UNBOUND` for a slot bound to nothing). `bicubic_texels_word` has no word for a
-  compressed, YUV, stencil, integer, extended-range or 8-bit sRGB format, so such a texture has
-  no bicubic sample there (the runtime refuses the dispatch, `Gap::BicubicTexels`). Its
+  padded plane format (`R10Unorm_X6` and its kind), a stencil format or an integer one, so such a
+  texture has no bicubic sample there (the runtime refuses the dispatch, `Gap::BicubicTexels`). Its
   arithmetic is noted `PrecisionNote::BicubicFilterArithmetic`. The bicubic filter is not
   documented Metal, in 1D or in 2D: what the sample does is Metal's measured answer on an Apple M3
   Max. A 2D texture's is the Catmull-Rom filter (`a = -1/2`) of 4 by 4 taps, bilinear over the
@@ -348,14 +355,17 @@ the runtime's, the command line's, the compile worker's and every validation too
   read-only signed-integer attachment joins `signed_color_attachments`. An attachment the
   consumer reads through an element holding a 2D array view, whose first layer is the slice the
   pass renders, joins `arrayed_fetches`: the function reads that element as an arrayed image at
-  layer 0, as it reads any other as a 2D image. A vertex function that
+  the layer the fragment renders, as it reads any other as a 2D image. One whose depth planes the
+  pass renders, read through a 3D view of its level, joins `volume_fetches`: the pushed word holds
+  the element in its bits 0-17 and the pass's first plane in its bits 18-30. A vertex function that
   writes `[[render_target_array_index]]` compiles in the variant that writes `Layer`, which stores
   0 for an index at or past the render pass's length the consumer pushes
   (`PushField::RenderTargetArrayLength`, `renderTargetArrayLength` at least 1), and one that writes
   `[[viewport_array_index]]` stores `ViewportIndex` 0 for an index at or past the draw's viewport
-  count the consumer pushes (`PushField::ViewportCount`). A kernel without a
-  call stack whose private bytes pass the 16 KiB floor every device holds keeps its private memory
-  in the consumer's device memory: every alloca it indexes at run time is in its private arena,
+  count the consumer pushes (`PushField::ViewportCount`). A kernel whose
+  private bytes pass the 16 KiB floor every device holds keeps its private memory in the
+  consumer's device memory: every alloca it indexes at run time, the frames of its call stack
+  among them, is in its private arena,
   whose words for an invocation are the slot of `RuntimeFact::PrivateArena { slot_bytes }` (the
   arena's bytes rounded up to 16) at the address the consumer pushes
   (`PushField::PrivateArenaAddress`, a `u64`, a multiple of 16) plus `i * slot_bytes`, `i` the
@@ -922,11 +932,11 @@ through buffer arguments it reads at any index.
   intersection function table compiles in a stage that links no intersection function, where its
   entries are empty or Metal's opaque triangle function; an intersection through one in a stage
   that links an intersection function is refused, `IntersectionFunctionTable`. Recursion through
-  visible functions runs on a stack of frames sized by `max_call_stack_depth`. A call that finds
-  the stack full returns zero. A table or a function pointer passed as an argument is, in the
-  function called, the caller's; in a recursion only where every activation passes on the one it was
-  given, and a call through one that changes between activations is refused (`DynamicCall`), as is a
-  function pointer stored to a buffer.
+  visible functions runs on a stack of frames sized by `max_call_stack_depth`, a stack for each
+  function of it where that takes fewer bytes. A call that finds the stack full returns zero. A
+  table or a function pointer passed as an argument is, in the function called, the caller's, and a
+  recursion may pass on another each time. A table may be chosen at run time between a bound one, an
+  argument buffer's and the null table.
 - **Linked functions: names and constants.** A visible-function reference resolves to the linked
   function whose `LinkedFunction::name` it names: its specialized name where it was made with one
   (`with_specialized_name`, Metal's `MTLFunctionDescriptor.specializedName`), else its library
@@ -2162,7 +2172,10 @@ category, and says what makes an operation carry the note and what may differ. E
   twin (each resolved after the pass); an attachment of either `BGR10_XR` format or `BGRA10_XR`, held as the UNORM
   codes of its bits, averages its codes as the values average, a `BGRA10_XR` field keeping the
   average's fraction of a code in its six low bits, which Metal writes as zero (lavapipe: 146 of
-  the 4,096 fields of `xr-gradient-bgra10xr-unblended-x4`, within 48 of a code's 64 steps). Also, on every device, a resolve into an 8-bit UNORM attachment's
+  the 4,096 fields of `xr-gradient-bgra10xr-unblended-x4`, within 48 of a code's 64 steps); one of
+  either's sRGB twin is resolved by the runtime's own draw, which averages the decoded values in
+  `float` and encodes the average (lavapipe: 36 of the 4,096 fields of
+  `xr-gradient-bgra10xr-srgb-unblended-x4`, one code from Metal's). Also, on every device, a resolve into an 8-bit UNORM attachment's
   sRGB twin where the device has
   the sRGB format: the crate-owned resolve decodes the samples and encodes their average by the
   device's own sRGB conversions, where Metal's resolve takes its own 12-bit tables (with correctly
@@ -2199,8 +2212,8 @@ category, and says what makes an operation carry the note and what may differ. E
   `BlitCommandEncoder::GENERATE_MIPMAPS_NOTE` on every device: each level is the device's linear
   filter of the one above at the scaled texel centres, its blit chain (`vkCmdBlitImage` with
   `VK_FILTER_LINEAR`), or, of a view in another format than its image's or a format the device
-  renders but its blits do not filter, a draw that weighs the same four texels in the fragment
-  stage; one neither makes is `Gap::MipmapFilter`. The device's filter is not Apple's datapath,
+  renders but its blits do not filter, or of `BGR10_XR_sRGB` or `BGRA10_XR_sRGB`, a draw that weighs
+  the same four texels in the fragment stage; one neither makes is `Gap::MipmapFilter`. The device's filter is not Apple's datapath,
   whose answers also differ between Apple's GPUs (an M3 Max's and an M4's by up to a unit in the
   last place). Against the M3 Max, 2 bytes of the four levels of an 8x8 `RGBA8Unorm` differ, each by
   1, on every device compared (the conformance case `blit-generated-mipmaps`: the Radeon 780M, the
@@ -2249,8 +2262,12 @@ category, and says what makes an operation carry the note and what may differ. E
   the sampler reads (a positive bias) or level 0 (a negative one) reads another level than Metal's,
   which adds the whole bias and then clamps the level into the texture's levels; what Metal samples
   for a NaN bias is not measured. The translator states the same difference as the sampler state's
-  static note, `PrecisionNote::CappedLodBias` (`DeviceLodBias::note`), which no pipeline stage
-  records.
+  static note, `PrecisionNote::CappedLodBias` (`DeviceLodBias::note`). A pipeline stage records the
+  note for a fragment's sample with a `bias` the run states, through a sampler without a bias of its
+  own: the device stops that bias at `maxSamplerLodBias` too (at least 2 by Vulkan, 16 on a Radeon
+  780M), and Metal does not (that card minifies where an Apple M3 Max magnifies, with a bias
+  of -17.5, -100 or -1000 at a level of 17). A bias the shader states as a constant past the limit
+  scales the derivatives instead (`PrecisionNote::GradFromBias`).
 - `metal2vulkan-degrade-device-reconvergence` (precision). `DeviceReconvergence`: A stage holds a
   tangled instruction (a simdgroup or quad operation, or a barrier whose lanes depend on
   reconvergence) on a device without maximal reconvergence (`shaderMaximalReconvergence`): after
@@ -2342,8 +2359,9 @@ category, and says what makes an operation carry the note and what may differ. E
   Widened half fma rounds twice.
 - `metal2vulkan-degrade-grad-from-bias` (precision). `PrecisionNote::GradFromBias`: Bias sampling
   emulated with gradients may pick another level and another anisotropic footprint than Metal's:
-  derivatives hoisted out of a per-fragment texture choice, which scale by `2^B` through every
-  sampler, and, on every device, a bias whose sum with
+  derivatives hoisted out of a per-fragment texture choice (among bound textures, or of an argument
+  buffer's textures where the pixels of a quad may choose otherwise), which scale by `2^B` through
+  every sampler, and, on every device, a bias whose sum with
   the sampler's own may lie beyond the device's `maxSamplerLodBias`, which Vulkan clamps, or that an
   anisotropic sampler applies to its footprint's minor axis alone. On a device without
   `maintenance8`, a fragment's implicit-level sample lowered to a switch over its dynamic texel
@@ -2643,6 +2661,8 @@ category, and says what makes an operation carry the note and what may differ. E
   `maxAnisotropy` is above 1 filters as one of 1. Metal's fixed-point weights, exact grid sums, float
   accumulators and sixty-fourth level fractions are not reproduced: a lane may differ by a few grid
   steps (`1/4080` at 8 bits), by up to `2.1e-3` on an extended-range sRGB texture's bicubic sample,
+  by up to `4.5e-3` on another sRGB format's, whose texels the device decodes, by up to `3.2e-3` on
+  one of 5-bit or 6-bit codes, which NVIDIA and Intel decode to 8 bits,
   and by up to `1/64` of the two levels' difference under a linear mip filter. An extended-range
   3D texture's linear mip filter blends its two levels' 3D filters as a 2D texture's do, where
   Metal's blend of a 3D texture's levels fits no rule tried (the XR mip probe, an Apple M3 Max on
@@ -2670,9 +2690,8 @@ category, and says what makes an operation carry the note and what may differ. E
   function lowered under `padded_handles` that samples through one with a linear filter. The
   fraction is Metal's `1/256` of a texel, and Metal's table holds each weight within `4.83e-4` of
   the polynomial's, both axes together. A 32-bit float format's bicubic sample and a level under
-  four texels are bilinear, as Metal's are. No case reads the signed clamp's lower bound or the
-  filter of `RG8Unorm_sRGB`, `RG8Unorm`, `RG8Snorm`, `RG16Unorm`, `BGRA8Unorm`, `A8Unorm` and
-  `Depth32Float`, which are taken by family. The footprint is exact for every coordinate within
+  four texels are bilinear, as Metal's are. The conformance cases `bicubic-samples-of-each-format`
+  and `bicubic-samples-of-surfaces` hold which clamp each other format takes. The footprint is exact for every coordinate within
   `[-2^23 + 1/2, 2^23]` texels; past it a coordinate below `2^120` texels saturates, the
   translation's choice, and a larger or non-finite one gives an unspecified footprint whose taps
   stay in bounds, where Metal's value is not measured.
@@ -2733,8 +2752,11 @@ category, and says what makes an operation carry the note and what may differ. E
   without the sign in both: 0 to infinity unclamped, a denormal above 0, `-0.0` as 0, -1
   as 1, `-inf` as `+inf`, and a NaN of either sign above every number, so that a fragment passes
   `Less`, `LessEqual` and `NotEqual` against one and fails `Equal`, `Greater` and
-  `GreaterEqual`. The answers for a negative value and for a NaN are that GPU's own until
-  another Mac gives the same. Vulkan takes no value outside `[0, 1]` into a depth aspect without
+  `GreaterEqual`. Those are that GPU's own. Under macOS 26.7.1 an AMD Radeon Pro 5300M
+  has `-0.0` below 0 and a NaN past the infinity of its sign, and an Intel UHD Graphics 630 compares
+  as IEEE 754 does: a NaN passes `NotEqual` and `Always` alone, and a denormal equals 0. Metal
+  states no rule, so a compare with such a stored depth is the device's own on every device, and the
+  runtime does no work for it. Vulkan takes no value outside `[0, 1]` into a depth aspect without
   `VK_EXT_depth_range_unrestricted` (`VUID-vkCmdCopyBufferToImage-pRegions-07931`), which no
   runtime enables. Measured on a
   Private 4 x 4 texture by a blit's copy (16 values: `-0.0`, three denormals of either sign, -1,
@@ -2859,8 +2881,8 @@ category, and says what makes an operation carry the note and what may differ. E
   holds it can answer wrongly or hang the GPU with no error.
 Probed, the RTX 5080 Laptop GPU hung at 48 KiB and the RTX 3090 at
   192 KiB (Xid 109), and the Iris Xe answered wrongly at 48 KiB and the Radeon 780M at 128 KiB. A
-  kernel's past the floor lies in the runtime's memory instead; its call stack past the floor, and
-  a tile function's memory past it, are refused.
+  kernel's past the floor, its call stack's frames among it, lies in the runtime's memory instead; a
+  tile function's memory past it is refused.
 - `metal2vulkan-degrade-quads-counted-before-discard` (precision).
   `PrecisionNote::QuadsCountedBeforeDiscard`: A fragment function runs a non-quad simdgroup
   operation (a reduction, scan, ballot, broadcast, shuffle, vote, or simdgroup matrix) before a
@@ -3304,17 +3326,24 @@ Probed, the RTX 5080 Laptop GPU hung at 48 KiB and the RTX 3090 at
   0.2260 on the AMD cards, 0.2273 on the NVIDIA cards and 0.2288 on lavapipe, over the gradient up
   to 0.0210 on the cards and KosmicKrisp and 0.0209 on lavapipe. Its nearest samples and reads are
   Metal's on each of them. `YCBCR10_420_2P`'s bound depends on the surface's range and matrix, which
-  decide the texels whose conversion clamps. Two are recorded, each over 12 x 6 texels of 10-bit
-  noise codes under edge, border and repeat addressing and over a smooth gradient (a few codes a
-  texel), where the device filters the half-size chroma plane on its own grid. Full range and BT.601
+  decide the texels whose conversion clamps. Three are recorded, the first two each over 12 x 6
+  texels of 10-bit noise codes under edge, border and repeat addressing and over a smooth gradient (a
+  few codes a texel), where the device filters the half-size chroma plane on its own grid. Full range
+  and BT.601
   (an `xf20` surface with no matrix attached, `ycbcr-plane-samples-xf20-*`): up to 0.2735 on the RX
   7900 XTX, RX 550 and 780M, the Iris Xe, the RTX 3090, 2080 and 5080 and KosmicKrisp on the M3, and
   0.2732 on lavapipe; over the gradient up to 0.0211 on each. Video range and BT.2020 (an `x420`
   surface whose `IOSurfaceYCbCrMatrix` is `ITU_R_2020`, `ycbcr-plane-samples-x420-*`): up to 0.3320
   on lavapipe, the RX 7900 XTX, RX 550 and 780M, the Iris Xe, the RTX 3090, 2080 and 5080 and
-  KosmicKrisp on the M3; over the gradient up to 0.0248 on each. No other range and matrix is
-  recorded (video range with BT.601 or BT.709, full range with BT.709 or BT.2020): the cause is the
-  same, and the size is not known. `RGB10_420_2P`'s bound over 12 x 6 texels of 10-bit noise codes
+  KosmicKrisp on the M3; over the gradient up to 0.0248 on each. Video range and BT.601 (an `x420`
+  surface with no matrix attached) is recorded over 12 x 6 texels of 10-bit noise codes (the
+  `ycbcr-gathers-*` cases) and over the 34,816 samples of each `ycbcr-minify-band-*` case: up to
+  0.3867 and 0.4053 on the RTX 2080 and 5080, 0.3858 and 0.4053 on the RX 7900 XTX, RX 550 and 780M
+  and the Iris Xe, and 0.3826 and 0.4053 on lavapipe. The `ycbcr-gathers-*` cases' texels of a
+  `420v` surface differ by up to 0.3131 on the RTX 2080 and 5080, 0.3145 on the AMD cards and the
+  Iris Xe and 0.3184 on lavapipe. No other range and matrix is recorded (video range with BT.709,
+  full range with BT.709 or BT.2020): the cause is the same, and the size is not known.
+  `RGB10_420_2P`'s bound over 12 x 6 texels of 10-bit noise codes
   under edge, border and mirror addressing (an `x420` surface, `ycbcr-plane-samples-x420-codes-*`)
   is up to 0.1424 on the RTX 2080 and 5080, 0.1418 on the RX 7900 XTX, RX 550 and 780M, the Iris
   Xe and KosmicKrisp on the M3, and 0.1408 on lavapipe; its nearest samples, gathers and reads are
@@ -3554,6 +3583,10 @@ Probed, the RTX 5080 Laptop GPU hung at 48 KiB and the RTX 3090 at
   M3 Max in a kernel of fast math. In a kernel without it KosmicKrisp writes a multiply and an add:
   1,442,024 answers differ from Metal's, 6,939 of them at an infinity, and of 16,777,216 triples of
   `float`s it rounds 4,714,612 otherwise than once, where the other four round every one once.
+  Those counts are of one kernel each: Mesa takes an `Fma` without `NoContraction` apart to optimize
+  it and need not fuse the pair again, and in the authored kernels
+  `program-kernel-exact-convert-and-fma` and `program-kernel-convert-fma-fract` RADV (Mesa 26.3.2)
+  on an RX 7900 XTX answers three `float`s and one `half` as a multiply and an add.
   Recorded bound: a `half` result
   held in `float` within one `half` ulp of Metal's; a `float` one, and a 16-bit one, within half an
   ulp of the product plus half an ulp of the result, in its own format, but where the unfused
@@ -4085,6 +4118,33 @@ named states the rule in full.
   (`LoweringInputs::widened_varyings`). Metal makes that pipeline and leaves those lanes
   undefined: measured on an Apple M3 Max under macOS 27.0.1 (26A434), 150 such lanes
   read 147 distinct values, none of them written by the function.
+- **`MTLDepthClipModeClamp` clamps every depth to the viewport's**, as Metal's header states it. An
+  M3 Max under macOS 27.0.1 clamps the depth a plain fragment function leaves to the rasterizer and the
+  one a function writes. Where the fragment function has a `discard_fragment()` or writes a
+  `[[sample_mask]]`, or the pipeline enables alpha to coverage, it tests and stores the depth of a
+  primitive outside the viewport's `znear` and `zfar` as it is, cut to 0 and 1 alone. Over a viewport
+  from 0 to 1 the two are the same. Held by the conformance case
+  `depths-past-both-ends-of-a-viewport`.
+- **A sample a fragment leaves out touches neither depth nor stencil**, also where the fragment writes
+  a depth. A fragment function leaves samples out by the `[[sample_mask]]` it writes, or by its alpha
+  where the pipeline enables alpha to coverage. Such a sample keeps its colour, depth and stencil here,
+  as Vulkan states it. Measured on an M3 Max, a function that also writes a `[[depth(any)]]` runs a
+  stencil operation for such a sample: the stencil test's failure operation where that test fails, and
+  the depth test's failure operation otherwise, also where the depth would pass. Colour and depth stay
+  there too, and so does everything where the function writes no depth. With
+  `[[early_fragment_tests]]` and a `discard_fragment()` in the function, the M3 Max also writes the
+  samples that an alpha of 0 leaves out; here they stay. Neither Apple's page for
+  `alphaToCoverageEnabled` nor the shading language's text says which it should be. Held by the
+  conformance case `tests-of-samples-left-out`.
+
+- **A fragment that fails its stencil test changes no color attachment.** Apple's page for
+  `MTLStencilDescriptor.stencilFailureOperation` says it: "When the stencil test fails for a pixel,
+  its incoming color, depth, or stencil values are discarded." An Apple M3 Max does otherwise in one
+  form: a fragment function that reads a color attachment (`[[color(0)]]`) and writes a buffer, in a
+  pass of four samples and two color attachments. There the second attachment takes the failing
+  fragment's color in each sample the fragment covers but the first, while the first attachment and
+  the stencil hold what the test left. The runtime keeps the test's result in both. Without the read,
+  without the write, or at one sample, Metal does too.
 
 **Resource IDs and identifiers**
 
@@ -4307,6 +4367,14 @@ named states the rule in full.
   word are the nearest filter's (`SamplerMinMagFilter::Cubic`). A guest's raw 2 reaches the
   runtime as that variant. A constexpr sampler of `filter::bicubic` is another path, sampled
   through Metal's bicubic filter (section 1, `PushField::BicubicTexels`).
+- **A constexpr sampler's own `bias(value)` is added to the level of every sample.** The Metal
+  Shading Language specification (version 4.1, the table of sampler states) calls it "the
+  level-of-detail (LOD) bias to apply before sampling", and Apple's feature set tables list
+  "Sampler LOD bias" from the Apple10 family on. An Apple M3 Max, of the family before, makes the
+  pipeline and adds nothing: it reads the level the sample has without the bias, which the
+  conformance cases `biases-beside-a-samplers-own` and `sampler-bias-past-fifteen` record. The
+  translator adds the bias on every device. A sampler state's `lodBias` is another path, which the
+  runtime samples without (`metal2vulkan-degrade-capped-lod-bias`).
 
 **Linked functions**
 
@@ -4422,6 +4490,14 @@ named states the rule in full.
 
 **Kernels**
 
+- **A float reduction or scan inside a branch answers over the lanes in the branch**, also where the
+  function already took it of the same value. The Metal Shading Language specification has a SIMD-group
+  function answer over the active threads. Measured on an Apple M3 Max (macOS 27.0.1), Metal
+  answers a repeat inside a branch or a loop of a `simd_sum`, a `simd_max`, a prefix sum or a
+  `quad_sum` of the same float value with the first one's result, over every lane, with fast math
+  and without it; a sum of integers, a vote, a ballot, `simd_broadcast_first` and a float sum of
+  another value it answers over the lanes in the branch, as the translator does (the conformance
+  cases `fixture-workloads-repeated-sums` and `fixture-sums-in-a-branch`).
 - **A buffer argument a kernel only reads is read-only memory to the device** where the AIR
   declares the argument unaliased (the `air-buffer-no-alias` attribute, which the AIR of Metal's
   current compiler carries on every buffer argument) and no store, atomic, volatile or coherent
@@ -4568,7 +4644,8 @@ named states the rule in full.
   an Apple M3 Max (macOS 27.0.1) stores it through the swizzle (a write of `(0x33, 0x66, 0xb3,
   0xcc)` through an `RGBA8Unorm` view of `(Blue, Green, Red, Alpha)` leaves `(0xb3, 0x66, 0x33,
   0xcc)`, `crates/metal2vulkan-conformance/probes/swizzled_view_stores.m`) and Metal's validation
-  refuses the write, the view reporting no `ShaderWrite` usage.
+  refuses the write, the view reporting no `ShaderWrite` usage. A write of a texture made with such a
+  swizzle, of Metal's unknown usage, is the same.
 - **A kernel's or vertex function's `calculate_clamped_lod` through a sampler argument answers
   from the sampler's resource ID word** under the identity domains (the runtime): 0 where the
   sampler has no mip filter, else the level a nearest mip filter reads at its `lodMinClamp`,
@@ -4583,7 +4660,8 @@ named states the rule in full.
 
 - **`get_num_mip_levels` of a 1D texture or a 1D texture array answers 0**, as the Metal Shading
   Language specification states of both, which have no mipmaps. Measured, Metal on an Apple M3 Max
-  (macOS 27.0.1) answers 1 (the conformance case `fixture-forms-texture-functions`).
+  (macOS 27.0.1) answers 1 (the conformance cases `fixture-forms-texture-functions` and
+  `fixture-msl-texture-sizes`).
 - **A depth texture read through a colour texture slot reads (d, 0, 0, 1)**, where `d` is the
   depth: Vulkan's answer for a view of the depth aspect (its conversion to RGBA and component
   substitution). Metal states no channels for a depth texture bound to a `texture2d<float>`

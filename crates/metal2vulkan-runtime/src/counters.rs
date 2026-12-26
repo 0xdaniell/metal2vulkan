@@ -2332,7 +2332,8 @@ counted! {
     /// Of [`barriers`](Self::barriers), those in the device's uploads and in Managed buffers'
     /// copy-ins: new textures' moves home and those after their zeroing
     /// ([`texture_clear_barriers`](Self::texture_clear_barriers)), the two around each staging copy
-    /// (`replaceRegion` and `getBytes`), a heap texture's move before a host write, the acquires of
+    /// of a `getBytes` and around those of up to 64 `replaceRegion` calls with nothing else
+    /// recorded between them, a heap texture's move before a host write, the acquires of
     /// exported blocks and surfaces, an exported surface's planes' moves at its making, before its
     /// release, Direct3D 11 planes' hand-overs, those between zero fills that
     /// meet, a new indirect command buffer's, the two around each side of the copies of textures
@@ -2365,10 +2366,10 @@ counted! {
     /// Of [`upload_barriers`](Self::upload_barriers), those the submit thread records as it
     /// sends a submission: the moves home of the textures its uploads keep (with the saves and
     /// write-backs around those in place over host memory's import), a barrier between two of its
-    /// uploads whose zero fills meet, the two around each side of the copies of textures over a
-    /// buffer its leading upload carries, the end of its last upload, and in uploads of their own,
-    /// the hand-overs of memory another API shares and the moves of a command buffer withdrawn
-    /// from it. The barrier after the zeroing of the textures it moves home counts in
+    /// uploads whose zero fills meet, the two around the `replaceRegion` copies each of its uploads
+    /// ends with, the two around each side of the copies of textures over a buffer its leading
+    /// upload carries, the end of its last upload, and in uploads of their own, the hand-overs of
+    /// memory another API shares and the moves of a command buffer withdrawn from it. The barrier after the zeroing of the textures it moves home counts in
     /// [`texture_clear_barriers`](Self::texture_clear_barriers) and not here. Which submission
     /// takes an upload follows the grouping of command buffers into submissions, which depends on
     /// completions, so two runs of one program may count these differently; the rest of
@@ -2981,6 +2982,11 @@ counted! {
     /// The longest such lookup or read, in nanoseconds; a maximum since the device was made, so the
     /// difference of two reads does not apply to it.
     cache_lookup_max_nanos: u64 = CacheLookupMaxNanos,
+    /// Files of the cache directory the cache thread read at the device's start, ahead of their
+    /// lookups, because the last device on the directory used them, so each lies in the system's
+    /// page cache when a state asks for it: at most 4,096. Metal has no counterpart: Metal's
+    /// compiler service keeps its own cache.
+    cache_files_read_ahead: u64 = CacheFilesReadAhead,
     /// Lowerings, refusals and render contents' records not kept in the cache directory: each was
     /// handed to the cache thread, which writes them off every guest thread, where it would have
     /// taken the ones waiting for it past 8 MiB, and was dropped rather than waited for (one larger
@@ -3007,7 +3013,8 @@ counted! {
     /// takes that. Metal has no counterpart.
     pipeline_cache_writes_skipped: u64 = PipelineCacheWritesSkipped,
     /// Bytes written to the cache directory ([`DeviceOptions::pipeline_cache_dir`]): lowered
-    /// kernels, and the pipeline cache's open part each time it is written: once creation is
+    /// kernels, the list of the files the device used, and the pipeline cache's open part each time
+    /// it is written: once creation is
     /// quiet where it is full or its size at least doubled since the last write, after 10 s with no
     /// creation where its file lacks a second of compile time or more, and at the device's drop
     /// where it changed; and the list of the parts by last use, where that changed.
@@ -3095,6 +3102,9 @@ counted! {
     /// a memory barrier after a draw that may have written the image other than as its attachment,
     /// of what it reads. What the pass's first draw reads of the level and layer the pass cleared,
     /// inside Metal's render area, is no copy: the shadow's is cleared to the pass's clear colour.
+    /// Nor is a draw's read through a texture that reaches other levels or layers of the image,
+    /// before any memory barrier of a pass that clears what it renders or does not care for it: it
+    /// samples the image itself, in the general layout.
     attachment_read_copies: u64 = AttachmentReadCopies,
     /// The bytes of those copies, which count in [`bytes_copied`](Self::bytes_copied) too.
     attachment_read_copy_bytes: u64,
@@ -3744,7 +3754,11 @@ counted! {
     /// with rows of no whole number of its blocks. And blit copies between textures of compressed
     /// blocks that end past one level's edge and not past the other's
     /// ([`BlitCommandEncoder::copy_from_texture`](crate::BlitCommandEncoder::copy_from_texture)),
-    /// which no one copy command names. No Metal counterpart: Metal copies them in one.
+    /// which no one copy command names. And copies whose source and destination share memory in no
+    /// order a copy command keeps, each read whole before any of it is written: rows of two pitches
+    /// that cross over one buffer, and whole levels between two textures placed in a heap whose
+    /// memory meets, the latter through a texture of the runtime's own. No Metal counterpart: Metal
+    /// copies them in one.
     aside_copies: u64 = AsideCopies,
     /// The bytes those parts hold, each copied once more than Metal copies it.
     aside_copy_bytes: u64 = AsideCopyBytes,
@@ -3830,6 +3844,23 @@ counted! {
     /// every one, of dispatches, every one, each of commands of one pipeline, and of commands that
     /// inherit the encoder's, those of an execution of more than one. Metal counts none.
     indirect_state_runs: u64 = IndirectStateRuns,
+    /// Those of dispatches whose range held a command with no dispatch yet, left to be recorded as
+    /// their command buffer commits, or ahead of a copy over their commands, with what each command
+    /// holds then: each in a `VkCommandBuffer` of its own. Metal counts none.
+    indirect_deferred_executions: u64 = IndirectDeferredExecutions,
+    /// Those of them dropped there because Metal refuses what the program encoded since the call
+    /// ([`Error::Refused`](crate::Error::Refused)): no pipeline state for commands that inherit it,
+    /// or a threadgroup of more threads than the kernel takes. Nothing of one runs, the command
+    /// buffer's other work does, and
+    /// [`CommandBuffer::take_refused_executions`](crate::CommandBuffer::take_refused_executions)
+    /// answers its error. Metal counts none.
+    indirect_refused_executions: u64 = IndirectRefusedExecutions,
+    /// Those dropped there because the device or the runtime does not run what Metal runs: a known
+    /// gap ([`Error::Unsupported`](crate::Error::Unsupported)), a size past the device's limits
+    /// ([`Error::Limit`](crate::Error::Limit)), or a kernel the translator refuses for it
+    /// ([`Error::Translation`](crate::Error::Translation)). As
+    /// [`indirect_refused_executions`](Self::indirect_refused_executions) otherwise.
+    indirect_unsupported_executions: u64 = IndirectUnsupportedExecutions,
     /// The multi-draws over commands' records (`vkCmdDrawIndirect`, `vkCmdDrawIndirectCount`) those
     /// executions were recorded as, on a device without `VK_EXT_device_generated_commands`: one an
     /// execution, or a run of one pipeline state, of a buffer of one kind of draw, and of a buffer

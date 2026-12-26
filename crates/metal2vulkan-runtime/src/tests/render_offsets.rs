@@ -70,7 +70,7 @@ fn indexes_offset_uses_by_stage_and_slot() {
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use super::super::{fill_push, RenderCommandEncoder};
+    use super::super::{depth_range, fill_push, RenderCommandEncoder};
     use crate::buffer::BufferObject;
     use crate::tests::command::on_device::each_device_in_both_forms;
     use crate::tests::command::on_device::ran;
@@ -108,19 +108,13 @@ mod on_device {
             (&encoder.tables, encoder.facts.nil, [0; 3]),
             [
                 encoder.alpha_test,
-                encoder.viewport_count.into(),
+                encoder.viewports.len() as u32,
                 encoder.factor_stride as u32,
                 encoder.factor_scale.to_bits(),
                 encoder.patch_control_points,
             ],
             (
-                || {
-                    [
-                        encoder.viewports[0].znear,
-                        encoder.viewports[0].zfar - encoder.viewports[0].znear,
-                    ]
-                    .map(|word| word as f32)
-                },
+                || depth_range(&encoder.viewports[0], encoder.raster.clip.clamps()),
                 || [0.0; 4],
             ),
             (

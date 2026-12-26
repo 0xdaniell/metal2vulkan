@@ -421,6 +421,31 @@ fn an_unknown_key_names_what_it_read() {
     );
 }
 
+/// The names of MSL's `[[function_groups]]` (`!air.function_groups`) are a hint: they decode to
+/// nothing, and a node of another form is refused.
+#[test]
+fn the_names_of_function_groups_decode_to_nothing() {
+    let groups = |ops: &'static [O<'static>]| {
+        module_with(|b| {
+            let first = node(b, &[S("air.function_group"), S("sums")]);
+            let second = node(b, ops);
+            b.named_md("air.function_groups", &[first, second]);
+        })
+    };
+    let none = module_with(|_| {}).expect("a module of no list");
+    let two = groups(&[S("air.function_group"), S("products")]).expect("two groups");
+    assert_eq!(two, none);
+    let site = Location::metadata(None, None, Some("air.function_group"));
+    assert_eq!(
+        unknown_at(groups(&[S("air.function_table"), S("products")])),
+        (site, Some(DiagName::new("air.function_table")))
+    );
+    let more = groups(&[S("air.function_group"), S("products"), S("sums")]);
+    let (_, saw) = unknown_at(more);
+    assert_eq!(saw, Some(DiagName::new("sums")));
+    groups(&[S("air.function_group"), I(1)]).expect_err("a group without a name");
+}
+
 /// The global Apple's compiler writes for a program-scope binding: a constant of the constant
 /// space holding a pointer, externally initialized (`external`) and `undef`.
 fn bound_global(b: &mut ModuleBuilder, external: bool) -> GlobalId {
@@ -3093,7 +3118,7 @@ fn a_nested_layout_named_after_its_member_is_refused() {
 /// layouts, directly or through argument-buffer members, arbitrarily deep.
 #[test]
 fn deeply_nested_layouts_are_refused_without_recursing() {
-    let cap = Limit::LayoutNesting.fixed_cap().unwrap();
+    let cap = Limit::LayoutNesting.fixed_cap();
     for wrap in [wrap_layout, indirect_layout] {
         // 100k levels, a few bytes of metadata each.
         let deep = layout_kernel(|b| {
@@ -3135,7 +3160,7 @@ fn deeply_nested_layouts_are_refused_without_recursing() {
 #[test]
 fn layouts_at_the_nesting_cap_decode_on_a_small_stack() {
     const STACK: usize = 256 * 1024;
-    let cap = Limit::LayoutNesting.fixed_cap().unwrap();
+    let cap = Limit::LayoutNesting.fixed_cap();
     for wrap in [wrap_layout, indirect_layout] {
         let chain = |levels: u64| {
             layout_module(|b| {
@@ -4092,6 +4117,80 @@ fn a_renamed_function_s_signature_is_the_one_it_wraps() {
         }),
         AbiError::UnknownKey,
     );
+}
+
+/// A stitched module's signature states the graph it was built from. The module's own code is what
+/// runs, so of the graph the count of its parts is kept, whatever nodes it has: each kind of input,
+/// a call of a function, an early return, and the constants given to the modules it was made of.
+#[test]
+fn a_stitched_module_s_graph_is_not_read() {
+    let abi = module_with(|b| {
+        let ty = node(b, &[S("air.float_type"), I(4), I(4)]);
+        let index = node(b, &[I(0), S("ushort"), I(3)]);
+        let input = |b: &mut ModuleBuilder, kind| node(b, &[S(kind), I(0), N(ty)]);
+        let mut nodes = vec![
+            input(b, "air.stitching_buffer_node"),
+            input(b, "air.stitching_buffer_address_node"),
+            input(b, "air.stitching_texture_node"),
+            input(b, "air.stitching_sampler_node"),
+            node(b, &[S("air.stitching_buffer_data_node"), N(ty)]),
+        ];
+        for (kind, name) in [
+            ("air.stitching_builtin_node", "air.thread_position_in_grid"),
+            ("air.stitching_function_node", "gain"),
+            ("air.stitching_early_return_node", "ended"),
+        ] {
+            let inputs = node(b, &[N(nodes[0]), N(index)]);
+            nodes.push(node(b, &[S(kind), S(name), N(inputs)]));
+        }
+        let graph: Vec<_> = nodes.into_iter().map(N).collect();
+        let graph = node(b, &graph);
+        let hash = node(b, &[S("air.module_signature"), S("0123ABCD")]);
+        let s = node(
+            b,
+            &[S("air.stitching_modules_signature"), N(graph), N(hash)],
+        );
+        b.named_md("air.signature", &[s]);
+    })
+    .unwrap();
+    assert_eq!(
+        abi.linkage_signature,
+        Some(LinkageSignature {
+            kind: LinkageSignatureKind::StitchingModules,
+            operands: 2,
+        })
+    );
+}
+
+/// A buffer that states its type's name alone, without a size, an alignment or a name of its own,
+/// binds as one that states them all.
+#[test]
+fn a_buffer_states_its_size_and_name_or_neither() {
+    let whole = Kernel::standard().decode().unwrap();
+    let bare: Vec<_> = vec![
+        I(0),
+        S("air.buffer"),
+        S("air.location_index"),
+        I(0),
+        I(1),
+        S("air.read_write"),
+        S("air.address_space"),
+        I(1),
+        S("air.arg_type_name"),
+        S("float"),
+    ];
+    let bare = Kernel::with(&[bare, texture_arg(1), sampler_arg(2), gid_arg(3)]);
+    let bare = bare.decode().unwrap();
+    let (whole, bare) = (&whole.entries[0].params[0], &bare.entries[0].params[0]);
+    assert_eq!(
+        (bare.ty.size, bare.ty.align, &bare.name),
+        (None, None, &None)
+    );
+    let place = |p: &ParamBinding| match &p.role {
+        ParamRole::Buffer(b) => (b.location, b.space, b.access),
+        role => panic!("{role:?}"),
+    };
+    assert_eq!(place(bare), place(whole));
 }
 
 // ---- Visible functions (`!air.visible`) ----

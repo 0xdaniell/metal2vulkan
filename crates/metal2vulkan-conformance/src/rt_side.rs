@@ -46,8 +46,10 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 mod api_probes;
+mod argument_encoders;
 mod chain_probes;
 mod compute;
+mod creation;
 mod descriptors;
 mod events;
 mod fences;
@@ -56,6 +58,7 @@ mod form_probes;
 mod functions;
 mod handler_probes;
 mod heap_sizes;
+mod libraries;
 mod linked_runs;
 mod managed_naming;
 mod memory_probes;
@@ -64,6 +67,7 @@ mod open_cl;
 mod order_probes;
 mod program_probes;
 mod queue_orders;
+mod rate_maps;
 mod reflection;
 mod refusals;
 mod render;
@@ -167,8 +171,11 @@ impl RtDevice {
                         // call, and the device made from it enabled the handle's extensions.
                         unsafe { exports_dma_bufs(raw, physical.raw()) }
                     });
+                    let unified = (rt::floor::UNIFIED_LAYOUT_EXTENSIONS.iter())
+                        .all(|name| enabled.contains(name));
                     let form = runtime_form(looped, dma_bufs, modifiers);
-                    let venue = venue(&instance, &physical, form);
+                    let mut venue = venue(&instance, &physical, form);
+                    venue.driver.push_str(layouts_form(unified));
                     for class in [rt::IndexClass::Texture, rt::IndexClass::Sampler] {
                         let range = class.range();
                         (device.grant_indices(class, range.start, range.end - range.start))
@@ -407,6 +414,19 @@ pub(crate) fn runtime_form(looped: bool, dma_bufs: bool, modifiers: bool) -> Str
     }
 }
 
+/// What a venue's description says behind its driver of the runtime's image layouts there: where the
+/// device's creation did not enable unified image layouts, images move between layouts, and a pass
+/// with sample positions of its own renders no depth attachment. It stands behind the driver, where
+/// the forms of [`runtime_form`] stand before it, so a row of `metal2vulkan-runtime on <driver>` and
+/// the list of what the pinned lavapipe lacks (`crate::lacked_features`) cover the device with and
+/// without them, and a row that names `without unified image layouts` covers every device without.
+pub(crate) fn layouts_form(unified: bool) -> &'static str {
+    match unified {
+        true => "",
+        false => ", without unified image layouts",
+    }
+}
+
 /// The venue of `physical`, a device of `instance`: its name, the runtime's form there (`form`,
 /// [`runtime_form`]) and the driver, and the API version as Vulkan reports them, and the host's
 /// vector instruction set for a CPU implementation.
@@ -503,6 +523,7 @@ pub struct RtSide<'a> {
     other_queue: Option<rt::CommandQueue>,
     libraries: Vec<rt::Library>,
     pipelines: Vec<rt::ComputePipelineState>,
+    function_tables: Vec<rt::VisibleFunctionTable>,
     /// Each buffer, with the block it lies in, which it alone takes.
     buffers: Vec<(rt::Buffer, rt::Block)>,
     /// The blocks of the buffers the case let go of ([`crate::render::Released::Buffer`]), kept as
@@ -545,6 +566,10 @@ pub struct RtSide<'a> {
     /// Each argument buffer the case made ([`Side::argument_buffer`]), with the textures its
     /// resource IDs name, which a dispatch that binds it makes resident.
     argument_residents: Vec<(Handle, Vec<Handle>)>,
+    /// The rasterization rate maps the case made ([`Side::rate_map`]).
+    rate_maps: Vec<metal2vulkan::bind::RasterizationRateMap>,
+    /// The argument encoders the case made ([`Side::argument_encoder`]).
+    argument_encoders: Vec<argument_encoders::ArgumentEncoder>,
     /// What the case's argument buffers name, which each pass must declare.
     residency: Residency,
     /// Each surface a texture of the case lies over ([`Side::surface_texture`]).
@@ -572,6 +597,7 @@ impl<'a> RtSide<'a> {
             other_queue: None,
             libraries: Vec::new(),
             pipelines: Vec::new(),
+            function_tables: Vec::new(),
             buffers: Vec::new(),
             left_blocks: Vec::new(),
             managed: Vec::new(),
@@ -590,6 +616,8 @@ impl<'a> RtSide<'a> {
             drawn: BTreeSet::new(),
             encoder_notes: BTreeSet::new(),
             argument_residents: Vec::new(),
+            rate_maps: Vec::new(),
+            argument_encoders: Vec::new(),
             residency: Residency::default(),
             surfaces: Vec::new(),
             plane_buffers: Vec::new(),
@@ -1048,6 +1076,122 @@ impl Side for RtSide<'_> {
         Ok(keep(&mut self.pipelines, state))
     }
 
+    fn compute_pipeline_with_constants_and_stage_input(
+        &mut self,
+        library: Handle,
+        entry: &str,
+        constants: &[crate::function_facts::ConstantValue],
+        stage_input: &StageInput,
+    ) -> Answer<Handle> {
+        let function = (self.held_library(library)?.function(entry))
+            .map_err(|error| self.on.translation_failure(&error))?;
+        let mut function = rt::FunctionDescriptor::new(function);
+        function.constants = crate::function_facts::constant_values(constants);
+        let mut descriptor =
+            rt::ComputePipelineDescriptor::new(rt::StageSource::Function(function));
+        descriptor.stage_input = Some(fields::stage_input_descriptor(stage_input));
+        let on = self.on;
+        let state = (on.device)
+            .new_compute_pipeline_state(&descriptor, |samplers| Ok(on.sampler_ids(samplers)))
+            .map_err(|error| on.failure(&error))?;
+        Ok(keep(&mut self.pipelines, state))
+    }
+
+    fn argument_buffer_length(
+        &mut self,
+        library: Handle,
+        entry: &str,
+        buffer_index: u32,
+    ) -> Answer<u64> {
+        Ok((self.argument_layout(library, entry, buffer_index)?).encoded_length)
+    }
+
+    fn argument_encoder(
+        &mut self,
+        library: Handle,
+        entry: &str,
+        buffer_index: u32,
+    ) -> Answer<Handle> {
+        self.encoder_of_a_function(library, entry, buffer_index)
+    }
+
+    fn argument_encoder_with_arguments(
+        &mut self,
+        arguments: &[crate::argument_encoders::ArgumentDescriptorSpec],
+    ) -> Answer<Handle> {
+        self.encoder_of_descriptors(arguments)
+    }
+
+    fn argument_encoder_facts(
+        &mut self,
+        encoder: Handle,
+        _label: &str,
+    ) -> Answer<crate::argument_encoders::EncoderFacts> {
+        self.encoder_facts(encoder)
+    }
+
+    fn set_argument_buffer(
+        &mut self,
+        encoder: Handle,
+        buffer: Handle,
+        offset: u64,
+        element: Option<u64>,
+    ) -> Answer<()> {
+        self.aim_encoder(encoder, buffer, offset, element)
+    }
+
+    fn nested_argument_encoder(&mut self, encoder: Handle, index: u32) -> Answer<Option<Handle>> {
+        self.nested_encoder(encoder, index)
+    }
+
+    fn constant_data_offset(&mut self, encoder: Handle, index: u32) -> Answer<u64> {
+        self.constant_offset(encoder, index)
+    }
+
+    fn encode_argument(
+        &mut self,
+        encoder: Handle,
+        write: &crate::argument_encoders::ArgumentWrite,
+    ) -> Answer<()> {
+        self.encode_write(encoder, write)
+    }
+
+    fn rate_map(&mut self, request: &crate::case::RateMapRequest<'_>) -> Answer<Handle> {
+        self.compiled_rate_map(request)
+    }
+
+    fn rate_map_facts(&mut self, map: Handle, layers: &[u64]) -> Answer<crate::case::RateMapFacts> {
+        self.facts_of_a_rate_map(map, layers)
+    }
+
+    fn copy_rate_map_parameters(&mut self, map: Handle, into: Handle, offset: u64) -> Answer<()> {
+        work::write_at(
+            self.held(into)?,
+            offset,
+            &self.held_rate_map(map)?.to_bytes(),
+        )
+    }
+
+    fn rate_map_coordinates(
+        &mut self,
+        map: Handle,
+        probes: &[crate::case::CoordinateProbe],
+    ) -> Answer<Vec<crate::case::MappedCoordinates>> {
+        self.mapped_coordinates(map, probes)
+    }
+
+    fn rate_map_device_is_the_sides(&mut self, _map: Handle) -> Answer<bool> {
+        Err(Failure::unavailable("device"))
+    }
+
+    fn pipeline_both_paths(
+        &mut self,
+        library: Handle,
+        form: &crate::pipeline_handlers::Form<'_>,
+    ) -> Answer<crate::pipeline_handlers::BothPaths> {
+        self.both_paths(library, form)
+    }
+
     fn compute_pipeline_linking(
         &mut self,
         library: Handle,
@@ -1076,6 +1220,35 @@ impl Side for RtSide<'_> {
             .new_compute_pipeline_state(&descriptor, |samplers| Ok(on.sampler_ids(samplers)))
             .map_err(|error| on.failure(&error))?;
         Ok(keep(&mut self.pipelines, state))
+    }
+
+    fn function_table(
+        &mut self,
+        pipeline: Handle,
+        functions: Handle,
+        entries: &[Option<&str>],
+    ) -> Answer<Handle> {
+        let on = self.on;
+        let state = self.held_pipeline(pipeline)?;
+        let defining = self.held_library(functions)?;
+        let descriptor = rt::VisibleFunctionTableDescriptor::new(entries.len() as u64);
+        let table =
+            (state.new_visible_function_table(&descriptor)).map_err(|error| on.failure(&error))?;
+        for (at, name) in (0..).zip(entries) {
+            let handle = match name {
+                None => None,
+                Some(name) => {
+                    let function = defining.function(name);
+                    let function = function.map_err(|error| on.translation_failure(&error))?;
+                    let linked = metal2vulkan::pipeline::LinkedFunction::new(function);
+                    let handle = state.function_handle(&linked);
+                    let absent = || Failure::named("FunctionHandle", (*name).to_owned());
+                    Some(handle.ok_or_else(absent)?)
+                }
+            };
+            (table.set_function(handle, at)).map_err(|error| on.failure(&error))?;
+        }
+        Ok(keep(&mut self.function_tables, table))
     }
 
     fn compute_pipeline_loading(
@@ -1246,7 +1419,7 @@ impl Side for RtSide<'_> {
         let texture = self.held_texture(texture)?;
         let mut bytes = vec![0; row_pitch as usize * size[1] as usize];
         let region = rt::Region {
-            origin: [0; 3],
+            origin: [0, 0, at.depth_plane],
             size: [size[0], size[1], 1],
         };
         (texture.get_bytes(&mut bytes, row_pitch.into(), 0, region, at.level, at.slice))
@@ -1262,8 +1435,7 @@ impl Side for RtSide<'_> {
     ) -> Answer<Option<crate::buffer_texture::BufferTextureFacts>> {
         let descriptor = queried(query);
         let index = (self.on).texture_index(descriptor.pixel_format, descriptor.usage);
-        let texture = (self.on.device.new_texture(&descriptor, index))
-            .map_err(|error| Failure::of_rt(&error))?;
+        let texture = work::texture_of(self.on, &descriptor, index)?;
         let facts = texture_facts(&texture);
         self.keep_texture(texture);
         Ok(Some(facts))
@@ -1330,8 +1502,7 @@ impl Side for RtSide<'_> {
     fn makes_texture(&mut self, query: &crate::texture_query::HeapTextureQuery) -> Answer<bool> {
         let descriptor = queried(query);
         let index = (self.on).texture_index(descriptor.pixel_format, descriptor.usage);
-        let texture = (self.on.device.new_texture(&descriptor, index))
-            .map_err(|error| Failure::of_rt(&error))?;
+        let texture = work::texture_of(self.on, &descriptor, index)?;
         self.encoder_notes.extend(texture.precision_note());
         Ok(true)
     }
@@ -1628,8 +1799,7 @@ impl Side for RtSide<'_> {
         }
         let descriptor = queried(query);
         let index = (self.on).texture_index(descriptor.pixel_format, descriptor.usage);
-        let texture = (self.on.device.new_texture(&descriptor, index))
-            .map_err(|error| Failure::of_rt(&error))?;
+        let texture = work::texture_of(self.on, &descriptor, index)?;
         Ok(self.keep_texture(texture))
     }
 
@@ -2217,6 +2387,22 @@ impl Side for RtSide<'_> {
         self.compute_descriptor(library, spec)
     }
 
+    fn tile_descriptor_facts(
+        &mut self,
+        library: Handle,
+        spec: &crate::tile_descriptors::DescriptorSpec<'_>,
+    ) -> Answer<crate::tile_descriptors::TileDescriptorFacts> {
+        self.tile_descriptor(library, spec)
+    }
+
+    fn render_pipeline_functions_descriptor_facts(
+        &mut self,
+        library: Handle,
+        spec: &crate::pipeline_functions::FunctionsDescriptorSpec<'_>,
+    ) -> Answer<crate::pipeline_functions::FunctionsDescriptorFacts> {
+        self.functions_descriptor(library, spec)
+    }
+
     fn function_facts(
         &mut self,
         library: Handle,
@@ -2224,6 +2410,13 @@ impl Side for RtSide<'_> {
         constants: &[crate::function_facts::ConstantValue],
     ) -> Answer<crate::function_facts::FunctionFacts> {
         self.function_facts_of(library, entry, constants)
+    }
+
+    fn archives(
+        &mut self,
+        program: &crate::archives::Program<'_>,
+    ) -> Answer<Vec<crate::archives::Observation>> {
+        libraries::run(program)
     }
 
     fn library_facts(&mut self, library: Handle) -> Answer<crate::library_facts::LibraryFacts> {
@@ -2520,20 +2713,28 @@ impl Side for RtSide<'_> {
                 format!("plane {at} of a surface of {}", spec.planes.len()),
             ));
         }
-        let index = self.on.next_index(rt::IndexClass::Texture);
-        let planes: Vec<rt::PlaneSpec> = (spec.planes.iter().enumerate())
-            .map(|(plane, laid)| {
+        // An index of its own for each surface made: one is the surface's that took it last, and a
+        // surface that is dropped gives it back.
+        let planes = |index| -> Vec<rt::PlaneSpec> {
+            let laid = |(plane, laid): (usize, &crate::case::SurfacePlane)| {
                 let [width, height] = laid.size;
                 let mut descriptor =
                     rt::TextureDescriptor::new(rt::TextureType::Type2D, laid.format, width, height);
                 descriptor.usage = rt::TextureUsage::SHADER_READ;
+                if spec.rendered {
+                    descriptor.usage |= rt::TextureUsage::RENDER_TARGET;
+                }
+                if spec.viewed {
+                    descriptor.usage |= rt::TextureUsage::PIXEL_FORMAT_VIEW;
+                }
                 rt::PlaneSpec {
                     descriptor,
                     index: (plane == at).then_some(index),
                     rows_below: 0,
                 }
-            })
-            .collect();
+            };
+            (spec.planes.iter().enumerate()).map(laid).collect()
+        };
         let on = self.on;
         let (handles, pitch_multiple, start_multiple) = match spec.route {
             crate::case::SurfaceRoute::VaApi => (
@@ -2552,6 +2753,7 @@ impl Side for RtSide<'_> {
             ),
         };
         let make = |handle| {
+            let planes = planes(on.next_index(rt::IndexClass::Texture));
             let mut spec = rt::SurfaceSpec::new(handle, &planes);
             spec.pitch_multiple = pitch_multiple;
             spec.start_multiple = start_multiple;

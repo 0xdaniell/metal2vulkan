@@ -3,8 +3,9 @@
 //!
 //! ```text
 //! conformance record [case ...]
-//! conformance replay [--cpu] [--runs N] [case ...]
+//! conformance replay [--cpu] [--part K/N] [--runs N | --alone] [--built DIR] [case ...]
 //! conformance repeat [--cpu] [case ...]
+//! conformance vary [--cpu] TABLE NUMBER
 //! conformance cases
 //! ```
 //!
@@ -33,21 +34,36 @@
 //! the exit status: a reading that moves run to run is not a difference from Metal, and a one-shot
 //! gate reads it as a regression because that is the only reading it has.
 //!
+//! `replay --part K/N` replays the K-th of N parts of the selection ([`run::part_of`]), so N processes
+//! replay it at once, as `scripts/lavapipe-image/lavapipe-image replay` does.
+//!
+//! `replay --alone` runs the runtime's side of each case once and prints its answers beside no
+//! recording ([`run::alone`]): the way a case runs on lavapipe before a Mac records it.
+//!
+//! `replay --built DIR` gives the runtime's side the builds `DIR` holds of the fixtures
+//! ([`fixture::take_builds_from`]), such as those for an older macOS, against the same recordings;
+//! with no case named it runs the cases that have one.
+//!
 //! `repeat` takes the cases that draw or work on a texture again and again on devices seconds old,
 //! and fails where a case does not answer as it first did on its device
 //! ([`metal2vulkan_conformance::repeat`]). It compares with no recording.
+//!
+//! `vary` runs one row of a table of options (`option-pairs-TABLE.tsv`), then the row with each of its
+//! values set back to the first of its dimension ([`run::vary`]): what differs between two devices,
+//! or between two builds, names the values it needs. It compares with no recording either.
 
 use metal2vulkan_conformance::device::Venues;
 use metal2vulkan_conformance::known_gaps::Expectation;
-use metal2vulkan_conformance::run;
+use metal2vulkan_conformance::{fixture, run};
 
 /// What the command answers a bare invocation with. Printed rather than acted on: the verbs each
 /// take the device, and `replay` with no case named selects every case, so defaulting to it meant
 /// running the whole set against the GPU for anyone who typed the command to find out what it took.
 const USAGE: &str = "\
 conformance record [case ...]
-conformance replay [--cpu] [--runs N] [case ...]
+conformance replay [--cpu] [--part K/N] [--runs N | --alone] [--built DIR] [case ...]
 conformance repeat [--cpu] [case ...]
+conformance vary [--cpu] TABLE NUMBER
 conformance cases
 
 A verb is required. `cases` lists the case set and takes no device; every other verb runs work on
@@ -81,11 +97,23 @@ fn command() -> Result<bool, String> {
     // and a venue is shared. More than one is asked for, and what it buys is the run-to-run
     // comparison.
     let mut passes = 1;
+    let mut alone = false;
+    let mut built = false;
+    let mut part = None;
     let mut words = words.peekable();
     while let Some(word) = words.next() {
         match word.as_str() {
             "--cpu" => venues = Venues::Cpu,
             "--gpu" => venues = Venues::Gpu,
+            "--alone" => alone = true,
+            "--built" => {
+                let dir = words.next().ok_or("--built wants a directory")?;
+                fixture::take_builds_from(std::path::Path::new(&dir))?;
+                built = true;
+            }
+            "--part" => {
+                part = Some(run::part_named(&words.next().ok_or("--part wants K/N")?)?);
+            }
             "--runs" => {
                 let value = words.next().ok_or("--runs wants a number")?;
                 passes = value
@@ -99,7 +127,26 @@ fn command() -> Result<bool, String> {
             name => names.push(name.to_owned()),
         }
     }
-    let cases = run::selected(&names)?;
+    if verb == "vary" {
+        let [table, number] = &names[..] else {
+            return Err("vary wants a table and a row's number".to_owned());
+        };
+        let number = (number.parse()).map_err(|_| format!("{number}: not a number"))?;
+        return run::vary(venues, table, number);
+    }
+    let mut cases = run::selected(&names)?;
+    if verb == "replay" && names.len() == 1 {
+        metal2vulkan_conformance::gpu_fault::says_sites();
+    }
+    if built && names.is_empty() {
+        cases.retain(|case| {
+            (case.shaders().iter().flatten()).any(|shader| fixture::is_built(&shader.fixture))
+        });
+        println!("{} case(s) have a build there", cases.len());
+    }
+    if let Some(part) = part {
+        cases = run::part_of(cases, part);
+    }
     match verb.as_str() {
         "cases" => {
             for case in &cases {
@@ -109,12 +156,20 @@ fn command() -> Result<bool, String> {
         }
         "record" => record(&cases),
         metal2vulkan_conformance::validated::LEG_VERB => validated_leg(&cases),
+        "replay" if alone => run::alone(venues, &cases),
         "replay" => {
             let (report, stability) = run::replay_rt_on_under(venues, &cases, passes)?;
             print!("{}", report.render());
             print!("{}", stability.render());
-            // Of the whole suite alone: a selection's count is no other run's to compare with.
-            if names.is_empty() {
+            if built {
+                println!(
+                    "{} fixture(s) were taken from there",
+                    fixture::builds_taken()
+                );
+            }
+            // Of the whole suite alone, whose parts' counts add up to its: a selection's count is no
+            // other run's to compare with.
+            if names.is_empty() && !built {
                 print!("{}", report.lacking_records());
             }
             // The known-gaps ledger decides the exit status and nothing else: each of its rows
@@ -227,7 +282,7 @@ fn command() -> Result<bool, String> {
             Ok(repeats.is_steady())
         }
         other => Err(format!(
-            "unknown command {other}: expected record, replay, repeat, times or cases"
+            "unknown command {other}: expected record, replay, repeat, vary, times or cases"
         )),
     }
 }

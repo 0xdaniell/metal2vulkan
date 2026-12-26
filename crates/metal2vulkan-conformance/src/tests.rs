@@ -1516,7 +1516,9 @@ fn the_native_notes_hold_every_native_kind_once() {
 /// for every case, so a case's own declaration states the suite's rule a second time; and a value
 /// loosened by one is a tolerance the note's own documentation says validation derives from none.
 /// A value the device's native answer moves is a `known-gaps-rt.tsv` row instead, scoped to the
-/// venue whose device answers so.
+/// venue whose device answers so. The one tolerance that rests on native notes is a bound the
+/// specifications state for the operation itself ([`crate::float_columns`]), which names every note
+/// that records the operation (`Justification::AnyDegradation`) and is no case's own.
 #[test]
 fn no_case_names_a_native_note() {
     use crate::replay::NATIVE_NOTES;
@@ -3173,6 +3175,23 @@ fn the_report_counts_the_verdicts_and_lays_out_the_matrix() {
 /// A venue that lacks a feature passes its row, so the count of such rows is a record of its own:
 /// the matrix fails a card whose count rose over its base's, and names the cases that joined.
 #[test]
+fn the_parts_of_a_selection_hold_each_case_once() {
+    use crate::run::{part_named, part_of};
+    for of in 1..=5 {
+        let mut all: Vec<u32> = (1..=of)
+            .flat_map(|part| part_of((0..11).collect(), (part, of)))
+            .collect();
+        all.sort_unstable();
+        assert_eq!(all, (0..11).collect::<Vec<_>>(), "{of} parts");
+    }
+    assert_eq!(part_of(vec!['a', 'b', 'c'], (2, 2)), ['b']);
+    assert_eq!(part_named("2/4"), Ok((2, 4)));
+    for wrong in ["0/4", "5/4", "4", "", "/", "1/0", "a/b", "-1/2"] {
+        assert!(part_named(wrong).is_err(), "{wrong}");
+    }
+}
+
+#[test]
 fn a_replay_records_how_many_cases_the_venue_lacks_a_feature_for() {
     let case = WordsCase::new("words", 2);
     let bytes = words(&[1, 2]);
@@ -4007,22 +4026,77 @@ fn no_recorded_site_shares_its_name_with_a_sibling() {
 }
 
 /// The lab's cards of one GPU generation family each, by the words a row's venue names them in: the
-/// NVIDIA cards, and the two RDNA3 cards. An RX 550 answers for itself.
-const ALIKE: [&[&str]; 2] = [
-    &["RTX 2080", "RTX 3090", "RTX 5080"],
-    &["780M", "RX 7900 XTX"],
+/// NVIDIA cards, and the two RDNA3 cards.
+const ALIKE: [&[&str]; 2] = [&["RTX 2080", "RTX 3090", "RTX 5080"], &RDNA3];
+const RDNA3: [&str; 2] = ["780M", "RX 7900 XTX"];
+
+/// The cases that an RX 550 answers otherwise than Metal and both cards of [`RDNA3`] answer as
+/// Metal: jobs 137842 (RX 7900 XTX) and 137867 (Radeon 780M), for the authored programs
+/// (`program-*`) 144445 and 144395, and for the cases of `RGB9E5Float` targets, which an RX 550 does
+/// not offer, 146728 and 146727.
+const RX_550_ALONE: [&str; 28] = [
+    "border-swizzles-a8unorm",
+    "border-swizzles-bgra8unorm",
+    "border-swizzles-r16float",
+    "border-swizzles-r8unorm",
+    "border-swizzles-rg16float",
+    "border-swizzles-rg8unorm",
+    "border-swizzles-rgba16float",
+    "border-swizzles-rgba8unorm",
+    "edge-functions-half",
+    "failed-stencil-tests-beside-a-fetch-of-rgb9e5",
+    "half-texel-nans-rgb9e5f",
+    "half-write-nans-r16f",
+    "half-write-nans-rg16f",
+    "half-write-nans-rgba16f",
+    "mipmaps-of-a-drawn-line",
+    "option-pairs-render-rgb9e5",
+    "pixel-samplers-rgba16f-nearest-border",
+    "pixel-samplers-rgba16f-nearest-zero",
+    "pixel-samplers-rgba8-nearest-border",
+    "pixel-samplers-rgba8-nearest-zero",
+    "primitive-type-restart-indices",
+    "program-kernel-pow-signed-zero-and-infinite-base",
+    "program-kernel-wide-convert-and-math-leftovers",
+    "program-tns-mm-edge",
+    "program-tns-mm-flags",
+    "program-tns-mm-float",
+    "program-tns-mm-v2",
+    "shader-packed-words",
 ];
 
-/// Each case that one card of a family of [`ALIKE`] answers as Metal and another of it does not, with
-/// that card. The RTX 5080 (NVIDIA 615.71.09) rounds the `half` of a 4:2:2 texel read at a slot, where
-/// the RTX 3090 (NVIDIA 620.85.02) does not, in the same modules: jobs 121654 and 121619. So it does
-/// the `half` unpacked from an 8-bit code: jobs 123648 and 123903. It alone loses stencil beside a
-/// depth level that was written: jobs 130078, 130220 and 130439.
-const AS_METAL: [(&str, &str); 4] = [
+/// Each case that one card of a family of [`ALIKE`] answers as Metal and another of it does not,
+/// with that card. The RTX 5080 (NVIDIA 615.71.09) rounds the `half` of a 4:2:2 texel read at a
+/// slot, where the RTX 3090 (NVIDIA 620.85.02) does not, in the same modules: jobs 121654 and
+/// 121619. So it does the `half` unpacked from an 8-bit code, jobs 123648 and 123903, and from a
+/// ten-bit one, which the RTX 2080 (NVIDIA 620.85.02) does not: job 136608. It alone loses stencil
+/// beside a depth level that was written: jobs 130078, 130220 and 130439. Two cases of the option
+/// pairs show that fault again (148100), and the RTX 2080 answers them as Metal (148099); the RTX
+/// 3090 stands beside it by the first three jobs and has not run the two. In six more cases it
+/// keeps the rounding of a conversion to `half` and back, sums a dot product as Metal does, and
+/// packs Metal's sRGB code, where the RTX 2080 does not: jobs 132191 and 131757. The Radeon 780M
+/// has unified memory as Metal's GPU has, and the RX 7900 XTX has not; and it takes a heap's depth
+/// texture at an offset of 64 KiB, where the RX 7900 XTX asks for 128: jobs 146727 and 146728.
+const AS_METAL: [(&str, &str); 19] = [
     ("texture-routes-slots", "RTX 5080"),
     ("program-kernel-pixel-types-narrow-wide", "RTX 5080"),
+    ("program-hlf-half-buffer", "RTX 5080"),
+    ("program-kernel-convert-rounding-modes", "RTX 5080"),
+    ("program-kernel-srgb-pack-roundtrip", "RTX 5080"),
+    ("program-nan-dot", "RTX 5080"),
+    ("program-nan-dot-fast", "RTX 5080"),
+    ("program-nan-narrow", "RTX 5080"),
+    ("ten-bit-codes-unpacked", "RTX 5080"),
     (STENCIL_BESIDE_DEPTH, "RTX 3090"),
     (STENCIL_BESIDE_DEPTH, "RTX 2080"),
+    ("option-pairs-transfer-into", "RTX 3090"),
+    ("option-pairs-transfer-into", "RTX 2080"),
+    ("option-pairs-transfer-out", "RTX 3090"),
+    ("option-pairs-transfer-out", "RTX 2080"),
+    ("device-answers-and-types", "780M"),
+    ("option-pairs-transfer-into", "780M"),
+    ("option-pairs-transfer-out", "780M"),
+    ("option-pairs-transfer-across", "780M"),
 ];
 const STENCIL_BESIDE_DEPTH: &str = "depth-written-in-one-level-or-slice-then-tested";
 
@@ -4048,6 +4122,23 @@ fn cards_left_out(rows: &[crate::known_gaps::KnownGap]) -> Vec<String> {
             }
         }
     }
+    // AMD's two generations differ, so an RX 550's row asks whether the newer cards were replayed:
+    // a row of either, or one of the driver's for every card of its own.
+    let mut older = std::collections::BTreeSet::new();
+    let mut newer = std::collections::BTreeSet::new();
+    for row in rows {
+        if row.venue.contains("RX 550") {
+            older.insert(row.case.as_str());
+        } else if ["RADV", "AMD Radeon"].contains(&row.venue.as_str())
+            || RDNA3.iter().any(|card| row.venue.contains(card))
+        {
+            newer.insert(row.case.as_str());
+        }
+    }
+    let unread = older
+        .difference(&newer)
+        .filter(|case| !RX_550_ALONE.contains(case));
+    left.extend(unread.map(|case| format!("{case}: no row for the {}", RDNA3.join(" or the "))));
     left
 }
 
@@ -4073,10 +4164,21 @@ fn a_case_with_rows_for_one_card_has_rows_for_the_cards_like_it() {
         ["a-case: no row for the RX 7900 XTX"]
     );
     assert!(cards_left_out(&rows(&["780M", "RX 7900 XTX", "*", "Iris(R) Xe"])).is_empty());
+    assert_eq!(
+        cards_left_out(&rows(&["RX 550", "NVIDIA"])),
+        ["a-case: no row for the 780M or the RX 7900 XTX"]
+    );
+    assert!(cards_left_out(&rows(&["RX 550", "RADV"])).is_empty());
     let ledger = crate::known_gaps::ledger().unwrap();
     for (case, card) in AS_METAL {
         let named = (ledger.iter()).any(|row| row.case == case && row.venue.contains(card));
         assert!(!named, "{case}: the {card} has a row");
+    }
+    for case in RX_550_ALONE {
+        let named = |card| (ledger.iter()).any(|row| row.case == case && row.venue.contains(card));
+        assert!(named("RX 550"), "{case}: the RX 550 has no row");
+        let newer = RDNA3.into_iter().find(|card| named(card));
+        assert_eq!(newer, None, "{case} has a row of a newer card");
     }
     let left = cards_left_out(&ledger);
     assert!(
@@ -4297,11 +4399,14 @@ fn the_known_gaps_ledger_parses_and_names_real_cases() {
     let names: std::collections::BTreeSet<&str> = cases.iter().map(|case| case.name()).collect();
     for known in &ledger {
         assert!(
-            names.contains(known.case.as_str()),
+            known.of_every_case() || names.contains(known.case.as_str()),
             "{}: no such case",
             known.case
         );
-        assert!(known.site.starts_with("case/"), "{known:?}");
+        assert!(
+            known.of_every_case() || known.site.starts_with("case/"),
+            "{known:?}"
+        );
         assert!(!known.answer.is_empty(), "{known:?}");
         // A row says where it is expected, and says "everywhere" in words rather than by leaving
         // the field blank.
@@ -4359,8 +4464,13 @@ fn the_ledger_holds_a_gap_once_and_the_suite_a_case_once() {
             .collect::<Vec<_>>()
     };
     let rows = crate::known_gaps::ledger().unwrap().into_iter().map(|row| {
+        // A row of every case is told from the next by the call its answer names.
+        let call = match row.of_every_case() {
+            true => row.answer.as_str(),
+            false => "",
+        };
         format!(
-            "{} on {}, {} at {}",
+            "{} on {}, {} at {}{call}",
             row.case, row.venue, row.expects, row.site
         )
     });
@@ -4377,6 +4487,54 @@ fn the_ledger_holds_a_gap_once_and_the_suite_a_case_once() {
         "the suite holds a case twice:\n{}",
         cases.join("\n")
     );
+}
+
+/// A row of every case covers a refusal by the very error it names, wherever it is met, and nothing
+/// else: another error at the same site, a divergence, or a call it does not name stays a new gap. It
+/// is no other reason's and no one venue's, and a row of one case saying the same again is refused.
+#[test]
+fn a_row_of_every_case_covers_its_own_error_alone() {
+    use crate::known_gaps::{against, parse, Expectation};
+    let row = |case: &str, venue: &str, expects: &str, site: &str, gap: &str| {
+        format!("{case}\t{venue}\t{expects}\t{site}\tErr(Unavailable({{call: \"label\"}}))\t{gap}")
+    };
+    let own = "refused: the consumer's own (label). The consumer keeps the label it set.";
+    let once = row("*", "*", "refused", "*", own);
+    let ledger = parse(&once).unwrap();
+    assert!(ledger[0].of_every_case());
+
+    let case = LedgerCase::new("ledger-label");
+    let recording = recording_of(&case, case.metal(7), 3);
+    let run = |failure: Failure| {
+        let mut side = StubSide::new(words(&[7])).refusing("texture", failure);
+        replay_against(&case, &mut side, &recording).unwrap()
+    };
+    let label = run(Failure::unavailable("label"));
+    assert_eq!(against(std::slice::from_ref(&label), &ledger), Vec::new());
+    let other = run(Failure::unavailable("resourceOptions"));
+    let found = against(std::slice::from_ref(&other), &ledger);
+    assert!(
+        matches!(
+            found.as_slice(),
+            [Expectation::Unlisted { listed: None, .. }]
+        ),
+        "{found:?}"
+    );
+
+    let words = "the runtime refuses what Metal does";
+    for wider in [
+        row("*", "*", "refused", "*", words),
+        row("*", "llvmpipe", "refused", "*", own),
+        row("*", "*", "divergent", "*", own),
+        row("*", "*", "refused", "case/facts/label", own),
+        row("a-case", "*", "refused", "*", own),
+    ] {
+        let why = parse(&wider).unwrap_err();
+        assert!(why.contains("a row of every case"), "{wider}: {why}");
+    }
+    let again = row("a-case", "*", "refused", "case/facts/label", own);
+    let why = parse(&format!("{once}\n{again}")).unwrap_err();
+    assert!(why.contains("says again"), "{why}");
 }
 
 /// A malformed ledger is refused rather than read loosely: a row must carry all six fields, must
@@ -4401,11 +4559,42 @@ fn a_ledger_row_missing_a_field_is_refused() {
     // venue pattern matching nothing.
     let why = parse("a-case\t\trefused\tcase/map\tErr(Error::Invalid)\tsome gap").unwrap_err();
     assert!(why.contains("names no venue"), "{why}");
+    // A case kept off a driver that ends the process names the driver's version.
+    let why = parse("a-case\tllvmpipe\tends\tcase/*\tLLVM ERROR\ta driver's bug").unwrap_err();
+    assert!(why.contains("names the version"), "{why}");
     let row = parse("a-case\tllvmpipe\tdivergent\tcase/out\tMetal 1, ours 2\ta gap of ours")
         .unwrap()
         .remove(0);
     assert_eq!(row.expects, crate::known_gaps::Expects::Divergent);
     assert_eq!(row.venue, "llvmpipe");
+}
+
+/// A row of a driver that ends the process keeps its case off that version of the driver and no
+/// other, and holds while the case does not run there: a run that ran it reads the row as gone.
+#[test]
+fn a_case_a_driver_ends_the_process_in_is_kept_off_that_version() {
+    use crate::known_gaps::{against, ending, parse, Expectation};
+    let rows = parse(
+        "program-step-refusal\tdriver 23.1\tends\tcase/*\tLLVM ERROR\tdriver: the compiler aborts",
+    )
+    .unwrap();
+    let ends = venue_named("a driver 23.1.1");
+    assert!(ending(&rows, "program-step-refusal", &ends).is_some());
+    assert!(ending(&rows, "another-case", &ends).is_none());
+    assert!(ending(&rows, "program-step-refusal", &venue_named("a driver 24.0")).is_none());
+
+    let case = ProgramCase::new("program-step-refusal");
+    let recording = recording_of(&case, case.metal(), 3);
+    let mut side = StubSide::new(Vec::new());
+    let mut row = replay_against(&case, &mut side, &recording).unwrap();
+    row.venue = ends;
+    let [Expectation::NoLongerHeld { .. }] = against(std::slice::from_ref(&row), &rows)[..] else {
+        panic!("the case ran, and the row still holds");
+    };
+    row.verdict = Verdict::LacksFeature {
+        needs: "a driver the case does not end the process in (LLVM ERROR)".to_owned(),
+    };
+    assert_eq!(against(std::slice::from_ref(&row), &rows), Vec::new());
 }
 
 /// Whether `want` is the path of `node` or of anything under it, with `node` sitting at `at`.
@@ -4621,6 +4810,21 @@ fn a_venue_names_each_form_its_device_lacks() {
         covered(&row("metal2vulkan-runtime on llvmpipe")),
         [true, false, false, false]
     );
+    // The layouts stand behind the driver: a row of the driver's covers both, one of the absence
+    // the device without them alone.
+    let layouts = |unified| {
+        let mut venue = venue(true, true);
+        (venue.driver).push_str(crate::rt_side::layouts_form(unified));
+        venue
+    };
+    for (named, covers) in [
+        ("without unified image layouts", [false, true]),
+        ("metal2vulkan-runtime on llvmpipe", [true, true]),
+    ] {
+        let row = row(named);
+        let got = [true, false].map(|unified| row.covers_venue(&layouts(unified)));
+        assert_eq!(got, covers, "{named}");
+    }
 }
 
 /// A refused row covers the refusal it names and no other: the same case refused at the same site

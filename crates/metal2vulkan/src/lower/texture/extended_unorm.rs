@@ -545,6 +545,32 @@ pub(crate) fn decoded(
     fb.select(k.mapped, v, x)
 }
 
+/// The whole texels `texels` (each a `vec4` of `f32`), read of one texture whose word is `w`, each as
+/// [`decoded`] gives it: the word is tested once, here. `srgb` says that a slot the texture may be
+/// of is lowered for the sRGB formats.
+pub(crate) fn texels_decoded(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    (w, srgb): (SValue, bool),
+    texels: Vec<SValue>,
+) -> BResult<Vec<SValue>> {
+    let tested = slot_test(fb, w, srgb)?;
+    let k = decode(fb, tested, (Lanes::Texel, Source::Texel), 4)?;
+    let mut out = Vec::with_capacity(texels.len());
+    for x in texels {
+        let v = mapped(fb, &k, x)?;
+        let v = match k.srgb {
+            Some((srgb, alpha)) => {
+                let linear = transfer(cx, fb, (4, false), srgb, v)?;
+                fb.select(alpha, v, linear)?
+            }
+            None => v,
+        };
+        out.push(fb.select(k.mapped, v, x)?);
+    }
+    Ok(out)
+}
+
 /// The key of [`names_srgb`]'s one part among a binding's decodes, past every [`Lanes::key`].
 const NAMES_SRGB: u32 = u32::MAX;
 
@@ -749,6 +775,29 @@ fn srgb_steps(
         true => steps_as_half(fb, v),
         false => Ok(v),
     }
+}
+
+/// The linear values of a texel `x` of an sRGB format's `fields` (a `vec4` of the device's
+/// normalized fields, in Metal's channel order after the view's components), as Metal's sampler
+/// reads it ([`srgb_steps`]), alpha in `[0, 1]`.
+pub(crate) fn srgb_value(
+    fb: &mut FunctionBuilder<'_>,
+    fields: Fields,
+    x: SValue,
+) -> BResult<SValue> {
+    let scale = match fields.ten() {
+        true => 1023.0f32,
+        false => 65535.0 / 64.0,
+    };
+    let scale = splat_f32(fb, 4, scale)?;
+    let nudge = splat_f32(fb, 4, texel_nudge(fields.ten()) - 384.0)?;
+    let codes = centred(fb, x, (scale, nudge))?;
+    let rgb = srgb_steps(fb, codes, false)?;
+    let zero = splat_f32(fb, 4, 0.0)?;
+    let most = splat_f32(fb, 4, 510.0)?;
+    let a = fb.glsl(GlslOp::FClamp, &[codes.0, zero, most])?;
+    let a = quotient(fb, a)?;
+    fb.vector_shuffle(rgb, a, &[0, 1, 2, 7])
 }
 
 /// `x` (a `bool`) as `n` lanes.

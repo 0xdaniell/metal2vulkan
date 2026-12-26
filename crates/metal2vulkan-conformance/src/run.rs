@@ -2,12 +2,15 @@
 //!
 //! One function per leg, so the command, a test and a device lane all drive the same code.
 
-use crate::case::Case;
+use crate::case::{Case, Venue};
 use crate::device::Venues;
+use crate::known_gaps::{ending, KnownGap};
 use crate::lost_writes;
-use crate::replay::replay;
+use crate::replay::{replay, Allowances, Replayed};
 use crate::report::Report;
 use crate::stability::Stability;
+use crate::transcript::Transcript;
+use crate::verdict::Verdict;
 
 /// The runs record mode takes a case's answer over by default, so a case whose behaviour varies
 /// records its outcomes with their frequencies rather than whichever run came last.
@@ -29,6 +32,20 @@ pub fn selected(names: &[String]) -> Result<Vec<Box<dyn Case>>, String> {
         .collect()
 }
 
+/// Which part of how many `text` names, as `K/N`, the first being 1.
+pub fn part_named(text: &str) -> Result<(usize, usize), String> {
+    (text.split_once('/'))
+        .and_then(|(part, of)| Some((part.parse().ok()?, of.parse().ok()?)))
+        .filter(|&(part, of)| 1 <= part && part <= of)
+        .ok_or_else(|| format!("--part {text}: not K/N with K from 1 to N"))
+}
+
+/// The `part`-th of `of` parts of `cases`, the first being 1: every `of`-th case from that one on, so
+/// each case is in one part, and neighbours, often one family and as long as each other, are apart.
+pub fn part_of<T>(cases: Vec<T>, (part, of): (usize, usize)) -> Vec<T> {
+    cases.into_iter().skip(part - 1).step_by(of).collect()
+}
+
 /// Replay `cases` on the runtime (`metal2vulkan-runtime`), on the device `venues` names, as a report,
 /// and say whether the same selection read the same thing in each of `runs` passes
 /// ([`crate::stability`]).
@@ -43,7 +60,8 @@ pub fn selected(names: &[String]) -> Result<Vec<Box<dyn Case>>, String> {
 /// whole, too.
 ///
 /// Each case is named on the standard error stream before it starts, so a run that hangs or dies
-/// in a case names it.
+/// in a case names it. A case the known-gaps ledger says the venue's driver ends the process in
+/// ([`ending`]) does not run there.
 ///
 /// A case that made exported surfaces prints how many of each form it made
 /// (`Metrics::surfaces_in_place`, `Metrics::surfaces_copied`), which is the evidence of the form a
@@ -68,10 +86,15 @@ pub fn replay_rt_on_under(
     let device = crate::rt_side::RtDevice::open(venues)?;
     let opened = std::time::Instant::now();
     let counters = device.device().counters();
+    let ledger = crate::known_gaps::ledger()?;
     let pass = || {
         let mut report = Report::new();
         let start = counters.metrics();
         for case in cases {
+            if let Some(row) = ending(&ledger, case.name(), device.venue()) {
+                report.add(kept_off(row, device.venue()));
+                continue;
+            }
             // Before the case's first call, on the unbuffered stream: where the case hangs the
             // device or ends the process, this line is the last and names it.
             eprintln!("replaying {}", case.name());
@@ -171,6 +194,65 @@ pub fn replay_rt_on_under(
     Ok((report, stability))
 }
 
+/// Run each of `cases` once on the runtime alone, on the device `venues` names, print what it
+/// answered, and say whether each ran to its end. No recording is read, so a case can run on
+/// lavapipe before Metal has answered it: a shader without an end shows there and not on a Mac's
+/// GPU, which the desktop draws with.
+pub fn alone(venues: Venues, cases: &[Box<dyn Case>]) -> Result<bool, String> {
+    let device = crate::rt_side::RtDevice::open(venues)?;
+    println!("alone on {}", device.venue().label());
+    let mut whole = true;
+    for case in cases {
+        eprintln!("replaying {}", case.name());
+        let mut sites = crate::transcript::Sites::new();
+        let stopped = case.run(&mut crate::rt_side::RtSide::new(&device), &mut sites);
+        let root = sites.finish().root;
+        let answers = serde_json::to_string(&root).map_err(|error| error.to_string())?;
+        println!("answers {}: {answers}", case.name());
+        match (&stopped, root.first_error()) {
+            (Err(abort), _) => println!("alone {}: stopped: {}", case.name(), abort.stopped()),
+            (Ok(()), Some((at, _))) => println!("alone {}: ended, refused at {at}", case.name()),
+            (Ok(()), None) => println!("alone {}: ended", case.name()),
+        }
+        whole &= stopped.is_ok();
+    }
+    Ok(whole)
+}
+
+/// A row of a table of options and the row with each of its values set back, on a card
+/// ([`crate::cases::option_pairs::varied`]): what each answered, as [`alone`] prints it.
+pub fn vary(venues: Venues, table: &str, number: usize) -> Result<bool, String> {
+    let device = crate::rt_side::RtDevice::open(venues)?;
+    println!("alone on {}", device.venue().label());
+    let mut sites = crate::transcript::Sites::new();
+    let mut side = crate::rt_side::RtSide::new(&device);
+    let mut ran = Ok(());
+    crate::scene::on_side(&mut side, &mut sites, |b| {
+        ran = crate::cases::option_pairs::varied(b, table, number);
+    });
+    ran?;
+    let answers = serde_json::to_string(&sites.finish().root).map_err(|error| error.to_string())?;
+    println!("answers {table}-{number}: {answers}");
+    Ok(true)
+}
+
+/// The row of a case that did not run on `venue`, whose driver ends the process in it.
+fn kept_off(row: &KnownGap, venue: &Venue) -> Replayed {
+    Replayed {
+        case: row.case.clone(),
+        venue: venue.clone(),
+        verdict: Verdict::LacksFeature {
+            needs: format!(
+                "a driver the case does not end the process in ({})",
+                row.answer
+            ),
+        },
+        allowances: Allowances::default(),
+        measured_on: None,
+        ours: Transcript::new(Vec::new()),
+    }
+}
+
 /// Take `cases`' Metal answers on this Mac and write their recordings, answering where each
 /// recording went or why it could not be written.
 ///
@@ -201,7 +283,9 @@ fn record_one(case: &dyn Case) -> Result<std::path::PathBuf, String> {
     crate::gpu_fault::starts(case.name());
     let answer = match case.metal_source() {
         crate::case::MetalSource::Run => {
+            crate::gpu_fault::says_sites();
             let validated = crate::validated::take(case).map_err(|error| error.to_string())?;
+            crate::gpu_fault::passed("the run under Metal's validation layer");
             let mut side = crate::metal_side::MetalSide::new()?;
             crate::record::record(case, &mut side, case.record_runs(), validated)
                 .map_err(|error| error.to_string())?

@@ -10,12 +10,12 @@ Every public item of the macOS 27.3 SDK (Xcode 27.3, 27C47)'s Metal headers, by 
 
 | Status | Items | Of which deprecated |
 |---|---|---|
-| implemented | 758 | 30 |
-| missing | 947 | 33 |
+| implemented | 762 | 30 |
+| missing | 943 | 33 |
 | out of scope | 430 | 5 |
 | all | 2135 | 68 |
 
-Implemented by the runtime: 391; by the translator's values: 367. Missing by size: S 176, M 182, L 213, XL 376.
+Implemented by the runtime: 391; by the translator's values: 371. Missing by size: S 172, M 182, L 213, XL 376.
 
 ## Missing, in build order
 
@@ -27,7 +27,7 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 | command buffer options (descriptor, retained references, encoder error status) | S/M | 10 | `MTLCommandBufferDescriptor`, `MTLCommandBufferDescriptor.retainedReferences`, `MTLCommandBufferDescriptor.errorOptions`, ... |
 | blit and resource-state pass descriptors | S | 6 | `MTLBlitPassDescriptor`, `MTLBlitPassDescriptor.blitPassDescriptor`, `MTLCommandBuffer.blitCommandEncoderWithDescriptor:`, ... |
 | libraries read from or written to a file path or URL | S | 4 | `MTLDevice.newLibraryWithFile:error:`, `MTLDevice.newLibraryWithURL:error:`, `MTLDevice.newDynamicLibraryWithURL:error:`, ... |
-| device, state and resource queries | S | 69 | `MTLAllocation.allocatedSize`, `MTLBuffer.sparseBufferTier`, `MTLCommandBuffer.device`, ... |
+| device, state and resource queries | S | 68 | `MTLAllocation.allocatedSize`, `MTLBuffer.sparseBufferTier`, `MTLCommandBuffer.device`, ... |
 | plain-value constructors (`MTLOriginMake` and the rest) | S | 6 | `MTLOriginMake`, `MTLSizeMake`, `MTLRegionMake1D`, ... |
 | a buffer made with bytes | S | 1 | `MTLDevice.newBufferWithBytes:length:options:` |
 | pipeline creation forms (from a function, with a completion handler) | S | 7 | `MTLDevice.newRenderPipelineStateWithDescriptor:options:completionHandler:`, `MTLDevice.newComputePipelineStateWithFunction:error:`, `MTLDevice.newComputePipelineStateWithFunction:options:reflection:error:`, ... |
@@ -35,7 +35,6 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 | encoder calls (stride setters, indirect draws, store action options, a render encoder's heap uses) | S/M/L | 5 | `MTLRenderCommandEncoder.setVertexAmplificationCount:viewMappings:`, `MTLRenderCommandEncoder.setColorStoreActionOptions:atIndex:`, `MTLRenderCommandEncoder.setDepthStoreActionOptions:`, ... |
 | `textureBarrier` | S | 1 | `MTLRenderCommandEncoder.textureBarrier` |
 | a pipeline state's reflection after creation | S | 2 | `MTLComputePipelineState.reflection`, `MTLRenderPipelineState.reflection` |
-| more values of a rasterization rate map | S | 3 | `MTLRasterizationRateMap.physicalGranularity`, `MTLRasterizationRateMap.parameterBufferSizeAndAlign`, `MTLRasterizationRateMap.mapPhysicalToScreenCoordinates:forLayer:` |
 | function handles by name, and a handle's type and ID | S | 6 | `MTLComputePipelineState.functionHandleWithName:`, `MTLFunctionHandle.functionType`, `MTLFunctionHandle.name`, ... |
 | a specialized function's name | S | 1 | `MTLFunctionDescriptor.specializedName` |
 | more binary archive entries | S | 3 | `MTLBinaryArchive.addLibraryWithDescriptor:error:`, `MTLBinaryArchive.addFunctionWithDescriptor:library:error:`, `MTLFunctionDescriptor.binaryArchives` |
@@ -1397,7 +1396,7 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 | `MTLDevice.readWriteTextureSupport` | property | implemented | `Device::read_write_texture_support` (runtime) |
 | `MTLDevice.argumentBuffersSupport` | property | implemented | `Device::argument_buffers_support` (runtime) |
 | `MTLDevice.rasterOrderGroupsSupported` | property | missing | S: a query or call metal2vulkan-runtime does not answer |
-| `MTLDevice.supports32BitFloatFiltering` | property | missing | S: a query or call metal2vulkan-runtime does not answer |
+| `MTLDevice.supports32BitFloatFiltering` | property | implemented | `MetalDeviceProperties.supports_32bit_float_filtering` (translator): of `Device::translator`'s `metal_properties` |
 | `MTLDevice.supports32BitMSAA` | property | missing | S: a query or call metal2vulkan-runtime does not answer |
 | `MTLDevice.supportsQueryTextureLOD` | property | missing | S: capability query |
 | `MTLDevice.supportsBCTextureCompression` | property | missing | S: capability query |
@@ -1990,13 +1989,13 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 | `MTLRasterizationRateMap.device` | property | missing | S: the device it was made on, which the translator's value has none of |
 | `MTLRasterizationRateMap.label` | property | out of scope | the consumer's (metal2vulkan-runtime's README, What the consumer implements) |
 | `MTLRasterizationRateMap.screenSize` | property | implemented | `RasterizationRateMap::screen_size` (translator) |
-| `MTLRasterizationRateMap.physicalGranularity` | property | missing | S: 32 by 32 for every map; no item gives it |
+| `MTLRasterizationRateMap.physicalGranularity` | property | implemented | `RasterizationRateMap::physical_granularity` (translator) |
 | `MTLRasterizationRateMap.layerCount` | property | implemented | `RasterizationRateMap::layer_count` (translator) |
-| `MTLRasterizationRateMap.parameterBufferSizeAndAlign` | property | missing | S: the size is the length of `RasterizationRateMap::to_bytes`; no item gives the alignment |
+| `MTLRasterizationRateMap.parameterBufferSizeAndAlign` | property | implemented | `RasterizationRateMap::parameter_data_size` (translator): the alignment is `RasterizationRateMap::parameter_data_align` |
 | `MTLRasterizationRateMap.copyParameterDataToBuffer:offset:` | method | implemented | `RasterizationRateMap::to_bytes` (translator): the bytes; the caller writes them |
 | `MTLRasterizationRateMap.physicalSizeForLayer:` | method | implemented | `RasterizationRateMap::physical_size` (translator) |
 | `MTLRasterizationRateMap.mapScreenToPhysicalCoordinates:forLayer:` | method | implemented | `RasterizationRateMap::screen_to_physical` (translator) |
-| `MTLRasterizationRateMap.mapPhysicalToScreenCoordinates:forLayer:` | method | missing | S: the inverse of `RasterizationRateMap::screen_to_physical`, which the translator keeps to its own tests |
+| `MTLRasterizationRateMap.mapPhysicalToScreenCoordinates:forLayer:` | method | implemented | `RasterizationRateMap::physical_to_screen` (translator) |
 
 ### MTLRenderCommandEncoder.h
 

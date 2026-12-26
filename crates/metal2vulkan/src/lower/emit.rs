@@ -109,6 +109,11 @@ fn declare(mb: &mut ModuleBuilder, plan: &Plan) -> BResult<Declared> {
     mb.set_native_half(plan.families.arith.native_half);
     mb.set_native_half_nans(plan.families.arith.native_half_nans);
     mb.set_sixteen_bit_half(plan.families.arith.sixteen_bit_half);
+    // An object or mesh entry calls the walked body: the body reads each builtin input through
+    // the copy the entry stores (`mesh::wrap_entry`).
+    if mesh::wraps(&plan.families.mesh) {
+        mb.copy_builtin_inputs();
+    }
     let mut d = Declared::default();
     let modes = &mut d.modes;
     d.families.access = access::declare(mb, plan, modes)?;
@@ -218,6 +223,9 @@ pub struct EmitCx<'a> {
     /// The upper bounds of the integers and threadgroup offsets the emission has read
     /// (`access::extent`).
     pub(crate) extents: access::extent::Extents,
+    /// While one lane's query of a quad's is emitted (`sampler::quad_query`): the texture handle it
+    /// reads in place of its own, and that lane's heap handle.
+    pub(crate) lane_handle: Option<(ValueId, SValue)>,
 }
 
 /// A value that is the same wherever an invocation computes it, so a block computes it once, and
@@ -318,6 +326,7 @@ impl<'a> EmitCx<'a> {
             xr_filters: Default::default(),
             quad: Default::default(),
             extents: Default::default(),
+            lane_handle: None,
         }
     }
 

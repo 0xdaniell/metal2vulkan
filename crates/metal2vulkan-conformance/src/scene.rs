@@ -14,15 +14,17 @@ use crate::allowance::Allowance;
 use crate::buffer_texture::BufferTextureRequest;
 use crate::case::{
     Abort, Answer, ArgumentSlot, Case, Handle, Input, MeshFunctions, MetalSource, PlaneTexture,
-    SamplerSpec, Side, SurfaceTexture, TargetUsage,
+    SamplerSpec, Side, StageInput, SurfaceTexture, TargetUsage,
 };
 use crate::compute_pass::{ComputePass, ComputeStep, Dispatching};
 use crate::degradation::Degradation;
 use crate::fixture::{Fixture, OPENCL_C_TEXT, RUNTIME_TEXT};
 use crate::function_facts::ConstantValue;
 use crate::heap_query::{HeapBufferSpec, HeapSpec};
+use crate::host_pages::HostBufferSpec;
 use crate::indirect_commands::{EncodedCommand, IcbDescriptor};
 use crate::opencl_arguments::{OpenClArgument, OpenClDispatch, OpenClRange};
+use crate::pipeline_facts::ComputeStateSpec;
 use crate::recording::ShaderRef;
 use crate::render::{
     CommitsAt, Dispatch, MeshPipelineSpec, Plane, Queued, ReadAt, Released, RenderPipelineSpec,
@@ -121,18 +123,23 @@ impl Case for Scene {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        (self.build)(&mut Bench {
-            on: On::Side {
-                side,
-                sites,
-                held: Vec::new(),
-            },
-            libraries: BTreeMap::new(),
-            row: String::new(),
-            made: 0,
-        });
+        on_side(side, sites, self.build);
         Ok(())
     }
+}
+
+/// What `build` observes on `side`.
+pub fn on_side(side: &mut dyn Side, sites: &mut Sites, build: impl FnOnce(&mut Bench<'_>)) {
+    build(&mut Bench {
+        on: On::Side {
+            side,
+            sites,
+            held: Vec::new(),
+        },
+        libraries: BTreeMap::new(),
+        row: String::new(),
+        made: 0,
+    });
 }
 
 /// What a scene feeds its run.
@@ -369,7 +376,7 @@ impl Bench<'_> {
         }
     }
 
-    /// Note that a pipeline runs `entries` of `fixture`.
+    /// Note that a pipeline runs `entries` of `fixture`, or an encoder is made from them.
     fn runs(&mut self, fixture: &'static str, entries: String) {
         if let On::Paper(stated) = &mut self.on {
             let held = stated.entries.entry(fixture).or_default();
@@ -505,6 +512,31 @@ impl Bench<'_> {
         })
     }
 
+    /// The compute pipeline `spec` describes of `fixture`'s kernel.
+    pub fn kernel_described(
+        &mut self,
+        fixture: &'static str,
+        spec: &ComputeStateSpec<'_>,
+    ) -> Result<Handle, Abort> {
+        let library = self.library(fixture)?;
+        self.runs(fixture, spec.entry.to_owned());
+        self.make("compute-pipeline-of", &spec.words(), Handle(0), |side| {
+            side.compute_pipeline_with_descriptor(library, spec)
+        })
+    }
+
+    /// Emit at `name` the `requiredThreadsPerThreadgroup` of the compute pipeline `state`.
+    pub fn shows_required_threads(&mut self, name: &str, state: Handle) -> Result<(), Abort> {
+        let facts = match &mut self.on {
+            On::Paper(_) => return Ok(()),
+            On::Side { side, .. } => side.compute_pipeline_facts(state, [1; 3]),
+        };
+        let facts = facts.map_err(|failure| self.stopped(name, failure))?;
+        let required = facts.required_threads_per_threadgroup.map(Value::Uint);
+        self.shows_value(name, Value::List(required.to_vec()));
+        Ok(())
+    }
+
     /// [`Bench::kernel`] of `entry` made with `constants`, as Metal asks of a function whose library
     /// declares any it reaches.
     pub fn kernel_with(
@@ -537,6 +569,22 @@ impl Bench<'_> {
         let what = "compute-pipeline-for-commands";
         self.make(what, entry.as_bytes(), Handle(0), |side| {
             side.compute_pipeline_for_commands(library, entry, None)
+        })
+    }
+
+    /// [`Bench::kernel_for_commands`] whose `[[stage_in]]` attributes `stage_input` lays out.
+    pub fn kernel_for_commands_fetching(
+        &mut self,
+        fixture: &'static str,
+        entry: &str,
+        stage_input: &StageInput,
+    ) -> Result<Handle, Abort> {
+        let library = self.library(fixture)?;
+        self.runs(fixture, entry.to_owned());
+        let words = format!("{entry} {stage_input:?}");
+        let what = "compute-pipeline-for-commands";
+        self.make(what, words.as_bytes(), Handle(0), |side| {
+            side.compute_pipeline_for_commands(library, entry, Some(stage_input))
         })
     }
 
@@ -590,6 +638,26 @@ impl Bench<'_> {
         })
     }
 
+    /// Emit at `name` the `encodedLength` of the encoder `entry` of `fixture` makes of the argument
+    /// buffer at `index`.
+    pub fn shows_encoded_length(
+        &mut self,
+        name: &str,
+        fixture: &'static str,
+        entry: &str,
+        index: u32,
+    ) -> Result<(), Abort> {
+        let library = self.library(fixture)?;
+        self.runs(fixture, entry.to_owned());
+        let length = match &mut self.on {
+            On::Paper(_) => return Ok(()),
+            On::Side { side, .. } => side.argument_buffer_length(library, entry, index),
+        };
+        let length = length.map_err(|failure| self.stopped(name, failure))?;
+        self.shows_value(name, Value::Uint(length));
+        Ok(())
+    }
+
     /// The depth/stencil state `spec`.
     pub fn depth_state(&mut self, spec: &DepthStencilDescriptor) -> Result<Handle, Abort> {
         let words = state_words(spec);
@@ -638,6 +706,13 @@ impl Bench<'_> {
         Ok(buffer)
     }
 
+    /// A shared buffer over pages of the host's (`newBufferWithBytesNoCopy:`).
+    pub fn over_pages(&mut self, spec: &HostBufferSpec) -> Result<Handle, Abort> {
+        self.make("host-buffer", &spec.words(), Handle(0), |side| {
+            side.host_buffer(spec)
+        })
+    }
+
     /// A private buffer of `length` bytes, which commands alone write and read.
     pub fn private(&mut self, length: usize) -> Result<Handle, Abort> {
         let words = (length as u64).to_le_bytes();
@@ -678,6 +753,8 @@ impl Bench<'_> {
         }
         words.extend(spec.length.to_le_bytes());
         words.extend(spec.plane.to_le_bytes());
+        words.extend(spec.rendered.then_some(1));
+        words.extend(spec.viewed.then_some(2));
         self.make("surface-texture", &words, Handle(0), |side| {
             side.surface_texture(spec)
         })
@@ -686,17 +763,16 @@ impl Bench<'_> {
     /// A texture over the planes of the surface that `buffer` stands for, which a pass attaches and
     /// shaders read ([`Side::plane_target`]).
     pub fn plane_target(&mut self, buffer: Handle, over: &PlaneTexture) -> Result<Handle, Abort> {
-        let mut words = over.ostype.unwrap_or_default().to_vec();
-        for word in [over.format, over.size[0], over.size[1], over.plane] {
-            words.extend(word.to_le_bytes());
-        }
-        for (offset, bytes_per_row) in over.planes {
-            words.extend(offset.to_le_bytes());
-            words.extend(bytes_per_row.to_le_bytes());
-        }
-        words.extend(format!("{:?}", over.conversion).bytes());
-        self.make("plane-target", &words, Handle(0), |side| {
+        self.make("plane-target", &plane_words(over), Handle(0), |side| {
             side.plane_target(buffer, over, TargetUsage::RenderTarget)
+        })
+    }
+
+    /// A texture over the planes of the surface that `buffer` stands for, which shaders read
+    /// ([`Side::plane_texture`]).
+    pub fn plane_texture(&mut self, buffer: Handle, over: &PlaneTexture) -> Result<Handle, Abort> {
+        self.make("plane-texture", &plane_words(over), Handle(0), |side| {
+            side.plane_texture(buffer, over)
         })
     }
 
@@ -891,6 +967,11 @@ impl Bench<'_> {
         .map_err(|why| Abort { at, ..why })
     }
 
+    /// Whether the case runs on a side, whose answers [`Bench::read`] gives.
+    pub fn has_a_side(&self) -> bool {
+        matches!(self.on, On::Side { .. })
+    }
+
     /// The first `length` bytes of `buffer`, which are zeros where there is no side.
     pub fn read(&mut self, buffer: Handle, length: usize) -> Result<Vec<u8>, Abort> {
         match &mut self.on {
@@ -937,14 +1018,24 @@ impl Bench<'_> {
         element: Element,
         lanes: u32,
     ) -> Result<(), Abort> {
-        let pitch = size[0] * lanes * element.size();
-        let mut words = at.words();
-        words.extend(pitch.to_le_bytes());
-        let texels = self.make("get-bytes-of-slice", &words, Vec::new(), |side| {
-            side.read_texture_slice(texture, at, size, pitch)
-        })?;
+        let texels = self.host_slice((texture, at), size, size[0] * lanes * element.size())?;
         self.shows(name, texels, element, size[0] * lanes);
         Ok(())
+    }
+
+    /// The bytes `getBytes:` answers of `size` texels of the level and slice `at` names, `pitch` a
+    /// row.
+    pub fn host_slice(
+        &mut self,
+        (texture, at): (Handle, ReadAt),
+        size: [u32; 2],
+        pitch: u32,
+    ) -> Result<Vec<u8>, Abort> {
+        let mut words = at.words();
+        words.extend(pitch.to_le_bytes());
+        self.make("get-bytes-of-slice", &words, Vec::new(), |side| {
+            side.read_texture_slice(texture, at, size, pitch)
+        })
     }
 
     /// Emit `value` at `name` of the row.
@@ -1062,6 +1153,20 @@ fn state_words(state: &DepthStencilDescriptor) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
 }
 
+/// The words a texture over a surface's planes fingerprints as.
+fn plane_words(over: &PlaneTexture) -> Vec<u8> {
+    let mut words = over.ostype.unwrap_or_default().to_vec();
+    for word in [over.format, over.size[0], over.size[1], over.plane] {
+        words.extend(word.to_le_bytes());
+    }
+    for (offset, bytes_per_row) in over.planes {
+        words.extend(offset.to_le_bytes());
+        words.extend(bytes_per_row.to_le_bytes());
+    }
+    words.extend(format!("{:?}", over.conversion).bytes());
+    words
+}
+
 /// The words `piece` fingerprints as: its call, and everything it states but the handles.
 fn piece_words(piece: &RenderWork, words: &mut Vec<u8>) {
     words.extend(piece.call().as_bytes());
@@ -1135,6 +1240,7 @@ fn piece_words(piece: &RenderWork, words: &mut Vec<u8>) {
                 words.extend(number.to_le_bytes());
             }
         }
+        RenderWork::Blit(pass) => words.extend(pass.words()),
         RenderWork::GenerateMipmaps(_) => {}
         RenderWork::WaitForEvent(value) | RenderWork::SignalEvent(value) => {
             words.extend(value.to_le_bytes());

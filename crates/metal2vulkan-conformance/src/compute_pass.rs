@@ -68,12 +68,13 @@ impl Dispatching {
     }
 }
 
-/// A resource a residency declaration or a resource barrier names: a buffer or a texture, as
-/// Metal's own `id<MTLResource>` is either.
+/// A resource a residency declaration or a resource barrier names: a buffer, a texture or an
+/// indirect command buffer, as Metal's own `id<MTLResource>` is any of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PassResource {
     Buffer(Handle),
     Texture(Handle),
+    Commands(Handle),
 }
 
 /// `MTLResourceUsageRead`.
@@ -84,6 +85,9 @@ pub const USAGE_WRITE: u64 = 1 << 1;
 
 /// `MTLBarrierScopeBuffers`.
 pub const SCOPE_BUFFERS: u64 = 1 << 0;
+
+/// `MTLBarrierScopeTextures`.
+pub const SCOPE_TEXTURES: u64 = 1 << 1;
 
 /// `MTLAttributeStrideStatic`: the `attributeStride` argument that sets **no** per-bind stride, so
 /// the index is read as the plain setters leave it.
@@ -206,6 +210,16 @@ pub enum ComputeStep {
     /// `setImageblockWidth:height:`: the size of the explicit imageblock each threadgroup of a
     /// later dispatch takes, which the kernel itself does not declare.
     ImageblockSize { width: u32, height: u32 } => "setImageblockWidth",
+    /// `setVisibleFunctionTable:atBufferIndex:`: a table of
+    /// [`Side::function_table`](crate::case::Side::function_table), at a buffer argument's index.
+    FunctionTable { table: Handle, index: u32 } => "setVisibleFunctionTable",
+    /// `setAccelerationStructure:atBufferIndex:` of one of
+    /// [`Side::acceleration_structure`](crate::case::Side::acceleration_structure), and
+    /// `useResource:usage:` of the structures its instances name.
+    AccelerationStructure { structure: Handle, index: u32 } => "setAccelerationStructure",
+    /// `setIntersectionFunctionTable:atBufferIndex:` of one of
+    /// [`Side::intersection_table`](crate::case::Side::intersection_table).
+    IntersectionTable { table: Handle, index: u32 } => "setIntersectionFunctionTable",
     /// `useResource:usage:`.
     UseResource { resource: PassResource, usage: u64 } => "useResource",
     /// `useResources:count:usage:`.
@@ -237,6 +251,23 @@ pub enum ComputeStep {
         offset: u64,
         threads: [u32; 3],
     } => "dispatchThreadgroupsWithIndirectBuffer",
+    /// `waitForFence:`.
+    WaitForFence { fence: Handle } => "waitForFence",
+    /// `updateFence:`.
+    UpdateFence { fence: Handle } => "updateFence",
+    /// `executeCommandsInBuffer:withRange:` of `count` commands from `first`.
+    ExecuteCommands {
+        commands: Handle,
+        first: u64,
+        count: u64,
+    } => "executeCommandsInBuffer",
+    /// `executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:` of the range `range` holds at
+    /// `offset`, an `MTLIndirectCommandBufferExecutionRange`.
+    ExecuteCommandsOfRange {
+        commands: Handle,
+        range: Handle,
+        offset: u64,
+    } => "executeCommandsInBufferWithIndirectBuffer",
     /// `dispatchThreads:threadsPerThreadgroup:`: a grid of `grid` threads, which need not be a
     /// whole number of threadgroups, so the last threadgroup along an axis may run only the
     /// threads left.
@@ -252,6 +283,8 @@ impl ComputeStep {
             ComputeStep::DispatchThreadgroups { .. }
                 | ComputeStep::DispatchThreadgroupsIndirect { .. }
                 | ComputeStep::DispatchThreads { .. }
+                | ComputeStep::ExecuteCommands { .. }
+                | ComputeStep::ExecuteCommandsOfRange { .. }
         )
     }
 }

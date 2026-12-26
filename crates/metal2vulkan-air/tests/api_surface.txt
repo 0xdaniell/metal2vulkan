@@ -117,7 +117,6 @@ budget TYPE_COUNT const
 budget WHOLE_UNIT const
 budget WORK_UNITS const
 budget map_bytes fn
-budget output_blocks_cap fn
 budget tree_bytes fn
 budget vec_bytes fn
 canon CallStack struct(E)
@@ -136,6 +135,7 @@ canon function_table mod
 canon imports_dynamically use(link::imports_dynamically)
 canon opencl mod
 canon plain mod
+canon program_scope use(global_binding::program_scope)
 canon rate_map_data mod
 canon select fn
 canon specialize fn
@@ -313,6 +313,7 @@ intrinsics Interleave use(convert::Interleave)
 intrinsics Interpolate use(stage::Interpolate)
 intrinsics InterpolateAt use(stage::InterpolateAt)
 intrinsics Intersect use(intersect::Intersect)
+intrinsics IntersectAbi use(intersect::IntersectAbi)
 intrinsics IntersectRole use(intersect::Role)
 intrinsics IntersectTags use(intersect::IntersectTags)
 intrinsics IsUniform use(simd::IsUniform)
@@ -334,6 +335,7 @@ intrinsics NumberFormat use(packed_numbers::NumberFormat)
 intrinsics OpenClMath use(opencl_math::OpenClMath)
 intrinsics OpenClMathFn use(opencl_math::OpenClMathFn)
 intrinsics Operand use(sig::Operand)
+intrinsics OverflowOp use(llvm::OverflowOp)
 intrinsics Pack use(convert::Pack)
 intrinsics PackDir use(convert::PackDir)
 intrinsics PackFormat use(convert::PackFormat)

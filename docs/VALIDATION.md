@@ -153,7 +153,10 @@ count of CPU instructions to a bar (the twelve-slot dispatch, the dispatch after
 `setBytes`, the stage-in region, the patch draw, the stream-shaped draw, the small draws of one
 encoder, a segment's encoding, the three texture-over-buffer tests and the three lock-budget
 tests; `scripts/instruction-budgets` lists them) measure only where `debug_assertions` is off, decided
-when the test compiles (`crates/metal2vulkan-runtime/src/tests/budget.rs`). An unoptimised build
+when the test compiles (`crates/metal2vulkan-runtime/src/tests/budget.rs`). The stream-shaped draw's
+is an integration test (`crates/metal2vulkan-runtime/tests/draw_budget.rs`), so it counts the
+library a program links; the others count the library's own test program, whose calls also ask what
+the tests put in place. An unoptimised build
 counts other code: on lavapipe a dispatch of twelve slots retired about 74 000 or 82 000 instructions unoptimised, as
 the serde version in the lock moved, and about 3 150 optimised with either. So in an unoptimised build each
 such test prints `INSTRUCTIONS-NOT-MEASURED <device>: unoptimised build` and passes, and the debug
@@ -181,7 +184,7 @@ default units a change that touches no function of a draw moves a draw's count:
 
 ```sh
 CARGO_PROFILE_RELEASE_RUSTFLAGS='--cfg m2v_cpu_icd' cargo nextest archive \
-  --cargo-profile budgets -p metal2vulkan-runtime --lib --all-features \
+  --cargo-profile budgets -p metal2vulkan-runtime --lib --test draw_budget --all-features \
   --archive-file target/budgets.tar.zst
 scripts/lavapipe-image/lavapipe-image ensure
 scripts/lavapipe-image/lavapipe-image budgets target/budgets.tar.zst
@@ -722,11 +725,7 @@ cargo run -p metal2vulkan-validation --release --bin corpus-vulkan -- \
   writing that sample's texel from a buffer, a color one through an unsigned-integer view of its
   texel size so its bits cross unconverted, a depth one under an always-passing depth test that
   writes. A cube array is made as any cube, of its cubes' faces. A bound sparse
-  texture carries `sparse_texture`, which the runtime does not make; a texture bound at a slot
-  the function samples through a bicubic constexpr sampler, of a format the runtime has no bicubic
-  treatment for (`metal2vulkan::metal::format::bicubic_texels_word` is `None`: 8-bit sRGB codes
-  among them), carries `bicubic_texels`, which the runtime refuses at the dispatch or draw
-  (`Gap::BicubicTexels`), and runs on Metal alone; a bound texture buffer runs
+  texture carries `sparse_texture`, which the runtime does not make; a bound texture buffer runs
   on both executors (the runtime makes it over its buffer's bytes); a kernel's visible-function
   table runs on both: the run makes it of the state, as the oracle does, each authored entry the
   handle of its linked function, and binds it at its index; so does a vertex or fragment

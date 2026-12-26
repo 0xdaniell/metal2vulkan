@@ -40,32 +40,45 @@
 //! LOD query through it, a merge, a store) is refused where it is selected, so no emitted
 //! instruction reads it.
 //!
-//! **Several candidates**. A sampling operation whose texture or sampler has several static
-//! candidates is a switch-at-use over every (texture, sampler) combination, each arm the static
-//! sampling of its pair. A switch-at-use holds no tangled instruction: a fragment's
-//! implicit-LOD sample takes the coordinate's derivatives before the switch, scaled by `2^bias`
-//! (the whole bias, as Metal applies it), and samples with those gradients in every arm ([`Hoist`],
-//! `PrecisionNote::GradFromBias`) unless every arm fetches. An LOD query has no gradient form:
-//! every candidate's query runs before the switch, at the call's own position with the call's
-//! coordinate, and the switch selects the handles' one, up to [`LOD_QUERY_CANDIDATES`] combinations
-//! (past them `DivergentImplicitLod`, not implemented). Runtime and constexpr samplers mix freely
-//! among the candidates. The binding-array rule (rule 1) is not implemented.
+//! **Several candidates**. A texture chosen among many slots, and alike in the invocations beside
+//! it (`memory::handles::chosen_by_element`), is one element of the set-1 arrays, by the resource
+//! ID the slot its handle names pushes, sampled as an argument buffer's texture is
+//! (`lower::texture::chosen_texture`): one sampling, in the call's own position, whatever the
+//! number of slots. An LOD query is one too where the texture may differ between the pixels of a
+//! fragment's quad (`simd::uniform::Among::Quad`): Vulkan leaves its answer undefined there and
+//! Metal does not, so it is a query for each of the quad's lanes, whose texture its handle,
+//! broadcast, names ([`Mixed::Levels`]). An argument buffer's texture is asked so too. Its sample,
+//! and one through an argument buffer's sampler, takes the coordinate's own derivatives as
+//! gradients ([`Mixed::Slopes`]).
+//!
+//! Every other texture of several slots is a switch-at-use over them, as is one sampled through Metal's bicubic
+//! filter, whose routine reads one slot's image, and a sampler of several static candidates: over
+//! every (texture, sampler) combination, each arm the sampling of its pair. A switch-at-use holds no
+//! tangled instruction: a fragment's implicit-LOD sample takes the coordinate's derivatives before
+//! the switch, scaled by `2^bias` (the whole bias, as Metal applies it), and samples with those
+//! gradients in every arm ([`Hoist`], `PrecisionNote::GradFromBias`) unless every arm fetches. An
+//! LOD query has no gradient form: every candidate's query runs before the switch, at the call's
+//! own position with the call's coordinate, and the switch selects the handles' one. Runtime and
+//! constexpr samplers mix freely among the candidates. The binding-array rule (rule 1) is not
+//! implemented.
 //!
 //! **Level of detail**. In a fragment function an implicit-LOD sample (with its bias) and
 //! `calculate_*_lod` use the fragment's implicit derivatives and are tangled. Metal reads a bias as
 //! `B = clamp(floor(half_rne(bias) * 64) / 64, -32, 31.984375)` and applies it whole, where Vulkan
 //! clamps a `Bias` operand to `maxSamplerLodBias`. Through a sampler without a bias of its own the
-//! `Bias` operand is the bias as given, which the device's sampler reads its own way. Through a
-//! constexpr sampler with a bias of its own the shader forms `B` (`emit::metal_bias`): the `Bias`
-//! operand within the limit, and a bias that may reach past it also samples with the derivatives
-//! scaled by `2^B` ([`BiasReach`], `bias_gradients`). Through an anisotropic sampler of a 2D
-//! texture Metal's `B` shifts the footprint's minor axis alone, which the axis gradients give
-//! (`emit::axis_gradients`): a constexpr sampler's always, a runtime or argument buffer's sampler's
-//! where its word states anisotropy, chosen per invocation. Outside a fragment function, Metal's
-//! sample without a level or gradients reads the default level 0, shifted by its bias and bounded
-//! below by its `min_lod_clamp`: an explicit level ([`Lod::Base`]), and `calculate_*_lod` is
-//! undefined in Metal (`NotRepresentable`). Gradients, explicit levels, and gathers (which read the
-//! base level) are not tangled.
+//! `Bias` operand is the bias as given, which the device's sampler reads its own way and stops at
+//! its limit (`PrecisionNote::CappedLodBias` for a bias the run states); a constant one past the
+//! limit scales the derivatives instead. Through a constexpr sampler with a bias of its own the
+//! shader forms `B` (`emit::metal_bias`): the `Bias` operand within the limit, and a bias that may
+//! reach past it also samples with the derivatives scaled by `2^B` ([`BiasReach`],
+//! `bias_gradients`). Through an anisotropic sampler of a 2D texture Metal's `B` shifts the
+//! footprint's minor axis alone, which the axis gradients give (`emit::axis_gradients`): a
+//! constexpr sampler's always, a runtime or argument buffer's sampler's where its word states
+//! anisotropy, chosen per invocation. Outside a fragment function, Metal's sample without a level
+//! or gradients reads the default level 0, shifted by its bias and bounded below by its
+//! `min_lod_clamp`: an explicit level ([`Lod::Base`]), and `calculate_*_lod` is undefined in Metal
+//! (`NotRepresentable`). Gradients, explicit levels, and gathers (which read the base level) are
+//! not tangled.
 //!
 //! **Pixel coordinates**. Metal reads a pixel sampler's coordinate `x` as it is given: its nearest
 //! texel is `floor(x)`, and its linear filter's footprint and weights, and its gather's block, are
@@ -348,13 +361,15 @@ impl Source {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BiasReach {
     /// A sampler without a bias of its own: the `Bias` operand as given, which the device's
-    /// sampler reads its own way.
+    /// sampler reads its own way, and stops at its limit where the run states a bias past it
+    /// (`PrecisionNote::CappedLodBias`).
     Metal,
     /// No bias, or a constant whose `B`, with the sampler's bias, is within the limit, through an
     /// isotropic constexpr sampler: the `Bias` operand `B` alone.
     Within,
-    /// A constant whose `B`, with the sampler's bias, is past the limit, through an isotropic
-    /// constexpr sampler: the derivatives scaled by `2^B` alone.
+    /// A constant whose `B`, with a constexpr sampler's bias, is past the limit, through a sampler
+    /// without a bias of its own or an isotropic constexpr one: the derivatives scaled by `2^B`
+    /// alone.
     Beyond,
     /// Through an anisotropic constexpr sampler of a 2D plane: the axis gradients alone.
     Axes,
@@ -430,12 +445,6 @@ pub struct Hoist {
     /// A nonzero bias.
     pub bias: Option<ValueId>,
 }
-
-/// The most (texture, sampler) combinations whose LOD queries a fragment `calculate_*_lod` through
-/// a switch-at-use evaluates before the switch. Every fragment runs each candidate's query, so this
-/// bounds the call's cost: every texture slot of a stage, 128, through one sampler. Past it the
-/// call is `DivergentImplicitLod`, not implemented (the binding-array rule would make one query).
-pub const LOD_QUERY_CANDIDATES: usize = 128;
 
 /// The estimated words of `bias_gradients` with the two derivatives it scales: the derivatives, the
 /// largest magnitude, its exponent, the two normalizations, the clamped exponent sum, `Exp2`, and
@@ -648,6 +657,27 @@ pub struct Sampling {
     /// reference is clamped to `[0, 1]`, a NaN taken as 0, before every comparison
     /// ([`emit::reference`]).
     pub clamp_reference: bool,
+    /// What a fragment's sampling with a level from its derivatives does where its texture may
+    /// differ between the pixels of a quad.
+    pub mixed: Mixed,
+}
+
+/// A fragment's sampling whose level comes from the derivatives of its coordinate and whose texture
+/// or sampler may differ between the pixels of a quad. Vulkan leaves one image instruction's level
+/// undefined there without `quadDivergentImplicitLod` (a Radeon RX 7900 XTX samples level 6 for 2),
+/// where Metal samples each pixel's own texture at the level its coordinate and the texture's size
+/// make.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Mixed {
+    /// One texture over the quad, or a sampling that takes no level from derivatives.
+    #[default]
+    No,
+    /// An LOD query: the query of each pixel's texture, the pixel's own taken (`emit`'s
+    /// `quad_query`).
+    Levels,
+    /// An implicit-level sample: the derivatives of its own coordinate, taken in the call's own
+    /// position and scaled by its bias, as gradients ([`Lod::Hoisted`]).
+    Slopes(Hoist),
 }
 
 impl Sampling {
@@ -658,8 +688,9 @@ impl Sampling {
 
     /// The shape the arms of a switch-at-use share where it emulates once (SEMANTICS 1012,
     /// `sampler::shared_value`): this sampling with its texture slot and sampler taken out, where
-    /// it is an emulation on a combined binding: a bicubic sample. Arms of one shape differ only in
-    /// the binding they read: each emulation states its sampler's addressing in its own fields.
+    /// it is an emulation on a combined binding: a bicubic sample of a texture held as one image.
+    /// Arms of one shape differ only in the binding they read: each emulation states its sampler's
+    /// addressing in its own fields.
     pub(crate) fn shared_shape(&self) -> Option<Sampling> {
         let Source::Combined(key) = self.source else {
             return None;
@@ -673,6 +704,9 @@ impl Sampling {
         let SampleOp::Bicubic(b) = &mut k.op else {
             return None;
         };
+        if b.planes {
+            return None;
+        }
         b.texture = 0;
         Some(k)
     }
@@ -844,6 +878,14 @@ impl Sampling {
             Some(Offset::Dynamic(_, Some(a))) => 24 + 16 + a.arms() * OFFSET_ARM_WORDS,
             _ => 0,
         };
+        // Its own derivatives, scaled by its bias.
+        let slopes = match self.mixed {
+            Mixed::Slopes(hoist) => match hoist.bias {
+                Some(_) => BIAS_GRADIENT_WORDS + METAL_BIAS_WORDS,
+                None => 32,
+            },
+            Mixed::No | Mixed::Levels => 0,
+        };
         // An argument buffer's sampler adds its entry's element, the access chain, and the load.
         let heap = match self.source {
             Source::Combined(_) => 0,
@@ -888,9 +930,11 @@ impl Sampling {
             {
                 crate::lower::texture::extended_unorm::ARM_WORDS
             }
+            SampleOp::Bicubic(b) if float && !self.depth => b.coded_words(),
             _ => 0,
         };
         base + wrap
+            + slopes
             + heap
             + coded
             + match self.padded {
@@ -1219,6 +1263,7 @@ fn slot_sampling(
         level_views: None,
         extended: None,
         x_channel: false,
+        swizzle: None,
     };
     let class = crate::lower::texture::identity_class(&image)
         .ok_or_else(|| Unsupported::identity(IdentityCause::TextureState))?;

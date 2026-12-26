@@ -63,7 +63,7 @@ pub(super) fn value(
             fb.binary(BinOp::IEqual, element, null)?
         }
         TextureStrategy::HeapIsNull { handle } => {
-            let h = cx.operand(fb, *handle)?;
+            let h = crate::lower::access::handle::heap_value(cx, fb, *handle)?;
             let e = heap_element_index(cx, fb, h)?;
             let null = u32s(fb, 1, NEUTRAL_ELEMENT)?;
             fb.binary(BinOp::IEqual, e, null)?
@@ -372,7 +372,7 @@ fn image_as(
         ImageRef::Slot(index) => index,
         ImageRef::Heap { group, handle } => {
             if padded {
-                let h = cx.operand(fb, handle)?;
+                let h = crate::lower::access::handle::heap_value(cx, fb, handle)?;
                 let (decl, img) = padded_image(cx, fb, group, h)?;
                 return Ok(Loaded {
                     decl,
@@ -661,7 +661,7 @@ pub(crate) fn sampled_heap_element(
     index: Option<SValue>,
 ) -> BResult<HeapElement> {
     let declared = heap_declared(cx, group)?;
-    let h = cx.operand(fb, handle)?;
+    let h = crate::lower::access::handle::heap_value(cx, fb, handle)?;
     let mut element = match index {
         Some(index) => index,
         None => heap_element_index(cx, fb, h)?,
@@ -697,7 +697,7 @@ pub(crate) fn padded_test(
     if heap.and_then(|h| h.padded).is_none() {
         return Ok(None);
     }
-    let h = cx.operand(fb, handle)?;
+    let h = crate::lower::access::handle::heap_value(cx, fb, handle)?;
     Ok(Some(padded_mark(fb, h)?))
 }
 
@@ -741,7 +741,7 @@ pub(crate) fn heap_element_pointer(
     let Some((class, decl)) = h.and_then(|h| h.atomic) else {
         return Err(cx.fail(format!("heap group {group} has no atomic class")));
     };
-    let h = cx.operand(fb, handle)?;
+    let h = crate::lower::access::handle::heap_value(cx, fb, handle)?;
     let element = heap_element_index(cx, fb, h)?;
     Ok((decl, heap_pointer_of(cx, fb, class, element)?))
 }
@@ -767,7 +767,7 @@ fn heap_element_of(
     declared: (crate::pipeline::sym::ImageHandleClass, ImageDecl),
     handle: ValueId,
 ) -> BResult<HeapElement> {
-    let h = cx.operand(fb, handle)?;
+    let h = crate::lower::access::handle::heap_value(cx, fb, handle)?;
     let element = heap_element_index(cx, fb, h)?;
     heap_element_at(cx, fb, declared, (element, h))
 }
@@ -1080,10 +1080,83 @@ fn srgb_codes(fb: &mut FunctionBuilder<'_>, form: TexelForm, x: SValue) -> BResu
     fb.binary(BinOp::FMul, c, scale)
 }
 
+/// The words [`swizzled`] emits, at most: 0 and 1, a vector of them, and the shuffle, with their
+/// types.
+pub(crate) const SWIZZLE_WORDS: u32 = 4 + 4 + 7 + 9 + 3 + 4;
+
+/// Texel `x` (a `vec4` of `texel`'s 32-bit lanes) as a texture of swizzle `by` reads it: each lane
+/// the channel its source names, 0 or 1.
+fn swizzled(
+    fb: &mut FunctionBuilder<'_>,
+    texel: TexelClass,
+    by: crate::metal::TextureSwizzleChannels,
+    x: SValue,
+) -> BResult<SValue> {
+    use crate::metal::TextureSwizzle;
+    let (elem, one) = lane(fb, texel)?;
+    let zero = splat(fb, elem, 1, 0)?;
+    let one = splat(fb, elem, 1, one)?;
+    let pair = fb.vec_of(elem, 2)?;
+    let constants = fb.composite_construct(pair, &[zero, one])?;
+    let mut lanes = [0; 4];
+    for (at, source) in lanes.iter_mut().zip([by.red, by.green, by.blue, by.alpha]) {
+        *at = match source {
+            TextureSwizzle::Red => 0,
+            TextureSwizzle::Green => 1,
+            TextureSwizzle::Blue => 2,
+            TextureSwizzle::Alpha => 3,
+            TextureSwizzle::Zero => 4,
+            TextureSwizzle::One => 5,
+        };
+    }
+    fb.vector_shuffle(x, constants, &lanes)
+}
+
+/// The held AIR texel of image texel `x` (a `vec4` of the image's sampled type), read as one
+/// texel ([`converted`]), through the swizzle of the slot's variant where it has one: a colour
+/// texel's channels after the class's conversion and before a `half`'s rounding, an integer
+/// one's before its lanes are held, a `ulong`'s words as a sampled image's component mapping
+/// takes them, before they join.
+pub(super) fn from_image(
+    fb: &mut FunctionBuilder<'_>,
+    decl: &ImageDecl,
+    form: TexelForm,
+    x: SValue,
+) -> BResult<SValue> {
+    let Some(by) = decl.swizzle else {
+        return converted(fb, decl, form, x);
+    };
+    if form.lanes != 4 {
+        return Err(crate::spirv::error::BuildError::Type(
+            crate::spirv::error::TypeRule::FunctionSignature,
+        ));
+    }
+    match form.conv {
+        TexelConv::F32 | TexelConv::F16 => {
+            let float = TexelForm {
+                conv: TexelConv::F32,
+                ..form
+            };
+            let x = converted(fb, decl, float, x)?;
+            let x = swizzled(fb, TexelClass::Float, by, x)?;
+            held_texel(fb, TexelClass::Float, form, x)
+        }
+        _ => {
+            // No integer format's choice converts but an RGBX one's, whose alpha is 1.
+            let x = match decl.x_channel {
+                true => x_channel_read(fb, decl, x)?,
+                false => x,
+            };
+            let x = swizzled(fb, decl.texel, by, x)?;
+            held_texel(fb, decl.held_class(), form, x)
+        }
+    }
+}
+
 /// The held AIR texel of image texel `x` (a `vec4` of the image's sampled type), read as one
 /// texel: a `half` one rounded to nearest even, a `float` one where the read takes `float`; an
 /// 8-bit sRGB format's codes decoded by the device's transfer (`SrgbEncode`, [`srgb_texel`]).
-pub(super) fn from_image(
+fn converted(
     fb: &mut FunctionBuilder<'_>,
     decl: &ImageDecl,
     form: TexelForm,
@@ -1554,6 +1627,22 @@ fn and(fb: &mut FunctionBuilder<'_>, a: Option<SValue>, b: SValue) -> BResult<SV
     }
 }
 
+/// The type of a lane of a texel of class `texel`, and the bits of its 1.
+fn lane(fb: &mut FunctionBuilder<'_>, texel: TexelClass) -> BResult<(TypeId, u64)> {
+    Ok(match texel {
+        TexelClass::Float => (fb.f32_ty()?, u64::from(1.0f32.to_bits())),
+        TexelClass::Sint => (
+            fb.module().ty(SType::Int {
+                width: 32,
+                signed: true,
+            })?,
+            1,
+        ),
+        // A `ulong` slot's image is `RG32` unsigned.
+        TexelClass::Uint | TexelClass::Uint64 => (fb.uint_ty(32)?, 1),
+    })
+}
+
 /// Metal's out-of-bounds texel of a read of `decl` through `image`, as the image's `vec4`: zero,
 /// with an alpha of 1 where `alpha` asks for the bound format's and it has none, else 0: a slot's
 /// `OutOfBoundsAlpha` specialization says so, and a heap element's handle-table flag, which its
@@ -1567,18 +1656,7 @@ pub(super) fn out_of_bounds_texel(
     flagged: Option<HeapFlags>,
 ) -> BResult<SValue> {
     // An extended-range slot's out-of-bounds texel is Metal's value, selected after the decode.
-    let (elem, one) = match decl.held_class() {
-        TexelClass::Float => (fb.f32_ty()?, u64::from(1.0f32.to_bits())),
-        TexelClass::Sint => (
-            fb.module().ty(SType::Int {
-                width: 32,
-                signed: true,
-            })?,
-            1,
-        ),
-        // A `ulong` slot's image is `RG32` unsigned.
-        TexelClass::Uint | TexelClass::Uint64 => (fb.uint_ty(32)?, 1),
-    };
+    let (elem, one) = lane(fb, decl.held_class())?;
     let ty = fb.vec_of(elem, 4)?;
     if !alpha {
         let z = fb.module().constant(Constant::Null { ty })?;
@@ -1784,7 +1862,9 @@ fn extended_texel(
     }
     let word = match r.image {
         ImageRef::Slot(index) => Word::Slot(index),
-        ImageRef::Heap { handle, .. } => Word::Heap(cx.operand(fb, handle)?),
+        ImageRef::Heap { handle, .. } => {
+            Word::Heap(crate::lower::access::handle::heap_value(cx, fb, handle)?)
+        }
     };
     xr::decoded(
         cx,
@@ -2243,8 +2323,9 @@ fn umin(fb: &mut FunctionBuilder<'_>, a: SValue, b: SValue) -> BResult<SValue> {
 }
 
 /// The four-lane held texel of a slice element `v` of `lanes` lanes: the element's lanes, then 0
-/// in every later lane, alpha included, whatever the texture's format (measured: a 1-lane element
-/// is `(v, 0, 0, 0)`, a 2-lane one `(x, y, 0, 0)`, a 4-lane one the texel).
+/// in every later lane, alpha included, whatever the texture's format: a 1-lane element is
+/// `(v, 0, 0, 0)`, a 2-lane one `(x, y, 0, 0)`, a 4-lane one the texel. Metal leaves the channels
+/// past the element undefined (`super::slice`).
 fn slice_texel(fb: &mut FunctionBuilder<'_>, form: TexelForm, v: SValue) -> BResult<SValue> {
     let elem = match form.conv {
         TexelConv::F32 | TexelConv::F16 => fb.f32_ty()?,

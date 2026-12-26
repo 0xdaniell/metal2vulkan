@@ -874,7 +874,7 @@ pub(crate) mod on_device {
     /// macOS 27.0.1: the conformance crate's `probes/viewport_depth_past_unit.m`). Where its pass
     /// has no depth attachment and its fragment function reads no `[[position]]` z or w, a draw
     /// goes through the state's own content: the range shows nowhere, clipping being in clip
-    /// space. Any other draw under the `Clip` mode goes through the state's depth range twin, one
+    /// space. Any other draw goes through the state's depth range twin, one
     /// a content however many draws, passes and encoders take it
     /// (`Metrics::depth_range_twins`):
     ///
@@ -887,7 +887,7 @@ pub(crate) mod on_device {
     ///   depth is at or below 0, and `Less` nowhere; `Equal` against a clear of 1 passes where it
     ///   is at or past 1, and `Greater` nowhere.
     ///
-    /// Under the `Clamp` mode such a draw is refused, and draws again once the mode is `Clip`.
+    /// Under the `Clamp` mode the same twin draws what lies past clip space's bounds too.
     #[test]
     fn every_device_draws_through_a_depth_range_past_zero_to_one_as_metal_does() {
         let (library, linked) = (
@@ -1087,26 +1087,19 @@ pub(crate) mod on_device {
             for (x, &z) in zs.iter().enumerate().skip(1) {
                 draw(column(&mut encoder, x as u32, (tint(z), None)));
             }
-            // Under the `Clamp` mode the draw is refused, and draws again under `Clip`.
+            // Under the `Clamp` mode nothing is clipped: the two columns well past the bounds draw.
             draw(encoder.set_depth_clip_mode(crate::DepthClipMode::Clamp));
-            assert_eq!(
-                format!("{:?}", column(&mut encoder, 0, (tint(0.0), None))),
-                format!(
-                    "{:?}",
-                    Err::<(), _>(Error::Unsupported(Gap::Draw {
-                        kind: DrawKind::Viewport
-                    }))
-                ),
-                "{name}: a draw through [-1, 1] that reads the depth, under the Clamp mode"
-            );
+            for x in [5, 6] {
+                draw(column(&mut encoder, x, (tint(zs[x as usize]), None)));
+            }
             draw(encoder.set_depth_clip_mode(crate::DepthClipMode::Clip));
-            draw(column(&mut encoder, 0, (tint(0.0), None)));
+            draw(column(&mut encoder, 7, (tint(zs[7]), None)));
             encoder.end_encoding();
             ran(name, &command_buffer);
             let unset = -9.0;
             near(
                 &reds(),
-                &[-1.0, -0.5, 0.0, 0.5, 1.0, unset, unset, unset],
+                &[-1.0, -0.5, 0.0, 0.5, 1.0, -2.0, 2.0, unset],
                 "[[position]].z through [-1, 1]",
             );
             let depths = |texture: &Texture| -> Vec<f32> {
@@ -1117,7 +1110,7 @@ pub(crate) mod on_device {
             if readable {
                 near(
                     &depths(&depth),
-                    &[0.0, 0.0, 0.0, 0.5, 1.0, 0.5, 0.5, 0.5],
+                    &[0.0, 0.0, 0.0, 0.5, 1.0, 0.0, 1.0, 0.5],
                     "Depth32Float through [-1, 1]",
                 );
             }
@@ -5244,9 +5237,10 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr add
 
     /// A pass that renders a texture's second level reads its first through a view of both
     /// levels, which reaches the rendered one, and samples the level an earlier pass rendered:
-    /// through the feedback loop, its whole image moved, or through its shadow, the lower level
-    /// copied into it and the rendered one, which the pass cleared and no draw rendered yet,
-    /// cleared.
+    /// through the feedback loop, its whole image moved, or in the general layout, the lower level
+    /// moved there, with nothing copied (`crate::tests::beside_reads`); or, where the device takes
+    /// neither, through its shadow, the lower level copied into it and the rendered one, which the
+    /// pass cleared and no draw rendered yet, cleared.
     #[test]
     fn every_device_samples_a_lower_level_while_its_pass_renders_the_next() {
         let library = examples();
@@ -5262,6 +5256,8 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr add
             let state = (device.new_render_pipeline_state(&d, |_| Ok(vec![CONSTEXPR])))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let chain = readable(&device, PixelFormat::RGBA8Unorm, 2, 4096);
+            let beside = chain.home() == vk::ImageLayout::GENERAL
+                || (chain.takes_input() && device.core().arrays.fetch_elements > 0);
             let mut buffers = Buffers::new(&device);
             let (positions, colors) = vertices(&device, &mut buffers);
             let queue = device.new_command_queue(4).expect("a queue");
@@ -5288,10 +5284,7 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr add
             let copies = after.attachment_read_copies - before.attachment_read_copies;
             assert_eq!(
                 copies,
-                match looped {
-                    true => 0,
-                    false => 1,
-                },
+                u64::from(!looped && !beside),
                 "{name}: copies into the shadow, the lower level's"
             );
             println!("{name}: attachment_read_copies {copies}");
@@ -5307,7 +5300,9 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr add
     }
 
     /// Successive passes render a different level of a pyramid, each sampling level zero
-    /// through the full texture. The shadow can keep every other level between the passes,
+    /// through the full texture, after a memory barrier: without one the draw samples the
+    /// pyramid itself (`crate::tests::beside_reads`). The shadow can keep every other level between
+    /// the passes,
     /// including on a chain longer than the areas one pass remembers. Two partial views
     /// sample the first level of each view. The shadow keeps just the levels it copied
     /// and that no pass rendered since.
@@ -5369,6 +5364,7 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr add
                 e.set_vertex_buffer(Some(&colors), 0, 1).expect("colours");
                 e.set_fragment_texture(Some(texture), 0)
                     .expect("the sampled levels");
+                e.memory_barrier().expect("a barrier");
                 e.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0)
                     .expect("a draw");
                 e.end_encoding();
@@ -5507,8 +5503,8 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr add
     }
 
     /// Successive passes over a mipmapped texture placed on a heap with overlapping peer
-    /// placements keep unchanged shadow levels across passes, and drop reuse as soon as an
-    /// aliased peer writes (directly or through a write declaration) or an alias move runs.
+    /// placements, each reading it after a memory barrier, keep unchanged shadow levels across
+    /// passes, and drop reuse as soon as an aliased peer writes (directly or through a write declaration) or an alias move runs.
     #[test]
     fn every_device_reads_a_heap_pyramid_across_passes_and_after_an_alias_write() {
         use crate::texture::TextureObject;
@@ -5572,6 +5568,7 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr add
                 e.set_vertex_buffer(Some(&colors), 0, 1).expect("colours");
                 e.set_fragment_texture(Some(&chain), 0)
                     .expect("the sampled levels");
+                e.memory_barrier().expect("a barrier");
                 e.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0)
                     .expect("a draw");
                 e.end_encoding();
@@ -5645,6 +5642,7 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr add
                 e.set_vertex_buffer(Some(&colors), 0, 1).expect("colours");
                 e.set_fragment_texture(Some(&chain), 0)
                     .expect("the sampled levels");
+                e.memory_barrier().expect("a barrier");
                 e.use_resource(Resource::Buffer(&peer_buf), ResourceUsage::WRITE)
                     .expect("declare overlapping buffer write");
                 e.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0)
@@ -5681,6 +5679,7 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr add
                 e.set_vertex_buffer(Some(&colors), 0, 1).expect("colours");
                 e.set_fragment_texture(Some(&chain), 0)
                     .expect("the sampled levels");
+                e.memory_barrier().expect("a barrier");
                 e.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0)
                     .expect("draw 1");
                 e.use_resource(Resource::Buffer(&peer_buf), ResourceUsage::WRITE)
@@ -5718,6 +5717,7 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr add
                 e.set_vertex_buffer(Some(&colors), 0, 1).expect("colours");
                 e.set_fragment_texture(Some(&chain), 0)
                     .expect("the sampled levels");
+                e.memory_barrier().expect("a barrier");
                 e.set_visibility_result_mode(VisibilityResultMode::Boolean, 0)
                     .expect("visibility mode");
                 e.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0)
@@ -6514,168 +6514,5 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr add
              {long}..{long_most}])"
         );
         crate::tests::budget::report(added);
-    }
-
-    /// The work's shape, chosen as the middle of the recorded streams: 3 render encoders a command
-    /// buffer and 1 draw an encoder, each encoder setting before its draw the render pipeline
-    /// state, the scissor rectangle, the viewport, two vertex buffers, a fragment buffer, a
-    /// fragment texture and a fragment sampler state.
-    const HELD_ENCODERS: u32 = 3;
-    const HELD_DRAWS: u32 = 1;
-
-    /// The most user-space instructions a draw of [`HELD_ENCODERS`] encoders of [`HELD_DRAWS`]
-    /// draws may retire on the encoding thread, each encoder's open, setters and end included, on
-    /// a device opened without the validation layer, in an optimised build, every encoder setting
-    /// the same values: lavapipe's 8 661 in the lavapipe image (llvmpipe, LLVM 23.1.1, 128 bits,
-    /// on an AMD Zen 4), plus 50. A change that adds more to a draw goes over it, and a draw's
-    /// count moves by up to 26 between commits that change nothing of it: a commit that means to
-    /// add more, or that takes some away, sets the bar anew. No card measured it: an RTX 5080
-    /// Laptop GPU, an RTX 3090, an RTX 2080, an Iris Xe, a Radeon 780M, an RX 7900 XTX and an RX 550
-    /// have no count of it, so it holds where the device's type is a CPU's (lavapipe's) alone.
-    const HELD_STATE_INSTRUCTIONS: u64 = 8_711;
-
-    /// The same, the encoders setting cull `Back` and `None` in turn: lavapipe's 8 711 in the
-    /// lavapipe image, plus 50, measured on no card.
-    const HELD_STATE_ALTERNATING_INSTRUCTIONS: u64 = 8_761;
-
-    /// The user-space instructions a draw retires on the encoding thread in work shaped as the
-    /// middle of the recorded streams ([`HELD_ENCODERS`]): 32 command buffers of 3 render encoders
-    /// of 1 draw, each encoder opened on the same `Load` and `Store` target, then setting the
-    /// render pipeline state, the viewport and scissor rectangle over the target, two vertex
-    /// buffers, a fragment buffer, a fragment texture and a fragment sampler state, drawing, and
-    /// ending; counted from the first encoder's open to the last's end, per draw. Measured twice:
-    /// every encoder setting the same values, at most [`HELD_STATE_INSTRUCTIONS`], and the encoders
-    /// setting cull `Back` and `None` in turn, at most [`HELD_STATE_ALTERNATING_INSTRUCTIONS`], so
-    /// a change that spares only the encoders of equal state shows its share in the first alone. As
-    /// many command buffers of each shape are recorded and run first, so the counted ones find
-    /// their facts made and their command buffers' pools grown. The bars are lavapipe's and hold
-    /// where the device's type is a CPU's; on a GPU, where none was measured, the test prints its
-    /// counts and holds none. Printed per draw, and held, in an optimised build where the kernel
-    /// offers the counter (Linux; `crate::tests::budget`). The fixture's fragment function reads
-    /// none of the three fragment slots bound.
-    #[test]
-    fn every_device_draws_stream_shaped_encoders_within_the_instruction_budget() {
-        use crate::{SamplerDescriptor, SamplerState};
-        const COMMAND_BUFFERS: u32 = 32;
-        let library = examples();
-        let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
-        let instance = crate::tests::validation::unlayered();
-        crate::tests::command::on_device::on_each_device(&instance, |name, _, device| {
-            let Some(mut counter) = crate::tests::budget::counter(name) else {
-                return;
-            };
-            let state = state(name, &device, &d);
-            let mut buffers = Buffers::new(&device);
-            let (positions, colors) = vertices(&device, &mut buffers);
-            let uniforms = buffers.of(&device, &[0; 16]);
-            for (class, first) in [(IndexClass::Texture, 4096), (IndexClass::Sampler, 1)] {
-                (device.grant_indices(class, first, 1))
-                    .unwrap_or_else(|error| panic!("{name}: {error}"));
-            }
-            let mut t = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 4, 4);
-            t.usage = TextureUsage::SHADER_READ;
-            let texture = (device.new_texture(&t, Some(4096)))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let sampler: SamplerState = (device.new_sampler_state(&SamplerDescriptor::new(), 1))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let color = target(
-                &device,
-                PixelFormat::RGBA8Unorm,
-                TextureUsage::RENDER_TARGET,
-            );
-            let mut pass = pass(&color, None);
-            pass.color_attachments[0].load_action = crate::LoadAction::Load;
-            let viewport = Viewport {
-                origin_x: 0.0,
-                origin_y: 0.0,
-                width: f64::from(SIDE),
-                height: f64::from(SIDE),
-                znear: 0.0,
-                zfar: 1.0,
-            };
-            let scissor = ScissorRect {
-                x: 0,
-                y: 0,
-                width: u64::from(SIDE),
-                height: u64::from(SIDE),
-            };
-            let queue = (device.new_command_queue(COMMAND_BUFFERS + 1)).expect("a queue");
-            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
-            let record = |command_buffer: &CommandBuffer, alternating: bool| {
-                for k in 0..HELD_ENCODERS {
-                    let mut encoder = (command_buffer.render_command_encoder(&pass))
-                        .unwrap_or_else(|error| panic!("{name}: {error}"));
-                    draw(encoder.set_render_pipeline_state(&state));
-                    draw(encoder.set_viewport(viewport));
-                    encoder.set_scissor_rect(scissor);
-                    if alternating {
-                        let cull = [CullMode::Back, CullMode::None][(k % 2) as usize];
-                        encoder.set_cull_mode(cull);
-                    }
-                    draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
-                    draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
-                    draw(encoder.set_fragment_buffer(Some(&uniforms), 0, 0));
-                    draw(encoder.set_fragment_texture(Some(&texture), 0));
-                    draw(encoder.set_fragment_sampler_state(Some(&sampler), 0));
-                    for _ in 0..HELD_DRAWS {
-                        draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
-                    }
-                    encoder.end_encoding();
-                }
-            };
-            let mut per_draw = Vec::new();
-            let made = || -> Vec<CommandBuffer> {
-                (0..COMMAND_BUFFERS)
-                    .map(|_| queue.command_buffer().expect("a command buffer"))
-                    .collect()
-            };
-            for alternating in [false, true] {
-                let warm = made();
-                for command_buffer in &warm {
-                    record(command_buffer, alternating);
-                }
-                for command_buffer in &warm {
-                    ran(name, command_buffer);
-                }
-                // The counted set takes what the warm one gave back, so both measures find the
-                // same pools.
-                drop(warm);
-                let command_buffers = made();
-                let ((), counted) = (counter.measure(|| {
-                    for command_buffer in &command_buffers {
-                        record(command_buffer, alternating);
-                    }
-                }))
-                .expect("a count");
-                for command_buffer in &command_buffers {
-                    ran(name, command_buffer);
-                }
-                per_draw.push(counted / u64::from(COMMAND_BUFFERS * HELD_ENCODERS * HELD_DRAWS));
-            }
-            let [same, alternating] = per_draw[..] else {
-                unreachable!("two measures");
-            };
-            let (_, vk_instance) = instance.raw();
-            // SAFETY: the device's physical device is one of the instance's.
-            let properties =
-                unsafe { vk_instance.get_physical_device_properties(device.core().physical) };
-            let held = properties.device_type == ash::vk::PhysicalDeviceType::CPU;
-            println!(
-                "{name}: user-space instructions a draw of stream-shaped encoders: {same} with \
-                 every encoder's state the same (the bar {HELD_STATE_INSTRUCTIONS}), {alternating} \
-                 with cull alternating (the bar {HELD_STATE_ALTERNATING_INSTRUCTIONS}){}",
-                if held { "" } else { "; no bar on this device" }
-            );
-            crate::tests::budget::measured(name);
-            assert!(
-                !held || same <= HELD_STATE_INSTRUCTIONS,
-                "{name}: a draw {same} instructions, over {HELD_STATE_INSTRUCTIONS}"
-            );
-            assert!(
-                !held || alternating <= HELD_STATE_ALTERNATING_INSTRUCTIONS,
-                "{name}: a draw with cull alternating {alternating} instructions, over \
-                 {HELD_STATE_ALTERNATING_INSTRUCTIONS}"
-            );
-        });
     }
 }

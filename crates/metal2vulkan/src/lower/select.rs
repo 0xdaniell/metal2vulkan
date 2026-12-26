@@ -218,8 +218,9 @@ impl FamilyPlans {
     /// Call `f` with each value instruction `id` (`inst`) of `body` reads where it stands, as
     /// the families lower it: none for an instruction that emits nothing (a planned index
     /// extension, or a `ptrtoint` whose bits go only into forwarding cells); the value a forwarding
-    /// `extractvalue` forwards, instead of its aggregate; and otherwise each operand, a use of an index extension reading the extension's narrow
-    /// operand. A typed access whose chain takes its `getelementptr`'s index operands reads those
+    /// `extractvalue` forwards, instead of its aggregate; the values a saturation is computed from
+    /// (`arith::saturate`), instead of its operands; and otherwise each operand, a use of an index
+    /// extension reading the extension's narrow operand. A typed access whose chain takes its `getelementptr`'s index operands reads those
     /// too. A phi reads nothing where it stands: its copies read at the end of each incoming block
     /// ([`FamilyPlans::incoming_reads`]).
     ///
@@ -260,7 +261,7 @@ impl FamilyPlans {
         {
             mark(id, ReadIndex::READS_NOTHING);
         }
-        for &id in self.arith.forwards.keys() {
+        for &id in (self.arith.forwards.keys()).chain(self.arith.saturations.keys()) {
             mark(id, ReadIndex::FORWARDED);
         }
         for &id in self.access.typed_indices.keys() {
@@ -286,6 +287,11 @@ impl FamilyPlans {
             Value::Inst(d) if !named(d, ReadIndex::READS_NOTHING) => v,
             _ => access::index::read_value(body, &self.access, v),
         };
+        if named(id, ReadIndex::FORWARDED) {
+            if let Some(s) = self.arith.saturations.get(&id) {
+                return s.for_each_value(|v| f(read(v)));
+            }
+        }
         let forwarded = if named(id, ReadIndex::FORWARDED) {
             arith::aggregate::forwarded(&self.arith, id)
         } else {
@@ -339,7 +345,8 @@ pub struct ReadIndex {
 impl ReadIndex {
     /// A planned index extension or forwarding-cell `ptrtoint` (`access::index::reads_nothing`).
     const READS_NOTHING: u8 = 1;
-    /// A forwarding `extractvalue` (`arith::aggregate::forwarded`).
+    /// A forwarding `extractvalue` (`arith::aggregate::forwarded`), or a saturation
+    /// (`arith::ArithPlan::saturations`).
     const FORWARDED: u8 = 2;
     /// A typed access that reads its GEP's index operands (`access::AccessPlan::typed_indices`).
     const TYPED_INDICES: u8 = 4;
@@ -463,6 +470,9 @@ pub struct SelectCx<'a> {
     pub(crate) used: BTreeSet<u32>,
     /// The body's workgroup uniformity, once something asked for it ([`SelectCx::uniformity`]).
     uniformity: &'a OnceCell<Uniformity>,
+    /// A fragment function's quad uniformity, once something asked for it
+    /// ([`SelectCx::quad_uniformity`]).
+    quads: &'a OnceCell<Uniformity>,
 }
 
 impl<'a> SelectCx<'a> {
@@ -501,6 +511,27 @@ impl<'a> SelectCx<'a> {
         }
         let u = Uniformity::of(self.entry, self.body, m)?;
         Ok(known.get_or_init(|| u))
+    }
+
+    /// The uniformity of a fragment function's body among the invocations of a quad, kept as
+    /// [`uniformity`](Self::uniformity) is.
+    pub(crate) fn quad_uniformity(&self, m: &mut Meter) -> Result<&'a Uniformity, Error> {
+        let known = self.quads;
+        if let Some(u) = known.get() {
+            return Ok(u);
+        }
+        let u = Uniformity::among_quad(self.entry, self.body, m)?;
+        Ok(known.get_or_init(|| u))
+    }
+
+    /// Whether `v` is one and the same in the invocations of a fragment function's quad, or in
+    /// another function's workgroup (`memory::handles::Alike`).
+    pub(crate) fn alike(&self, v: Value, m: &mut Meter) -> Result<bool, Error> {
+        let among = match self.stage {
+            Stage::Fragment => self.quad_uniformity(m)?,
+            _ => self.uniformity(m)?,
+        };
+        Ok(among.is_uniform_value(self.entry, v))
     }
 
     /// Record `note` for an access that keeps its near-equivalent where `when` holds: a note is
@@ -885,6 +916,8 @@ fn route_llvm(op: &LlvmIntrinsic) -> Route {
         // A narrow integer's operation canonicalization did not fold over constants: no SPIR-V
         // type has its width.
         L::NarrowInt { .. } => Route::Refuse(not_lowered(LowerFamily::Arith)),
+        // Canonicalization replaces each by the arithmetic it is.
+        L::Overflowing { .. } => Route::Refuse(not_lowered(LowerFamily::Arith)),
     }
 }
 
@@ -1142,6 +1175,9 @@ pub fn select(
         .ok_or_else(|| invariant("the entry function has no body"))?;
     let storage_note = function_storage(e, mp, p)?;
     let stage = stage_of(e);
+    let quads = p.fields().subgroup.quad_instructions(Stage::Fragment);
+    let inputs = texture::handle_inputs((e, body, mp), (stage, quads), inputs, m)?;
+    let inputs = &*inputs;
     let observed = observed_results(body, m)?;
     let observed_bytes = observed.len();
     let root_sets = match access::root_sets::plan(e, mp, m) {
@@ -1152,7 +1188,7 @@ pub fn select(
         }
     };
     let root_bytes = root_sets.charged();
-    let uniformity = OnceCell::new();
+    let (uniformity, quads) = (OnceCell::new(), OnceCell::new());
     // The user varyings a vertex function writes the same at every vertex of a primitive, which
     // a fragment function of its pipeline reads flat where it interpolates them.
     let mut families = FamilyPlans::default();
@@ -1194,9 +1230,12 @@ pub fn select(
         observed,
         used: crate::lower::users::params_used(body),
         uniformity: &uniformity,
+        quads: &quads,
     };
     let result = select_entry(cx, body, widest_pin, m);
-    m.release(uniformity.get().map_or(0, Uniformity::ledger_bytes));
+    for known in [&uniformity, &quads] {
+        m.release(known.get().map_or(0, Uniformity::ledger_bytes));
+    }
     m.release(observed_bytes);
     m.release(root_bytes);
     result

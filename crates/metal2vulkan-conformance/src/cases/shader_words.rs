@@ -1,7 +1,9 @@
 //! Rows that compute words: from the program's own constant tables and initializers, through
 //! SIMD-group operations beside threadgroup arrays, through pointers a kernel moves, keeps or
 //! picks, through functions called from many places, into packed pixels, and in the forms of the
-//! older and the newest front ends.
+//! older and the newest front ends; structures passed by value in a library built without
+//! optimization; the integer functions and operators where one operand is a literal; and the
+//! expressions a compiler's pattern tables look for.
 
 use crate::allowance::Allowance;
 use crate::case::{StageInAttribute, StageInLayout, StageInput};
@@ -15,12 +17,12 @@ use crate::transcript::Element::{self, F32, U32, U8};
 use metal2vulkan::metal::{AttributeFormat, DataType, StepFunction};
 
 /// Every case of this module.
-pub fn all() -> [ShaderPrograms; 10] {
+pub fn all() -> [ShaderPrograms; 13] {
     CASES
 }
 
 /// The cases of this module.
-const CASES: [ShaderPrograms; 10] = [
+const CASES: [ShaderPrograms; 13] = [
     ShaderPrograms {
         name: "shader-constant-tables",
         rows: tables,
@@ -71,6 +73,21 @@ const CASES: [ShaderPrograms; 10] = [
         rows: front_ends,
         allowances: front_end_notices,
     },
+    ShaderPrograms {
+        name: "structures-passed-by-value-without-optimization",
+        rows: by_value,
+        allowances: Vec::new,
+    },
+    ShaderPrograms {
+        name: "integer-functions-of-literals",
+        rows: literals,
+        allowances: Vec::new,
+    },
+    ShaderPrograms {
+        name: "expressions-compilers-match",
+        rows: idioms,
+        allowances: Vec::new,
+    },
 ];
 
 /// The notice of a matrix product, whose sums a device adds in an order of its own; these are of
@@ -86,6 +103,111 @@ fn front_end_notices() -> Vec<Allowance> {
         notice_allowance(Degradation::ArgumentPixelSamplerScaling.code()),
         notice_allowance(Degradation::RestrictedDepthUpload.code()),
     ]
+}
+
+/// Each integer function and operator of each integer type with one operand a literal: about 300
+/// expressions a type and 240 bit fields, over sixteen pairs of operands, one word each.
+fn literals() -> Vec<Row> {
+    const ENTRIES: [[&str; 1]; 10] = [
+        ["int_literals"],
+        ["uint_literals"],
+        ["short_literals"],
+        ["ushort_literals"],
+        ["char_literals"],
+        ["uchar_literals"],
+        ["long_literals"],
+        ["ulong_literals"],
+        ["int_fields"],
+        ["uint_fields"],
+    ];
+    // The low bits are each narrower type's operand.
+    let edges = [
+        0u64,
+        1,
+        u64::MAX,
+        1 << 63,
+        !(1 << 63),
+        5,
+        0x8000_8000_8000_8080,
+        90,
+    ];
+    let mixed = |k: u64| (k + 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k << 7;
+    let first = (edges.into_iter()).chain((0..8).map(mixed));
+    let second = (0..8).map(|k| edges[(k * 3 + 1) % 8]);
+    let second = second.chain((8..16).map(|k| {
+        if k % 2 == 0 {
+            mixed(k)
+        } else {
+            edges[k as usize % 8]
+        }
+    }));
+    let pairs: Vec<u8> = (first.zip(second))
+        .flat_map(|(a, b)| [a, b])
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    (ENTRIES.iter())
+        .map(|entry| {
+            Row::new(entry[0], "shader_programs/functions_of_literals", entry, 16)
+                .buffers([Buffer::of(pairs.clone()).at(0, 0), answer(1, 16 * 320, U32)])
+        })
+        .collect()
+}
+
+/// The expressions compilers' pattern tables look for, some thousand of them, each over sixteen
+/// sets of computed operands a thread and folded to one word: bit fields, rotates and bytes made of
+/// shifts and masks, sums and products that are one instruction, clamps, choices, divisions by a
+/// constant, and floats whose every step is exact.
+fn idioms() -> Vec<Row> {
+    const THREADS: usize = 32;
+    const WORDS: usize = 48;
+    const FIXTURES: [(&str, &[[&str; 1]]); 4] = [
+        (
+            "shader_programs/idioms_of_integers",
+            &[
+                ["integers_0"],
+                ["integers_1"],
+                ["integers_2"],
+                ["integers_3"],
+                ["integers_4"],
+                ["integers_5"],
+                ["integers_6"],
+                ["integers_7"],
+            ],
+        ),
+        (
+            "shader_programs/idioms_of_longs",
+            &[["longs_0"], ["longs_1"], ["longs_2"]],
+        ),
+        (
+            "shader_programs/idioms_of_narrow",
+            &[["narrow_0"], ["narrow_1"], ["narrow_2"], ["narrow_3"]],
+        ),
+        (
+            "shader_programs/idioms_of_floats",
+            &[
+                ["floats_0"],
+                ["floats_1"],
+                ["floats_2"],
+                ["floats_3"],
+                ["floats_4"],
+                ["floats_5"],
+                ["floats_6"],
+            ],
+        ),
+    ];
+    let mut rows = Vec::new();
+    for (fixture, entries) in FIXTURES {
+        for entry in entries {
+            let mut buffers = vec![given(0, [0]), answer(1, THREADS * WORDS, U32)];
+            if fixture.ends_with("floats") {
+                // Eighths of a whole number, below 8.
+                let eighths = (0..64).map(|n| ((n * 37 % 121) as f32 - 60.0) / 8.0);
+                buffers.push(Buffer::of(f32s(eighths)).at(2, 0));
+            }
+            rows.push(Row::new(entry[0], fixture, entry, THREADS as u32).buffers(buffers));
+        }
+    }
+    rows
 }
 
 /// Program-scope constant tables: past 16 KiB, walked, stepped, picked, beside a buffer's
@@ -555,6 +677,44 @@ fn packed() -> Vec<Row> {
         ]),
     );
     rows
+}
+
+/// Structures and matrices passed by value and returned, in a library built without optimization.
+fn by_value() -> Vec<Row> {
+    const FIXTURE: &str = "shader_programs/structs_by_value";
+    let run = |entries: &'static [&'static str]| {
+        Row::new(entries[0], FIXTURE, entries, 8)
+            .over([8, 1, 1], [4, 1, 1])
+            .buffers([answer(0, 8, F32)])
+    };
+    // Two of the fixture's `Part`: its place, its count, its three lanes and whether it is kept.
+    let parts = [
+        [
+            0.5_f32.to_bits(),
+            2.0_f32.to_bits(),
+            11,
+            0x0002_0001,
+            0x0001_0003,
+            0,
+        ],
+        [4.0_f32.to_bits(), 6.0_f32.to_bits(), 22, 0x0005_0004, 6, 0],
+    ];
+    let from_memory = Row::new(
+        "struct_passed_from_memory",
+        FIXTURE,
+        &["struct_passed_from_memory"],
+        8,
+    )
+    .over([8, 1, 1], [4, 1, 1])
+    .threadgroup_memory(96)
+    .buffers([answer(0, 8, F32), Buffer::of(u32s(parts.concat())).at(1, 0)]);
+    vec![
+        run(&["struct_passed"]),
+        run(&["struct_of_structs_passed"]),
+        from_memory,
+        run(&["struct_chosen_and_passed"]),
+        run(&["matrices_listed_and_passed"]),
+    ]
 }
 
 /// Kernels in the forms earlier and later compilers write: AIR 1.8, 2.1, 2.4 and 2.9, and with

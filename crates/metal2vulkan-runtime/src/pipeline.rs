@@ -189,6 +189,8 @@ pub(crate) const VOTE_BYTES: u32 = 4;
 pub(crate) static CONTENTS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct PipelineInner {
+    /// The list that keeps it (`crate::kept`).
+    kept_by: crate::kept::KeptBy,
     /// What the state's content compiles to, shared with every state of that content.
     pub(crate) compiled: Arc<Compiled>,
     /// Its tag ([`ComputePipelineState::set_tag`]), read as an encoder sets the state.
@@ -961,8 +963,8 @@ pub(crate) struct Interface {
     /// maps (`Kinds::maps`).
     pub(crate) extended_slots: u128,
     /// Each texture slot the kernel reads through its storage image (`TextureSlot::storage`, a
-    /// `read_write` slot it reads), which takes no swizzle: a swizzled texture bound there is
-    /// `Gap::SwizzledReadWrite`.
+    /// `read_write` slot it reads), which takes no swizzle: the content lowered for a swizzled
+    /// texture bound there applies it.
     pub(crate) storage_reads: Vec<u32>,
     /// Whether the kernel is of OpenCL mode (`RuntimeFact::OpenClMode`), which reads each 1D image
     /// as the 2D texture Apple's OpenCL binds for it: a 1D or 1D array texture bound at any of its
@@ -1532,6 +1534,7 @@ fn state_of(
         matches!(descriptor.kernel, StageSource::Function(_)).then(|| (descriptor.clone(), key));
     let state = ComputePipelineState {
         inner: Arc::new(PipelineInner {
+            kept_by: crate::kept::KeptBy::default(),
             compiled,
             tag: AtomicU64::new(0),
             numbered,
@@ -3183,6 +3186,7 @@ impl ComputePipelineState {
         let compiled = Compiled::new(core, whole, Form::Sized, (Vec::new(), answers));
         Ok(ComputePipelineState {
             inner: Arc::new(PipelineInner {
+                kept_by: crate::kept::KeptBy::default(),
                 compiled: Arc::new(compiled),
                 tag: AtomicU64::new(0),
                 numbered: Numbered::default(),
@@ -3997,5 +4001,9 @@ impl crate::kept::Handle for ComputePipelineState {
 
     fn address_of(object: &ComputePipelineState) -> usize {
         Arc::as_ptr(&object.inner) as *const () as usize
+    }
+
+    fn kept_by(object: &ComputePipelineState) -> Option<&crate::kept::KeptBy> {
+        Some(&object.inner.kept_by)
     }
 }

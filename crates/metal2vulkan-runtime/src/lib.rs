@@ -35,6 +35,7 @@ mod counters;
 #[cfg(windows)]
 mod d3d11;
 mod declared;
+mod deferred;
 mod depth_stencil;
 mod device;
 mod dgc;
@@ -79,6 +80,7 @@ mod places;
 mod positions;
 mod queue;
 mod reaching;
+mod read_ahead;
 mod readback;
 mod reaper;
 mod record;
@@ -87,6 +89,7 @@ mod recorded_calls;
 mod render;
 mod render_encoder;
 mod render_pass;
+mod replaces;
 mod replay;
 mod restart;
 mod ring;
@@ -137,7 +140,8 @@ pub use error::{
     PartialThreadgroupsSite, Refusal, RefusalBasis, RenderPassKind, RenderPipelineKind,
     ReplayDiffers, ReplayGap, SamplePositionsKind, StageGap, StorageElementCase, TextureBacking,
     TextureBytesCause, TextureContentsCause, TextureContentsDiffers, TextureFormatCause,
-    TextureViewKind, TwoPlaneGap, Unreplayable, WorkGroupLimit, YCbCrPlanesGap, ZerosRefused,
+    TextureViewKind, TiledSourceCause, TwoPlaneGap, Unreplayable, WorkGroupLimit, YCbCrPlanesGap,
+    ZerosRefused,
 };
 pub use event::{Event, SharedEvent};
 pub use export::{Export, ExportHandle};

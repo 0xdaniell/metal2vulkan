@@ -1,6 +1,7 @@
 //! Rows that find a texture, a sampler or a pointer at run time: in an array of argument buffers,
 //! in a local array or struct, by a choice between an argument buffer's and a bound one, and in
-//! the members of two argument buffers merged.
+//! the members of two argument buffers merged. And rows whose argument buffer holds them in structs
+//! of one member each.
 
 use crate::allowance::Allowance;
 use crate::degradation::Degradation;
@@ -15,20 +16,35 @@ use State::{Clamp, Repeat};
 use Word::{Address, Plain, Sampler, Texture};
 
 /// Every case of this module.
-pub fn all() -> [ShaderPrograms; 6] {
+pub fn all() -> [ShaderPrograms; 9] {
     CASES
 }
 
 /// The cases of this module.
-const CASES: [ShaderPrograms; 6] = [
+const CASES: [ShaderPrograms; 9] = [
     ShaderPrograms {
         name: "shader-argument-buffer-elements",
         rows: elements,
         allowances: argument_samplers,
     },
     ShaderPrograms {
+        name: "shader-argument-buffer-wrappers",
+        rows: wrappers,
+        allowances: argument_samplers,
+    },
+    ShaderPrograms {
         name: "shader-argument-buffer-locals",
         rows: locals,
+        allowances: both_samplers,
+    },
+    ShaderPrograms {
+        name: "shader-locals-not-optimized",
+        rows: || locals_of("unoptimized_locals"),
+        allowances: both_samplers,
+    },
+    ShaderPrograms {
+        name: "shader-structs-not-optimized",
+        rows: structs,
         allowances: both_samplers,
     },
     ShaderPrograms {
@@ -156,9 +172,77 @@ fn elements() -> Vec<Row> {
     rows
 }
 
+/// Members that are structs of one thing each: a number, a texture, a sampler, a pointer, an array
+/// of such structs, and a struct of two of them.
+fn wrappers() -> Vec<Row> {
+    let vectors_from =
+        |first: u32, count: u32| Buffer::of(f32s((0..4 * count).map(move |i| (first + i) as f32)));
+    let whole = |value: f32| Plain(u64::from(value.to_bits()));
+    const ENTRIES: [&[&str]; 2] = [&["aw_members"], &["aw_copied"]];
+    ENTRIES
+        .map(|entries| {
+            let arguments = Buffer::argument([
+                Address(0, 0),
+                // The first vector's index, and the step to the next thread's.
+                Plain(2 | 3 << 32),
+                Texture(Colour(0)),
+                Sampler(Repeat),
+                Address(1, 0),
+                Texture(Colour(1)),
+                Texture(Colour(2)),
+                Texture(Colour(3)),
+                Texture(Colour(4)),
+                whole(2.0),
+                whole(0.5),
+                Texture(Colour(5)),
+            ]);
+            Row::new(
+                entries[0],
+                "shader_programs/argument_buffer_wrappers",
+                entries,
+                4,
+            )
+            .buffers([
+                vectors_from(1, 12),
+                vectors_from(101, 4),
+                arguments.at(0, 0),
+                vectors(1, 4 * 8),
+            ])
+        })
+        .into()
+}
+
 /// An argument buffer's handles kept in a function's own arrays and structs, and read back at a
 /// place the run picks.
-fn locals() -> Vec<Row> {
+fn locals_of(fixture: &'static str) -> Vec<Row> {
+    of_material(
+        fixture,
+        &[
+            (&["abl_textures"], &[&[0], &[1], &[2]]),
+            (&["abl_samplers"], &[&[0], &[1]]),
+            (&["abl_struct"], &[&[0], &[3], &[8]]),
+            (&["abl_whole"], &[&[0, 0], &[0, 1], &[1, 0], &[1, 1]]),
+            (&["abl_beside_bound"], &[&[0], &[1], &[2]]),
+            (&["abl_samplers_beside_bound"], &[&[0], &[1], &[2]]),
+        ],
+    )
+}
+
+/// Structs of an argument buffer's textures moved whole: passed, returned and assigned.
+fn structs() -> Vec<Row> {
+    let picks: &[&[u32]] = &[&[0], &[1]];
+    of_material(
+        "unoptimized_structs",
+        &[(&["abs_passed"], picks), (&["abs_chosen"], picks)],
+    )
+}
+
+/// The kernels of `fixture` and the numbers each picks with, over an argument buffer of four
+/// textures, two samplers and a vector, a bound texture and a bound sampler.
+fn of_material(
+    fixture: &'static str,
+    kernels: &[(&'static [&'static str], &[&[u32]])],
+) -> Vec<Row> {
     let material = || {
         Buffer::argument([
             Texture(Colour(0)),
@@ -172,31 +256,31 @@ fn locals() -> Vec<Row> {
         ])
         .at(0, 0)
     };
-    const LOCALS: &str = "argument_buffer_locals";
     let mut rows = Vec::new();
-    let mut over = |entries: &'static [&'static str], picks: &[&[u32]]| {
-        for pick in picks {
+    for (entries, picks) in kernels {
+        for pick in *picks {
             let name = format!("{}/{pick:?}", entries[0]);
             rows.push(
-                Row::new(name.replace(", ", "-"), LOCALS, entries, 4)
+                Row::new(name.replace(", ", "-"), fixture, entries, 4)
                     .buffers([material(), given(1, pick.iter().copied()), vectors(2, 4)])
                     .textures([(0, Colour(4))])
                     .samplers([(0, Clamp)]),
             );
         }
-    };
-    over(&["abl_textures"], &[&[0], &[1], &[2]]);
-    over(&["abl_samplers"], &[&[0], &[1]]);
-    over(&["abl_struct"], &[&[0], &[3], &[8]]);
-    over(&["abl_whole"], &[&[0, 0], &[0, 1], &[1, 0], &[1, 1]]);
-    over(&["abl_beside_bound"], &[&[0], &[1], &[2]]);
-    over(&["abl_samplers_beside_bound"], &[&[0], &[1], &[2]]);
+    }
+    rows
+}
+
+/// [`locals_of`] the optimized kernels, and handles parked in memory.
+fn locals() -> Vec<Row> {
+    let mut rows = locals_of("argument_buffer_locals");
     // Handles parked in a struct beside arrays a loop writes. The loop runs `n` passes, which is
     // at least 4, so that it writes each row and weight.
     for (entries, n) in [
         (&["parked_heap_handles"], 5),
         (&["parked_heap_handles_read"], 6),
         (&["parked_heap_handles_copied"], 7),
+        (&["parked_heap_handles_stepped"], 5),
     ] {
         rows.push(
             Row::new(entries[0], "parked_heap_handles", entries, 4).buffers([

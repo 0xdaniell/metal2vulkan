@@ -11,10 +11,11 @@ use crate::command_states::Uncommitted;
 use crate::complete::{self, Completion};
 use crate::counters::{home_moves, Counters, Metric, Stage, Tally};
 use crate::declared::{Apart, Declared};
+use crate::deferred::{self, Deferred};
 use crate::device::{lock, Core, Device};
 use crate::dynamic::Dynamic;
 use crate::either::Either;
-use crate::error::{Error, Refusal};
+use crate::error::{Error, Refusal, TiledSourceCause};
 use crate::event::{Event, EventInner};
 use crate::fault::{Binds, DeviceFault};
 use crate::fence::Fences;
@@ -38,10 +39,11 @@ use crate::unordered::Unordered;
 use crate::unsubmitted::{Since, UnsubmittedCause};
 use crate::visibility::{Queries, Query};
 use ash::vk;
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// `MTLCommandBuffer`.
 ///
@@ -237,6 +239,10 @@ pub(crate) struct CbInner {
     scheduled: Condvar,
     /// Completion waits include handlers and recycling.
     finished: Condvar,
+    /// The errors of the executions of dispatches left (`crate::deferred`) that were refused as
+    /// they were recorded, in order, until [`CommandBuffer::take_refused_executions`] takes them:
+    /// made at the first, so one with none allocates nothing and takes no lock for them.
+    refused_executions: OnceLock<Box<Mutex<Vec<Error>>>>,
 }
 
 pub(crate) struct CbState {
@@ -500,6 +506,9 @@ pub(crate) struct Building {
     /// The indirect command buffers its commands use, until its commit, whose upload writes what
     /// the CPU set of their commands (`crate::encoded`).
     commands: Vec<IndirectCommandBuffer>,
+    /// The executions of indirect command buffers its commit records, in order
+    /// (`crate::deferred`).
+    deferred: VecDeque<Deferred>,
     /// The depth textures whose making's clear to 0 its passes clear past, until its commit
     /// (`TextureInner::clears_depth_apart`).
     pub(crate) depths_cleared: Vec<Texture>,
@@ -1122,6 +1131,7 @@ impl CommandBuffer {
                         uncommitted: None,
                         queue: number,
                         commands: Vec::new(),
+                        deferred: VecDeque::new(),
                         depths_cleared: Vec::new(),
                     })),
                     ended: None,
@@ -1139,6 +1149,7 @@ impl CommandBuffer {
                 }),
                 scheduled: Condvar::new(),
                 finished: Condvar::new(),
+                refused_executions: OnceLock::new(),
             }),
         }
     }
@@ -1583,6 +1594,53 @@ impl CommandBuffer {
         })
     }
 
+    /// Keeps `error`, which refused an execution of dispatches left (`crate::deferred`).
+    pub(crate) fn refused_execution(&self, error: Error) {
+        lock(self.inner.refused_executions.get_or_init(Box::default)).push(error);
+    }
+
+    /// No Metal counterpart: why each execution of dispatches was refused that was recorded behind
+    /// its call, with what its commands held by then
+    /// ([`Metrics::indirect_deferred_executions`](crate::Metrics::indirect_deferred_executions)), in
+    /// the order of the calls. The call had answered `Ok`. It is what the call would have answered
+    /// of the same commands
+    /// ([`execute_commands_in_buffer`](crate::ComputeCommandEncoder::execute_commands_in_buffer)):
+    /// what Metal refuses ([`Error::Refused`]), what the runtime or the device does not run
+    /// ([`Error::Unsupported`], [`Error::Limit`]), or what the translator refuses
+    /// ([`Error::Translation`]). None of such an execution's commands runs, and everything else of
+    /// the command buffer does.
+    ///
+    /// Read once [`commit`](Self::commit) returned, on any thread. Each error is answered once, so
+    /// a second call answers none. A consumer that never calls it loses nothing else: the command
+    /// buffer runs, completes and is given back the same. The command buffer holds the errors, at
+    /// most one for each such execution, until the call takes them or its last handle goes. The
+    /// metrics count them too
+    /// ([`Metrics::indirect_refused_executions`](crate::Metrics::indirect_refused_executions),
+    /// [`Metrics::indirect_unsupported_executions`](crate::Metrics::indirect_unsupported_executions)).
+    pub fn take_refused_executions(&self) -> Vec<Error> {
+        (self.inner.refused_executions.get())
+            .map_or_else(Vec::new, |errors| std::mem::take(&mut *lock(errors)))
+    }
+
+    /// No Metal counterpart: the tiled textures made with their bytes to come
+    /// ([`Device::new_tiled_texture`](crate::Device::new_tiled_texture)) that its encoders name so
+    /// far and that were never given any, each once, itself or a view of it: those
+    /// [`CommandBuffer::commit`] refuses it for. The consumer names their bytes
+    /// ([`Texture::set_tiled_source`]) and commits.
+    ///
+    /// Err: [`Refusal::Committed`]; [`Refusal::EncoderOpen`].
+    pub fn tiled_textures_without_source(&self) -> Result<Vec<Texture>, Error> {
+        self.building(|building| {
+            let mut unfed: Vec<Texture> = Vec::new();
+            for texture in building.unfed() {
+                if !unfed.iter().any(|listed| listed.fed_with(texture)) {
+                    unfed.push(Texture::again(texture, &building.device));
+                }
+            }
+            Ok(unfed)
+        })
+    }
+
     /// `commit`: hands the command buffer to the submit thread and returns. Where nothing is held,
     /// submission follows the device's commit order, and whatever is ready goes in one
     /// `vkQueueSubmit2`. A commit after a loss ends at once with
@@ -1590,11 +1648,22 @@ impl CommandBuffer {
     ///
     /// Its commands end before it takes the device's work lock. A commit refused after their end
     /// ([`Error::Quiesced`], or what making its copy-in or its upload of the commands the CPU encoded
-    /// ([`IndirectRenderCommand`](crate::IndirectRenderCommand)) returns) leaves it refusing encoder calls
-    /// as a committed command buffer does, and a commit again submits it as it is.
+    /// ([`IndirectRenderCommand`](crate::IndirectRenderCommand)), or recording an execution it left of
+    /// dispatches encoded since
+    /// ([`Metrics::indirect_deferred_executions`](crate::Metrics::indirect_deferred_executions)),
+    /// returns) leaves it refusing encoder calls as a committed command buffer does, and a commit
+    /// again submits it as it is.
     ///
-    /// Err: [`Refusal::Committed`]; [`Error::Quiesced`]; [`Error::Vulkan`] where ending the last
-    /// segment's commands fails.
+    /// Such an execution that is refused for what the program encoded fails no commit: it is
+    /// dropped, the rest runs, and [`take_refused_executions`](Self::take_refused_executions)
+    /// answers its error. One that fails otherwise does ([`Error::Vulkan`], [`Error::Limit`] of the
+    /// memory's limits, and [`Error::StageUnfilled`], after whose fill the commit is made again).
+    ///
+    /// Err: [`Refusal::Committed`]; [`Refusal::EncoderOpen`]; [`Refusal::TiledTextureSource`] while
+    /// a tiled texture its encoders name was never given bytes
+    /// ([`Device::new_tiled_texture`](crate::Device::new_tiled_texture)), which leaves it as it
+    /// was: it encodes on, and a commit after the naming goes; [`Error::Quiesced`];
+    /// [`Error::Vulkan`] where ending the last segment's commands fails.
     pub fn commit(&self) -> Result<(), Error> {
         // Out of its state until it is committed or sealed: an encoder call or a second commit
         // meanwhile is refused as one after the commit is.
@@ -1603,17 +1672,39 @@ impl CommandBuffer {
             if state.encoding {
                 return Err(Error::Refused(Refusal::EncoderOpen));
             }
+            if (state.building.as_ref()).is_some_and(|building| building.unfed().next().is_some()) {
+                return Err(Error::Refused(Refusal::TiledTextureSource {
+                    cause: TiledSourceCause::Never,
+                }));
+            }
             let building = (state.building.take()).ok_or(Error::Refused(Refusal::Committed))?;
             (building, state.sealed)
         };
         // Its commands end here, off the work lock, whose number in the commit order their end
         // does not take; a sealed one's ended already.
+        let deferred = !building.deferred.is_empty();
         if !sealed {
-            building.reach();
+            match deferred {
+                true => building.resume(),
+                false => building.reach(),
+            }
             if let Err(error) = building.finish() {
                 self.state().building = Some(building);
                 return Err(error);
             }
+        }
+        // The executions it left are recorded with what their commands hold now.
+        if deferred {
+            let ended = building.ends_failed();
+            let (recorded, ran) = deferred::record(self, building);
+            building = recorded;
+            if let Err(error) = ended.and(ran) {
+                self.seal(building);
+                return Err(error);
+            }
+            building.reach();
+        }
+        if deferred || !sealed {
             building.list_handed();
         }
         // The core, not a handle: the command buffer gives its handle up before another thread
@@ -2155,6 +2246,14 @@ impl CommandBuffer {
             .expect("a command buffer that records")
     }
 
+    /// For the device tests: whether its commands so far may read, and may reach for any use, what
+    /// no bound slot names, with no encoder open.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn unbound_for_test(&self) -> [bool; 2] {
+        self.building(|building| Ok([building.reads_unbound, building.gpu.unbound]))
+            .expect("a command buffer that records")
+    }
+
     /// For the device tests: what its commands so far counted ([`Tally::counts`]), with no encoder
     /// open.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -2323,12 +2422,7 @@ impl Building {
     /// layout in its last segment's end barrier, a command buffer begun for them where the
     /// segment has none, and the segment signals their semaphores.
     fn finish(&mut self) -> Result<(), Error> {
-        if let Some(result) = self.end_error {
-            return Err(Error::Vulkan {
-                call: "vkEndCommandBuffer",
-                result,
-            });
-        }
+        self.ends_failed()?;
         // The synchronizes it ends in go into the open command buffer of its last segment as the
         // submit thread ends it (`close`), but ahead of the moves of drawables it presents.
         if let Some(late) = &self.gpu.late {
@@ -2354,6 +2448,17 @@ impl Building {
         self.last().binary = ready;
         let end = self.stamps;
         self.close(&moves, end)
+    }
+
+    /// Err: the first failed end of a command buffer of it ([`end_error`](Self::end_error)).
+    fn ends_failed(&self) -> Result<(), Error> {
+        match self.end_error {
+            None => Ok(()),
+            Some(result) => Err(Error::Vulkan {
+                call: "vkEndCommandBuffer",
+                result,
+            }),
+        }
     }
 
     /// Nothing for the GPU: no segment holds commands, a wait or a signal, and no drawable is
@@ -2600,17 +2705,23 @@ impl Building {
     /// Starts a new segment after the last one, whose command buffer ended, with nothing of what
     /// that one's commands left ([`split`](Self::split)).
     fn advance_segment(&mut self) {
-        self.shadow_levels = None;
-        (self.segment, self.number) = (0, 0);
-        self.texture_written = false;
-        self.segment_look = self.number_look;
-        self.managed_turn = self.managed_turn.wrapping_add(1);
         // Another queue's work that the signal let go may write those bytes, or read them, before
         // the next segment's: its submission takes what it owes.
         if !self.last().signals.is_empty() {
             self.device_writes.clear();
         }
         self.gpu.segments.push(Segment::default());
+        self.begins_segment();
+    }
+
+    /// The last segment is another than the one recorded into before, which ended: nothing noted
+    /// of that one's commands is this one's.
+    fn begins_segment(&mut self) {
+        self.shadow_levels = None;
+        (self.segment, self.number) = (0, 0);
+        self.texture_written = false;
+        self.segment_look = self.number_look;
+        self.managed_turn = self.managed_turn.wrapping_add(1);
         self.uses = Uses::default();
         self.gpu.kept.ranges.clear();
     }
@@ -2641,6 +2752,90 @@ impl Building {
         // An attachment nothing meets yet may meet a texture placed after the draws to come.
         self.heap_uses_moved(crate::render_encoder::attachment_places(pass));
         ended
+    }
+
+    /// Ends the segment here and leaves one empty after it, whose place it answers, for commands
+    /// [`enter`](Self::enter) records; the next command goes in a segment after both, all three of
+    /// one encoder.
+    ///
+    /// Err: [`Error::Vulkan`] where the command buffer cannot record.
+    pub(crate) fn leaves_segment(&mut self) -> Result<usize, Error> {
+        // The command buffer's first commands write its start timestamp, ahead of the segment left.
+        self.current()?;
+        self.split()?;
+        self.last().continues = true;
+        let left = self.gpu.segments.len() - 1;
+        self.split()?;
+        self.last().continues = true;
+        Ok(left)
+    }
+
+    /// Ends the segment here, where it has commands and executions were left, for them to be
+    /// recorded ahead of the next command, which goes in a new one.
+    ///
+    /// Err: [`Error::Vulkan`] where its commands cannot end.
+    pub(crate) fn ends_for_deferred(&mut self) -> Result<(), Error> {
+        self.settle_pass();
+        self.resume();
+        let last = self.last();
+        if last.command.is_some() || last.ahead.is_some() {
+            self.split()?;
+            self.last().continues = true;
+        }
+        Ok(())
+    }
+
+    /// Records into segment `at`, left empty, from here on, until [`leave`](Self::leave) takes the
+    /// segments after it back, which this answers. No command buffer records: that of the last
+    /// segment ended, or never began.
+    pub(crate) fn enter(&mut self, at: usize) -> Vec<Segment> {
+        debug_assert!(self.gpu.late.is_none() && self.ahead.is_none());
+        let after = self.gpu.segments.split_off(at + 1);
+        self.begins_segment();
+        after
+    }
+
+    /// Ends the commands recorded since [`enter`](Self::enter), which answered `after`. Where they
+    /// failed, by `ran`, the segment is empty again.
+    ///
+    /// Err: `ran`'s; [`Error::Vulkan`] where they cannot end.
+    pub(crate) fn leave(
+        &mut self,
+        after: Vec<Segment>,
+        ran: Result<(), Error>,
+    ) -> Result<(), Error> {
+        let ended = match ran {
+            Ok(()) => self.close(&[], None),
+            Err(error) => {
+                *self.last() = Segment {
+                    continues: true,
+                    ..Segment::default()
+                };
+                self.owed = None;
+                self.hazards().restart(true);
+                Err(error)
+            }
+        };
+        self.gpu.segments.extend(after);
+        self.begins_segment();
+        self.forget_bindings();
+        ended
+    }
+
+    /// Leaves `execution` for the commit, in the order of the segments left.
+    pub(crate) fn defer(&mut self, execution: Deferred) {
+        let at = (self.deferred).partition_point(|left| left.segment < execution.segment);
+        self.deferred.insert(at, execution);
+    }
+
+    /// Takes the first of the executions left.
+    pub(crate) fn next_deferred(&mut self) -> Option<Deferred> {
+        self.deferred.pop_front()
+    }
+
+    /// Whether an execution of `commands` was left.
+    pub(crate) fn defers(&self, commands: &IndirectCommandBuffer) -> bool {
+        (self.deferred.iter()).any(|left| left.commands.is(commands))
     }
 
     /// Lists what each segment hands over of memory another API shares ([`Segment::handed`])
@@ -4147,9 +4342,10 @@ impl Building {
 
     /// Keeps the texture's view of `attachment`, which a pass renders through, until the command
     /// buffer retires: one count at the recording's first pass through it, none at a later one.
-    /// A texture evicts only a view no command buffer keeps (`crate::texture::AttachmentView`).
+    /// A texture evicts only a view no command buffer keeps (`crate::texture::AttachmentView`), and
+    /// never one that stays with it, whose texture, which the caller keeps, keeps it.
     pub(crate) fn hold_attachment_view(&mut self, attachment: &Attachment) {
-        if let Some(view) = &attachment.held {
+        if let (Some(view), false) = (&attachment.held, attachment.stays) {
             self.gpu.kept.attachment_views.hold(view);
         }
     }
@@ -4194,6 +4390,13 @@ impl Building {
         // SAFETY: the borrow ends here, before the commit.
         let _: Lent<Texture> = unsafe { self.hold_texture(TextureObject::object(texture)) };
         self.imaged_managed(texture);
+    }
+
+    /// The tiled textures its encoders name that were never given bytes
+    /// ([`Device::new_tiled_texture`](crate::Device::new_tiled_texture)).
+    fn unfed(&self) -> impl Iterator<Item = &Arc<TextureInner>> {
+        let named = self.gpu.segments.iter().flat_map(|segment| &segment.fills);
+        named.filter(|texture| texture.unfed())
     }
 
     /// Keeps `texture` as [`keep_texture`](Self::keep_texture) does and lends it, by one lookup of
@@ -4573,7 +4776,9 @@ impl Building {
     /// and to the textures over them in images of their own (`crate::over::ManagedOvers`), and
     /// answers the copies it takes first ([`managed_sides`](Self::managed_sides)). Its reaches and
     /// its uses go before its writes: a texture it writes owes its copy back past the one it takes
-    /// here, and one it reads beside a buffer it writes takes the bytes from before.
+    /// here, and one it reads beside a buffer it writes takes the bytes from before. The buffers it
+    /// writes go before the textures: the image of one it writes holds the newest texels, in whatever
+    /// order they are bound or declared.
     pub(crate) fn managed_before<'a>(
         &mut self,
         through: impl Iterator<Item = (Through<'a>, Access)> + Clone,
@@ -4595,10 +4800,13 @@ impl Building {
                 self.managed_use(plane, whole, &mut sides);
             }
         }
-        for (through, _) in through.filter(|(_, access)| access.writes()) {
+        let written = through.filter(|(_, access)| access.writes());
+        for (through, _) in written.clone() {
             if let Some(buffer) = through.device_copy() {
                 self.device_written(buffer);
             }
+        }
+        for (through, _) in written {
             if let Through::Texture(texture) | Through::Whole(texture) = through {
                 self.wrote_texture_managed(texture);
             }

@@ -14,9 +14,11 @@ mod astc;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod aside;
 mod attached_depth_reads;
+mod attachment_after_reads;
 mod attachment_views;
 mod away_ranges;
 mod barycentrics;
+mod beside_reads;
 mod bicubic;
 mod bicubic_draw;
 mod bicubic_line;
@@ -226,6 +228,9 @@ mod over_aliases;
 mod over_attachment_backs;
 mod over_causes;
 mod over_reads;
+mod over_writes;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod overflows;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod own_buffers;
 mod padded_handles;
@@ -267,6 +272,7 @@ mod raster;
 mod reached_end;
 mod read_write_tier;
 mod readback;
+mod reading_passes;
 pub(crate) mod real_size;
 mod real_size_overs;
 mod real_size_renders;
@@ -281,6 +287,7 @@ mod render_pass;
 mod render_tables;
 mod repeated_frames;
 mod repeats;
+mod replaces;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod reported_loss;
 mod resolve;
@@ -343,6 +350,7 @@ mod texture_rows;
 mod threadgroup_past;
 mod threadgroup_step;
 mod tiled_copies;
+mod tiled_sources;
 mod times;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod transient_resolve;

@@ -82,10 +82,10 @@ pub(crate) mod on_device {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    const WIDTH: u32 = 16;
-    const HEIGHT: u32 = 4;
+    pub(crate) const WIDTH: u32 = 16;
+    pub(crate) const HEIGHT: u32 = 4;
     const ROW: u64 = WIDTH as u64 * 4;
-    const LEN: u64 = 8192;
+    pub(crate) const LEN: u64 = 8192;
     pub(crate) const TEXELS: usize = (ROW * HEIGHT as u64) as usize;
 
     fn whole() -> Region {
@@ -106,7 +106,14 @@ pub(crate) mod on_device {
     pub(crate) fn pitch(device: &Device) -> u64 {
         let align = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
             .expect("an alignment");
-        ROW.next_multiple_of(align) + align
+        own_pitch(device) + align
+    }
+
+    /// The least bytes the device lets the texture's rows lie apart.
+    pub(crate) fn own_pitch(device: &Device) -> u64 {
+        let align = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
+            .expect("an alignment");
+        ROW.next_multiple_of(align)
     }
 
     /// The texture's rows as they lie in `bytes`, `pitch` apart from `offset`, packed.
@@ -129,7 +136,7 @@ pub(crate) mod on_device {
     }
 
     /// A plain texture's image's bytes, read by the device.
-    fn image(name: &str, texture: &Texture) -> Vec<u8> {
+    pub(crate) fn image(name: &str, texture: &Texture) -> Vec<u8> {
         let mut bytes = vec![0; TEXELS];
         (texture.image_bytes(&mut bytes, ROW, whole(), 0, 0))
             .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -1466,7 +1473,7 @@ pub(crate) mod on_device {
     /// Two kernels over the argument buffer at buffer 0, whose one member is a `device uint *`:
     /// `declared_store`'s thread `i` stores `i` times 16843009 (each byte `i`) at `p[i]`;
     /// `declared_load`'s stores `p[i]` at `out[i]` (buffer 1).
-    const DECLARED: &str = r#"; Owned synthetic kernels.
+    pub(crate) const DECLARED: &str = r#"; Owned synthetic kernels.
 source_filename = "declared.metal"
 
 %struct.Held = type { ptr addrspace(1) }
@@ -2439,6 +2446,24 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
         (usage, managed): (TextureUsage, bool),
         index: u32,
     ) -> (Block, Buffer, Texture) {
+        let (cpu, buffer, texture) = over_at(name, device, (usage, managed), index, pitch(device));
+        let held = match managed {
+            true => texture.managed_over().is_some(),
+            false => texture.copied_over().is_some(),
+        };
+        assert!(held, "{name}: an image of its own");
+        (cpu, buffer, texture)
+    }
+
+    /// A texture of `usage` at index `index` over the start of a buffer of [`LEN`] bytes, Managed
+    /// where `managed`, its rows `pitch` bytes apart, lying as the device has it.
+    pub(crate) fn over_at(
+        name: &str,
+        device: &Device,
+        (usage, managed): (TextureUsage, bool),
+        index: u32,
+        pitch: u64,
+    ) -> (Block, Buffer, Texture) {
         let cpu =
             (device.take_block(MemoryClass::Shared, 1)).unwrap_or_else(|e| panic!("{name}: {e}"));
         let buffer = match managed {
@@ -2448,18 +2473,13 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
         let buffer = buffer.unwrap_or_else(|e| panic!("{name}: {e}"));
         let mut d = descriptor();
         d.usage = usage;
-        let texture = (buffer.new_texture(&d, Some(index), 0, pitch(device)))
+        let texture = (buffer.new_texture(&d, Some(index), 0, pitch))
             .unwrap_or_else(|e| panic!("{name}: {e}"));
-        let held = match managed {
-            true => texture.managed_over().is_some(),
-            false => texture.copied_over().is_some(),
-        };
-        assert!(held, "{name}: an image of its own");
         (cpu, buffer, texture)
     }
 
     /// Records a fill of the whole of `buffer` with `byte`.
-    fn fill_with(command_buffer: &CommandBuffer, buffer: &Buffer, byte: u8) {
+    pub(crate) fn fill_with(command_buffer: &CommandBuffer, buffer: &Buffer, byte: u8) {
         let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
         (encoder.fill_buffer(buffer, 0..buffer.length(), byte)).expect("a fill");
         encoder.end_encoding();

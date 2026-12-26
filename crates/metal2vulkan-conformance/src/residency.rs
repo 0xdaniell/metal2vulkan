@@ -51,6 +51,7 @@ fn of_pass(resource: &PassResource) -> Key {
     match *resource {
         PassResource::Buffer(handle) => buffer(handle),
         PassResource::Texture(handle) => texture(handle),
+        PassResource::Commands(handle) => key(StepResource::Commands(handle)),
     }
 }
 
@@ -289,9 +290,6 @@ impl Residency {
                 MeshStep::MeshBuffer {
                     buffer: at, index, ..
                 } => open.binds((1, *index), *at),
-                MeshStep::FragmentBuffer {
-                    buffer: at, index, ..
-                } => open.binds((2, *index), *at),
                 MeshStep::Range {
                     stage,
                     first,
