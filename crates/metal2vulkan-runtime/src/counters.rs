@@ -2005,10 +2005,10 @@ impl Counters {
     }
 
     /// Gives the first slot of [`Gauges::threads`] that holds `from`, 0 for a free one, to the thread
-    /// `to`, where there is one.
-    pub(crate) fn slot_of(&self, from: u64, to: u64) {
+    /// `to`; false where none does.
+    pub(crate) fn slot_of(&self, from: u64, to: u64) -> bool {
         (self.atomics.threads.iter())
-            .any(|slot| (slot.compare_exchange(from, to, Relaxed, Relaxed)).is_ok());
+            .any(|slot| (slot.compare_exchange(from, to, Relaxed, Relaxed)).is_ok())
     }
 
     /// No Metal counterpart: the live count of each kind of resource.
@@ -3167,7 +3167,8 @@ counted! {
     /// attachment: each with the image in the feedback layout, after the barrier that moved it
     /// there or the barrier an earlier draw owed it, counted in [`barriers`](Self::barriers), by
     /// region inside the rendering where the draw reads at its fragments' own pixels alone
-    /// ([`in_pass_barriers`](Self::in_pass_barriers)). A
+    /// ([`in_pass_barriers`](Self::in_pass_barriers)), and none where no draw since the last such
+    /// barrier rendered near them. A
     /// count, no bytes. Metal records no barrier for such a draw. On a device without the loop
     /// such a draw reads the image's shadow instead, its copies in
     /// [`attachment_read_copies`](Self::attachment_read_copies).
@@ -3205,7 +3206,9 @@ counted! {
     /// attachment feedback loop ([`attachment_loop_reads`](Self::attachment_loop_reads)), in a
     /// pass of one layer and one sample, or for a colour read (`[[color(n)]]`) in a layered pass
     /// of one sample, to the fragment shader's sampled reads, a global memory barrier, which
-    /// `dynamicRenderingLocalRead` allows in a dynamic rendering. The rendering goes on: no such
+    /// `dynamicRenderingLocalRead` allows in a dynamic rendering, and none where no pixel the draw
+    /// may read lies in a rectangle the draws since the last such barrier rendered. The rendering
+    /// goes on: no such
     /// read, and no such write in a pass of one layer and one sample, ends it.
     in_pass_barriers: u64 = InPassBarriers,
     /// The Vulkan draws recorded for draws drawn one primitive at a time, so a fragment function's
@@ -3325,6 +3328,17 @@ counted! {
     /// return, in total: the time the driver may have held them behind the frees, with their own
     /// time in the driver. Each call's time is added as it returns.
     submit_call_nanos_during_frees: u64 = SubmitCallNanosDuringFrees,
+    /// The longest of those calls, in nanoseconds: the most one submission may have waited out of a
+    /// free. A maximum since the device was made, so the difference of two reads does not apply to
+    /// it.
+    submit_call_during_frees_max_nanos: u64 = SubmitCallDuringFreesMaxNanos,
+    /// The block-maker thread's frees of memory given back (imported and exported blocks, released
+    /// textures' own allocations, surface planes' imports) made at no moment clear of a submit:
+    /// with a command buffer recording, or one committed and due to be submitted. Each had waited
+    /// for such a moment for a second since it was given back, or went as more than 64 MiB
+    /// ([`Gauges::unfreed_bytes`]) or more than 32 pieces waited. A program that leaves such moments
+    /// counts none.
+    frees_past_moment: u64 = FreesPastMoment,
     /// Allocations of the pool's Shared class, unit or long, made within a second after an idle
     /// allocation of the class and of the same length was freed, which would have served the takes
     /// of this one: memory given back and taken again, the pool looping. Each free counts one such
@@ -4227,8 +4241,8 @@ counted! {
     lod_clamp_variants: u64 = LodClampVariants,
     /// Runs of set 1's level elements textures hold, each a texture's single-level storage views
     /// from its first bind to a slot written or read at a level other than the constant 0 until it
-    /// is released and its work retired: at most 4,096
-    /// ([`Limit::LevelElements`](crate::Limit::LevelElements)).
+    /// is released and its work retired: at most 4,096 of textures of 9 to 15 levels, and 32,760 of
+    /// textures of two ([`Limit::LevelElements`](crate::Limit::LevelElements)).
     level_elements: u64 = LevelElements,
     /// `VkPipeline`s.
     pipelines: u64 = Pipelines,
@@ -4666,6 +4680,12 @@ counted! {
     /// (`PipelineInterface::handle_float_images`) runs the content lowered under
     /// `LoweringInputs::xr_srgb_handles`.
     () => XrSrgbTextures,
+    /// The texture buffers, and views of them, that read through a swizzle
+    /// (`TextureInner::texel_swizzle`), read inside the crate alone: while any lives, a draw or
+    /// dispatch of a stage that may read a texture buffer through a handle
+    /// (`PipelineInterface::handle_texel_reads`) runs the content lowered under
+    /// `LoweringInputs::texel_swizzles`.
+    () => SwizzledTextureBuffers,
     /// The textures of an `_sRGB` two-plane format that shaders may read through an index of
     /// their own, read inside the crate alone: while any lives, a draw or dispatch of a stage that
     /// reaches a `float` colour texture through a handle runs the content lowered under

@@ -104,6 +104,7 @@ mod surface;
 mod tables;
 #[cfg(test)]
 mod tests;
+mod texel_swizzles;
 mod texture;
 mod tiled;
 mod times;
@@ -143,7 +144,7 @@ pub use error::{
     TextureViewKind, TiledSourceCause, TwoPlaneGap, Unreplayable, WorkGroupLimit, YCbCrPlanesGap,
     ZerosRefused,
 };
-pub use event::{Event, SharedEvent};
+pub use event::{Event, SharedEvent, SharedEventHandle};
 pub use export::{Export, ExportHandle};
 pub use extension::{ConsumerFeature, DeviceExtension};
 pub use fault::{
@@ -173,17 +174,18 @@ pub use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
 pub use metal2vulkan::metal::BindingAccess;
 /// `MTLReadWriteTextureTier` and `MTLArgumentBuffersTier`: the translator's.
 pub use metal2vulkan::metal::{ArgumentBuffersTier, ReadWriteTextureTier};
+/// `MTLPrimitiveType`, `MTLIndexType`, `MTLCullMode`, `MTLWinding`, `MTLStencilOperation`,
+/// `MTLTriangleFillMode`, `MTLDepthClipMode` and `MTLBarrierScope`:
+/// the translator's.
+pub use metal2vulkan::metal::{
+    BarrierScope, CullMode, DepthClipMode, IndexType, PrimitiveType, StencilOperation,
+    TriangleFillMode, Winding,
+};
 /// `MTLSamplerMinMagFilter`, `MTLSamplerMipFilter`, `MTLSamplerAddressMode`,
 /// `MTLSamplerBorderColor`, `MTLCompareFunction` and `MTLSamplerReductionMode`: the translator's.
 pub use metal2vulkan::metal::{
     CompareFunction, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter,
     SamplerReductionMode,
-};
-/// `MTLPrimitiveType`, `MTLIndexType`, `MTLCullMode`, `MTLWinding`, `MTLStencilOperation`,
-/// `MTLTriangleFillMode` and `MTLDepthClipMode`:
-/// the translator's.
-pub use metal2vulkan::metal::{
-    CullMode, DepthClipMode, IndexType, PrimitiveType, StencilOperation, TriangleFillMode, Winding,
 };
 /// `MTLPixelFormat`, `MTLTextureType`, `MTLTextureUsage` and `MTLTextureSwizzleChannels` with its
 /// `MTLTextureSwizzle`: the translator's.

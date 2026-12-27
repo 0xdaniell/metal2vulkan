@@ -17,6 +17,7 @@ use crate::hazard::{HeapIds, Ids};
 use crate::import::Imports;
 use crate::indirect::Form;
 use crate::instance::{Instance, PhysicalDevice};
+use crate::kept::AddressHasher;
 use crate::kernel_map::KernelMap;
 use crate::made::Made;
 use crate::memory::{self, BlockId, BlockMappings, Memory, MemoryClass, Pool};
@@ -39,6 +40,7 @@ use metal2vulkan::metal::{ArgumentBuffersTier, ReadWriteTextureTier, TriangleFil
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{c_char, CString};
+use std::hash::BuildHasherDefault;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
@@ -116,9 +118,9 @@ enum Role {
     /// Not a runtime thread.
     None,
     Blocks,
-    /// The submit thread, which runs none of the consumer's code.
+    /// The submit thread: it runs the consumer's submitted handlers.
     Submit,
-    /// The completion thread: it runs the consumer's handlers and listeners.
+    /// The completion thread: it runs the consumer's other handlers and its listeners.
     Complete,
     /// The host thread: it runs them while the completion thread waits on the GPU or is inside one
     /// that stays.
@@ -234,7 +236,8 @@ thread_local! {
 
 impl Role {
     /// Whether the thread is one of the completion side's (`crate::complete`), which run the
-    /// consumer's handlers and listeners: none of them ends before each has returned from its own.
+    /// consumer's scheduled and completed handlers and its listeners: none of them ends before each
+    /// has returned from its own.
     fn completes(self) -> bool {
         matches!(self, Role::Complete | Role::Host | Role::Standby)
     }
@@ -245,15 +248,22 @@ pub(crate) fn on_completion_thread(core: &Arc<Core>) -> bool {
     role(core).completes()
 }
 
+/// Whether this thread is `core`'s submit thread: for a call the consumer makes, whether it is in a
+/// submitted handler of the device's, where nothing the call waits for could come.
+pub(crate) fn on_submit_thread(core: &Core) -> bool {
+    role(core) == Role::Submit
+}
+
 /// Whether this thread runs the handlers or listeners of any device.
 fn runs_handlers() -> bool {
-    SERVES.get().1.completes()
+    let role = SERVES.get().1;
+    role == Role::Submit || role.completes()
 }
 
 /// The role of this thread for `core`.
-fn role(core: &Arc<Core>) -> Role {
+fn role(core: &Core) -> Role {
     let (serves, role) = SERVES.get();
-    if serves == Arc::as_ptr(core) as usize {
+    if serves == std::ptr::from_ref(core) as usize {
         role
     } else {
         Role::None
@@ -396,11 +406,13 @@ pub(crate) struct Core {
     pub(crate) exports: Exports,
     /// The blocks the consumer holds handles of, by number ([`Block`]): each claim goes once its
     /// last handle drops, or at teardown.
-    pub(crate) claims: Mutex<HashMap<BlockId, Weak<Claim>>>,
+    pub(crate) claims: Mutex<HashMap<BlockId, Weak<Claim>, BuildHasherDefault<AddressHasher>>>,
     /// The blocks textures are placed in.
     pub(crate) places: Places,
     /// The zero source, once the block-maker thread made it ([`crate::fill::zeros`]).
     pub(crate) zero_source: Made<OwnBuffer>,
+    /// The texture buffers' swizzle table, once one that reads through a swizzle is made.
+    pub(crate) texel_swizzles: crate::texel_swizzles::Table,
     pub(crate) recorders: Recorders,
     pub(crate) work: Work,
     pub(crate) done: Done,
@@ -1169,9 +1181,10 @@ impl Device {
             settle: crate::settle::Settle::default(),
             turns: crate::turns::Turns::default(),
             exports,
-            claims: Mutex::new(HashMap::new()),
+            claims: Mutex::default(),
             places: Places::new(),
             zero_source: Made::default(),
+            texel_swizzles: Made::default(),
             recorders: Recorders::new(family),
             work,
             done,
@@ -1630,7 +1643,7 @@ impl Device {
         }
         let deadline = Instant::now().checked_add(timeout);
         let uploads = core.work.flush();
-        let own = on_completion_thread(core);
+        let own = on_completion_thread(core) || on_submit_thread(core);
         let idle = core.pool.await_retired(deadline, own)?
             && core.wait_progress(core.work.progress().max(uploads), deadline);
         match self.loss() {
@@ -1766,7 +1779,8 @@ impl Device {
     /// No Metal counterpart: stops the runtime's threads and its GPU work, for a process that must
     /// end while a handle of the device is still out. True once the GPU went idle and every thread
     /// ended within `timeout`; false where the timeout passed first, or the call ran in a handler
-    /// or a listener (the completion side, whose threads run them, ends after they return).
+    /// or a listener (the completion side, whose threads run them, ends after they return, and so
+    /// does the submit thread, which runs the submitted ones).
     ///
     /// In order, each wait bounded by `timeout`: the submit thread submits what is ready, ends
     /// every command buffer it holds or has not yet submitted with
@@ -1839,6 +1853,31 @@ impl Device {
         }
         drop(block);
         Ok(())
+    }
+
+    /// No Metal counterpart: frees now, on the calling thread, what the consumer gave back and no
+    /// work uses any longer, without waiting for the GPU: imported and exported blocks, each
+    /// import's `release` run right after its free, and the memory of released textures. Answers
+    /// how many allocations it freed.
+    ///
+    /// The runtime frees them by itself: one at a time, at a moment when no command buffer records
+    /// and none committed is due to be submitted, as a driver may hold a submission made during a
+    /// free for the rest of it, and at any time from one second after its last holder went (a
+    /// handle, a buffer, or a command buffer that keeps it). This call is for a consumer that needs
+    /// the pages, their mappings or the allocations' places at once.
+    ///
+    /// What work in flight may still use stays, for the runtime to free as that work completes. A
+    /// free another thread was in the middle of has ended too as this returns, though not
+    /// necessarily that import's `release`, which runs on the thread that freed it. From any
+    /// thread, a handler's and a listener's among them, that holds no lock a `release` takes; not
+    /// from a `release` itself, which makes no call into the runtime. After [`Device::quiesce`],
+    /// which freed them, it frees nothing and answers 0.
+    pub fn free_given_back(&self) -> usize {
+        let core = self.core();
+        match core.closed() {
+            true => 0,
+            false => memory::free_given_back_now(core),
+        }
     }
 
     /// The core, for the objects made from the device.
@@ -1931,24 +1970,22 @@ pub(crate) fn stand_by(core: &Arc<Core>) {
 }
 
 /// Starts a runtime thread that serves `core` in `role`. One that runs the consumer's handlers or
-/// listeners has [`COMPILE_STACK`], as a handler may make a pipeline state. On macOS those and the
-/// submit thread have the user-initiated class (`user_initiated`): a commit and the handlers that
-/// follow it wait for them.
+/// listeners has [`COMPILE_STACK`], as a handler may make a pipeline state, and on macOS the
+/// user-initiated class (`user_initiated`): a commit and the handlers that follow it wait for it.
 fn spawn(name: &str, core: &Arc<Core>, role: Role, body: fn(Arc<Core>)) -> Result<Runner, Error> {
     let ended = Arc::new(Ended::default());
     let ending = Ending(Arc::clone(&ended));
     let core = Arc::clone(core);
     let counters = core.counters.clone();
     let mut builder = thread::Builder::new().name(name.to_string());
-    if role.completes() {
+    let hands_on = role == Role::Submit || role.completes();
+    if hands_on {
         builder = builder.stack_size(COMPILE_STACK);
     }
-    #[cfg(target_os = "macos")]
-    let awaited = role == Role::Submit || role.completes();
     let handle = start(builder, &counters, move || {
         let _ending = ending;
         #[cfg(target_os = "macos")]
-        if awaited {
+        if hands_on {
             user_initiated();
         }
         SERVES.set((Arc::as_ptr(&core) as usize, role));
@@ -2059,7 +2096,8 @@ fn halt(
     idle &= finish(blocks, core, deadline, &mut left.blocks);
     // A scheduled or a submitted handler's quiesce answers false at once: what runs on the GPU may
     // wait for what the program does once that handler returned.
-    let ahead = role(core).completes() && crate::command::in_scheduled_handler();
+    let ahead =
+        on_submit_thread(core) || role(core).completes() && crate::command::in_scheduled_handler();
     if quiesce && !ahead {
         idle &= core.wait_progress(core.work.progress(), deadline);
     }
@@ -2092,8 +2130,9 @@ fn halt(
 /// Waits for a thread to end, up to `deadline`, and joins it once it has: true. A thread past the
 /// deadline is left running, not joined, its handle put in `left` for the teardown to join; so is
 /// this thread's own, which is never waited for by itself (every thread of the completion side where
-/// a handler or a listener quiesces on one, as none ends before it returns, and the reaper where it
-/// runs a teardown) and ends once the call returns.
+/// a handler or a listener quiesces on one, as none ends before it returns, the submit thread and
+/// those behind it, which it ends, where a submitted handler does, and the reaper where it runs a
+/// teardown) and ends once the call returns.
 fn finish(
     runner: Option<Runner>,
     core: &Arc<Core>,
@@ -2104,7 +2143,7 @@ fn finish(
         return true;
     };
     let own = role(core);
-    let behind = own.completes() && runner.role.completes();
+    let behind = (own.completes() || own == Role::Submit) && runner.role.completes();
     if own == runner.role || behind || !runner.ended.wait(deadline) {
         *left = Some(runner);
         return false;
@@ -2827,9 +2866,10 @@ impl Drop for Core {
         unsafe { self.own.destroy(self) };
         // SAFETY: the device is idle; nothing reads the ring.
         let ring_blocks = unsafe { self.ring.destroy(&self.device) };
-        let zero_source = self.zero_source.take();
+        let owned = [self.zero_source.take(), self.texel_swizzles.take()];
+        let owned = owned.into_iter().flatten();
         // SAFETY: the device is idle, and nothing made from it is left but these objects.
-        let zero_source = unsafe {
+        let owned = unsafe {
             self.device.destroy_pipeline_layout(self.layout, None);
             for layout in [self.planes_layout, self.inputs_layout]
                 .into_iter()
@@ -2839,21 +2879,15 @@ impl Drop for Core {
             }
             self.arrays.destroy(&self.device, &self.counters);
             self.done.destroy(&self.device);
-            let zero_source = match zero_source {
-                Some(own) => {
-                    own.destroy(&self.device);
-                    true
-                }
-                None => false,
-            };
+            let owned = owned.map(|own| own.destroy(&self.device)).count();
             self.device.destroy_device(None);
-            zero_source
+            owned
         };
-        // The ring's and the zero source's gauges fall last, once the `VkDevice` is destroyed:
+        // The ring's, the zero source's and the swizzle table's gauges fall last, once the `VkDevice` is destroyed:
         // where the block-maker thread made them, every gauge reads zero only when the teardown
         // has made its last Vulkan call, so a consumer whose last handle dropped in a handler can
         // wait for that before it exits.
-        for _ in 0..ring_blocks + usize::from(zero_source) {
+        for _ in 0..ring_blocks + owned {
             self.counters.fall(Gauge::Blocks);
         }
         self.counters.fall_by(Gauge::RingBlocks, ring_blocks as u64);
