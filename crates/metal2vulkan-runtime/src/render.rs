@@ -924,8 +924,11 @@ pub(crate) struct RenderCompiled {
     pub(crate) passes: Mutex<Vec<PipelineCall>>,
     /// What the content was made for beside its descriptor, as [`render_pipeline_state`] takes it.
     content: MadeFor,
+    /// The digest its record is named by ([`render_pipeline_state`]); `None` for a mesh state's,
+    /// which has none.
+    record: Option<Hash256>,
     /// Observed secondary topologies (`cache::TOPOLOGY_LINES` / `cache::TOPOLOGY_POINTS`) drawn at
-    /// default raster state, persisted so later runs can pre-warm them in `finish`.
+    /// default raster state, kept beside the record so later runs can make them in `finish`.
     observed_topologies: std::sync::atomic::AtomicU8,
 }
 
@@ -2193,6 +2196,7 @@ fn render_pipeline_state(
                     cache::keep_record(core, content, &lowerings);
                 }
                 compiled.origin = Origin::render(descriptor, began);
+                compiled.record = Some(*content.0);
                 let twins = [
                     (fold.depth(), Metric::DepthRangeTwins),
                     (fold.viewport(), Metric::ViewportTwins),
@@ -3682,6 +3686,7 @@ impl RenderCompiled {
             object_memory: None,
             id: crate::pipeline::CONTENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             content: content.made_for,
+            record: None,
             observed_topologies: std::sync::atomic::AtomicU8::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             meeting: Meeting::default(),
@@ -3715,8 +3720,8 @@ impl RenderCompiled {
         }
         // Pre-warm secondary line/point topologies observed in earlier sessions on this cache
         // directory so their first draws avoid synchronous compilation on the encoding thread.
-        if !self.draws.patches {
-            let mask = self.core.caches.topologies(&self.digest);
+        if let Some(record) = self.record.filter(|_| !self.draws.patches) {
+            let mask = self.core.caches.topologies(&record);
             if mask != 0 {
                 self.observed_topologies.fetch_or(mask, Relaxed);
                 for (bit, class) in [
@@ -3988,14 +3993,14 @@ impl RenderCompiled {
             FirstUse::Points => cache::TOPOLOGY_POINTS,
             _ => 0,
         };
-        if bit != 0 {
+        if let Some(record) = self.record.filter(|_| bit != 0) {
             let prev = self.observed_topologies.fetch_or(bit, Relaxed);
             if (prev & bit) == 0 {
-                let on_disk = self.core.caches.topologies(&self.digest);
+                let on_disk = self.core.caches.topologies(&record);
                 let merged = prev | on_disk | bit;
                 self.observed_topologies.fetch_or(merged, Relaxed);
                 if (on_disk & bit) == 0 {
-                    cache::keep_topologies(&self.core, &self.digest, merged);
+                    cache::keep_topologies(&self.core, &record, merged);
                 }
             }
         }
