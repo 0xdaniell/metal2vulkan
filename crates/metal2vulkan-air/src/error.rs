@@ -895,10 +895,10 @@ pub enum Feature {
     /// render-target array index or follows tessellation, or any on a device without
     /// `shaderOutputViewportIndex`, `shaderDrawParameters` and `multiViewport`.
     RasterizationRateMap,
-    /// An indirect command encoded by a shader in a form not built (a pipeline state, a compute
-    /// command's copy or imageblock size, one encoded by a vertex or fragment function, a draw's
-    /// barrier, an object or mesh buffer, a buffer's own stride, or a draw of another primitive
-    /// type than triangles), or on a device without a feature it needs (the stage's stores,
+    /// An indirect command encoded by a shader in a form not built (a pipeline state, a
+    /// dispatch's imageblock size, one encoded by a vertex or fragment function, a draw's
+    /// barrier, an object or mesh buffer, a kernel buffer's own stride, or an indexed draw of a
+    /// strip), or on a device without a feature it needs (the stage's stores,
     /// `shaderDrawParameters`).
     GpuEncodedIndirectCommands,
 
@@ -1061,8 +1061,8 @@ pub enum Feature {
     /// of two storage classes.
     GenericPointer(GenericPointer),
     /// The coverage after the depth and stencil tests (`[[sample_mask, post_depth_coverage]]`).
-    /// Vulkan's one form reads `SampleMask` under `VK_EXT_post_depth_coverage`, which no runtime
-    /// enables; no form is built.
+    /// Vulkan's one form reads `SampleMask` under `VK_EXT_post_depth_coverage`, which a device
+    /// without it refuses.
     PostDepthCoverage,
 }
 

@@ -585,18 +585,13 @@ fn a_refusal_at_a_step_of_a_program_is_refused_and_the_ledger_holds_it() {
     assert!(printed.contains("now matches"), "{printed}");
     assert!(printed.contains("drop the row"), "{printed}");
 
-    // A venue that lacks a feature the case needs ran nothing of it: the row no longer holds, and
-    // the report says why apart from a row that now matches.
+    // A venue that lacks a feature the case needs ran nothing of it, so it says nothing of the row,
+    // which names a driver whose other cards have the feature (the RX 550 beside the 7900 XTX).
     let mut lacking = passed.clone();
     lacking.verdict = Verdict::LacksFeature {
         needs: "a feature the venue lacks".to_owned(),
     };
-    let found = against(std::slice::from_ref(&lacking), &listed);
-    let [lacks @ Expectation::NoLongerHeld { now, .. }] = found.as_slice() else {
-        panic!("{found:?}");
-    };
-    assert_eq!(*now, Now::LacksFeature);
-    assert_eq!(lacks.class(), "now lacks the feature");
+    assert_eq!(against(std::slice::from_ref(&lacking), &listed), Vec::new());
 
     // And the row's identity is the step as well as the site: the same program refusing at
     // another step is another gap, so the listed row no longer holds and the new one is unlisted.
@@ -2332,7 +2327,7 @@ fn a_refusal_before_the_venues_own_gap_outranks_it() {
         assert_eq!(site, "case/swept");
         assert!(answer.contains("Error::Invalid"), "{answer}");
 
-        // The ledger can name it, in both directions, which is what being `Refused` buys.
+        // The ledger can name it, which is what being `Refused` buys.
         let rows = vec![replayed];
         let found = against(&rows, &[]);
         let [Expectation::Unlisted { expects, .. }] = found.as_slice() else {
@@ -2349,11 +2344,12 @@ fn a_refusal_before_the_venues_own_gap_outranks_it() {
                 .to_owned(),
         }];
         assert_eq!(against(&rows, &listed), Vec::new());
-        let found = against(std::slice::from_ref(&only_lacking), &listed);
-        let [gone @ Expectation::NoLongerHeld { .. }] = found.as_slice() else {
-            panic!("{found:?}");
-        };
-        assert!(gone.to_string().contains("drop the row"), "{gone}");
+        // A run that stopped at the venue's own gap compared too little to call the row fixed: a
+        // venue with the feature does.
+        assert_eq!(
+            against(std::slice::from_ref(&only_lacking), &listed),
+            Vec::new()
+        );
     }
 }
 
@@ -4032,9 +4028,9 @@ const RDNA3: [&str; 2] = ["780M", "RX 7900 XTX"];
 
 /// The cases that an RX 550 answers otherwise than Metal and both cards of [`RDNA3`] answer as
 /// Metal: jobs 137842 (RX 7900 XTX) and 137867 (Radeon 780M), for the authored programs
-/// (`program-*`) 144445 and 144395, and for the cases of `RGB9E5Float` targets, which an RX 550 does
-/// not offer, 146728 and 146727.
-const RX_550_ALONE: [&str; 28] = [
+/// (`program-*`) 144445 and 144395, for the cases of `RGB9E5Float` targets, which an RX 550 does not
+/// offer, 146728 and 146727, and for `expressions-compilers-match` 153207 and 154286.
+const RX_550_ALONE: [&str; 29] = [
     "border-swizzles-a8unorm",
     "border-swizzles-bgra8unorm",
     "border-swizzles-r16float",
@@ -4044,6 +4040,7 @@ const RX_550_ALONE: [&str; 28] = [
     "border-swizzles-rgba16float",
     "border-swizzles-rgba8unorm",
     "edge-functions-half",
+    "expressions-compilers-match",
     "failed-stencil-tests-beside-a-fetch-of-rgb9e5",
     "half-texel-nans-rgb9e5f",
     "half-write-nans-r16f",
@@ -4426,7 +4423,8 @@ fn the_known_gaps_ledger_parses_and_names_real_cases() {
     // disagreed with a parser's. This makes that near-miss impossible without a device. A refused
     // row's site is where our side's run stopped, a step of the case's program that Metal's
     // transcript need not hold (`case/write-program/renderCommandEncoder`, a label setter's
-    // `set-label-0`), so it is held by the replay alone.
+    // `set-label-0`), so it is held by the replay alone. So is a site our run alone prints, which
+    // the row then says: what a probe tells of a wrong answer, and Metal's recording must not hold.
     let mut recordings = std::collections::BTreeMap::new();
     for known in ledger
         .iter()
@@ -4443,11 +4441,14 @@ fn the_known_gaps_ledger_parses_and_names_real_cases() {
                 .iter()
                 .any(|outcome| site_exists(&outcome.transcript.root, "case", &known.site))
         });
-        assert!(
+        assert_eq!(
             held,
-            "{}: no site {} in the committed recording. A row's site is the one the report \
-             prints, and a site the case never produces can never be held in either direction",
-            known.case, known.site
+            known.answer != "only ours observed this site",
+            "{}: the committed recording and the row disagree on the site {}. A row's site is the \
+             one the report prints, and a site the case never produces can never be held in either \
+             direction",
+            known.case,
+            known.site
         );
     }
 }
@@ -4711,6 +4712,21 @@ fn a_row_of_the_loops_answer_covers_the_device_with_the_loop_alone() {
     assert!(!looped.covers_venue(&venue(false)), "{}", venue(false));
     let device = row("llvmpipe");
     assert!(device.covers_venue(&venue(true)) && device.covers_venue(&venue(false)));
+}
+
+/// A host is asked for the handles it has: no refusal on macOS or Linux names an NT handle, and none
+/// on Windows an fd.
+#[test]
+fn a_surface_is_asked_for_under_the_handles_its_host_has() {
+    use crate::case::SurfaceRoute;
+    use crate::rt_side::surface_handles;
+    use metal2vulkan_runtime::ExportHandle;
+    for route in [SurfaceRoute::VaApi, SurfaceRoute::Nvidia] {
+        assert_eq!(surface_handles(route, true), [ExportHandle::OpaqueWin32]);
+        let unix = surface_handles(route, false);
+        assert!(!unix.contains(&ExportHandle::OpaqueWin32), "{unix:?}");
+        assert_eq!(unix.last(), Some(&ExportHandle::OpaqueFd));
+    }
 }
 
 /// A runtime venue names each form the device lacks as a phrase of its own
@@ -5227,6 +5243,70 @@ fn a_ledger_row_of_two_answers_covers_either_and_no_third() {
     );
 }
 
+/// A driver that reads a site from bytes nothing wrote answers it otherwise in every run. Its row
+/// covers whatever stands there beside Metal's value, and no other value of Metal's; it dies the day
+/// the driver reads the right bytes; and only a driver's fault on a named device is written so.
+#[test]
+fn a_row_of_bytes_nothing_wrote_covers_any_of_them_and_dies_with_the_fault() {
+    use crate::known_gaps::{against, parse, Expectation, Now, BYTES_NOTHING_WROTE};
+    let case = LedgerCase::new("ledger-unwritten-bytes");
+    let recording = recording_of(&case, case.metal(7), 3);
+    let answering = |ours: u32| {
+        let mut side = StubSide::new(words(&[ours]));
+        let mut row = replay_against(&case, &mut side, &recording).unwrap();
+        row.venue = venue_named("a card");
+        row
+    };
+    let zero = answering(0);
+    let found = against(std::slice::from_ref(&zero), &[]);
+    let [Expectation::Unlisted { site, answer, .. }] = found.as_slice() else {
+        panic!("{found:?}");
+    };
+    let (metals, _) = answer.rsplit_once("ours ").unwrap();
+    let rows = |venue: &str, expects: &str, answer: &str, gap: &str| {
+        let name = case.name();
+        parse(&format!(
+            "{name}\t{venue}\t{expects}\t{site}\t{answer}\t{gap}\n"
+        ))
+    };
+    let unwritten = format!("{metals}{BYTES_NOTHING_WROTE}");
+    let gap = "The driver's fault: it reads this level from other bytes than were written";
+    let row = rows("a card", "divergent", &unwritten, gap).unwrap();
+    for ours in [0, 9, u32::MAX] {
+        assert_eq!(against(&[answering(ours)], &row), Vec::new(), "{ours}");
+    }
+
+    // The right bytes: the row must go.
+    let found = against(&[answering(7)], &row);
+    assert!(
+        matches!(
+            found.as_slice(),
+            [Expectation::NoLongerHeld {
+                now: Now::Matches,
+                ..
+            }]
+        ),
+        "{found:?}"
+    );
+    // Another value of Metal's is another gap, and the row is not the run's.
+    let other = unwritten.replacen("Metal 7", "Metal 8", 1);
+    assert_ne!(other, unwritten);
+    let row = rows("a card", "divergent", &other, gap).unwrap();
+    assert_eq!(against(std::slice::from_ref(&zero), &row).len(), 2);
+
+    let twice = format!("{unwritten} | {unwritten}");
+    for (venue, expects, answer, gap) in [
+        ("*", "divergent", unwritten.as_str(), gap),
+        ("a card", "refused", unwritten.as_str(), gap),
+        ("a card", "divergent", BYTES_NOTHING_WROTE, gap),
+        ("a card", "divergent", unwritten.as_str(), "a gap of ours"),
+        ("a card", "divergent", twice.as_str(), gap),
+    ] {
+        let why = rows(venue, expects, answer, gap).unwrap_err();
+        assert!(why.contains("stands for our value"), "{why}");
+    }
+}
+
 /// A divergence never launders a refusal of the same case: the verdict carries both, and the
 /// ledger holds a refusal row against a case that also diverges.
 ///
@@ -5458,7 +5538,10 @@ fn an_allowance_no_site_needed_is_counted_and_named_rather_than_silently_kept() 
         rendered.contains(Degradation::DeviceArithmetic.code()),
         "{rendered}"
     );
-    assert!(rendered.contains("words                "), "{rendered}");
+    assert!(
+        rendered.contains(": 0 of 1 used, the first at case/"),
+        "{rendered}"
+    );
 }
 
 #[test]
@@ -5495,7 +5578,14 @@ fn an_allowance_that_fires_is_not_counted_as_unfired() {
     let mut report = Report::new();
     report.add(replayed);
     assert!(report.unfired_everywhere().is_empty());
-    assert!(report.render().contains("2 named, 2 fired, 0 never fired"));
+    let rendered = report.render();
+    assert!(rendered.contains("2 named, 2 fired, 0 never fired"));
+    // How much of the bound of 8 the run used stands beside it.
+    let used = format!(
+        "Absolute(8.0) by {}: 1 of 1 used, at most 7",
+        Justification::notice(Degradation::DeviceArithmetic).describe()
+    );
+    assert!(rendered.contains(&used), "{rendered}");
 }
 
 #[test]

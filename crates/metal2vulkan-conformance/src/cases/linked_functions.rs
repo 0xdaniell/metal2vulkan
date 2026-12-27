@@ -11,6 +11,7 @@
 //! | [`ADDED_TO_A_STATE`] | binary functions added to a made state, once and twice, beside a function of `functions` and one of `binaryFunctions`: one the state links already, one of a linked function's name, none; and one not compiled to a binary, which Metal refuses |
 //! | [`ONE_NAME_IN_A_TABLE`], [`ONE_NAME_REFERRED_TO`] | two libraries define a function of one name with other bodies: a table calls each through its own handle, one of them linked in `binaryFunctions`; a reference calls the one of `functions`, whichever library that is |
 //! | [`TABLES_IN_ARGUMENT_BUFFERS`] | visible-function tables whose resource IDs an argument buffer holds: a member, an array, one of two chosen by the thread, a null entry and the null table |
+//! | [`TABLES_PLAIN`] | the same, by kernels compiled without optimization, which copy a table out of its argument buffer and pass it by value |
 //! | [`HELD_IN_STRUCTS`] | a function pointer and a table a linked function returns inside a struct, and a null table |
 //! | [`PASSED_ON`] | a table and a function pointer an argument buffer gives, passed as arguments to a function called through another table |
 //! | [`CHOSEN`] | functions called through pointers a kernel chose at run time among their addresses and a table's entries: by a select, a branch and a loop, out of thread and threadgroup arrays, compared, converted to an integer and back, and recursing; and the same of functions that are not visible |
@@ -20,6 +21,7 @@
 //! | [`PASSED_DOWN`] | functions that recurse and pass on another function pointer each time: one chosen by the depth, two that change places, and one read from a thread's array that holds none in one place; the same of two tables that change places, one of them the null table, and a table chosen between a bound one and none |
 //! | [`KEPT_IN_A_COPY`] | a table called through a copy of it, by a kernel compiled without optimization |
 //! | [`ENTRY_KEPT`] | a table's entry kept in a variable, and in a struct passed by value, by kernels compiled without optimization |
+//! | [`ENTRY_COMPARED`] | a table's entry kept in a variable and compared with none, by a kernel compiled without optimization: in a pipeline that links no function, and in one whose table holds one beside empty entries |
 //! | [`UNSET_CONSTANTS`] | a kernel made with constant values that hold none of its own: the constant is undefined, and the argument it gates is absent; and the same kernels with a value |
 //! | [`OVERLAPPING_SLOTS`] | a constant that puts two textures on one slot, which Metal refuses, and one that does not |
 //! | [`OVERLAPPING_ARGUMENTS`] | two arguments at overlapping indices, each there by a constant: buffers, an argument buffer or a function table beside a buffer, samplers, a texture in an array's range, threadgroup memory, two no code uses; refused where both are there, made with either alone or none; arguments of four tables at one index; and a buffer whose index a constant sets, or no value does |
@@ -50,6 +52,7 @@ pub const ADDED_TO_A_STATE: &str = "linked-functions-added-to-a-state";
 pub const ONE_NAME_IN_A_TABLE: &str = "linked-functions-of-one-name-in-a-table";
 pub const ONE_NAME_REFERRED_TO: &str = "linked-functions-of-one-name-referred-to";
 pub const TABLES_IN_ARGUMENT_BUFFERS: &str = "function-tables-in-argument-buffers";
+pub const TABLES_PLAIN: &str = "function-tables-in-argument-buffers-without-optimization";
 pub const HELD_IN_STRUCTS: &str = "functions-returned-in-structs";
 pub const PASSED_ON: &str = "functions-passed-to-functions";
 pub const CHOSEN: &str = "functions-chosen-at-run-time";
@@ -60,6 +63,7 @@ pub const IN_CONSTANTS_PLAIN: &str = "functions-in-constants-without-optimizatio
 pub const PASSED_DOWN: &str = "functions-passed-down-a-recursion";
 pub const KEPT_IN_A_COPY: &str = "function-table-kept-in-a-copy";
 pub const ENTRY_KEPT: &str = "function-table-entry-kept-in-memory";
+pub const ENTRY_COMPARED: &str = "function-table-entry-compared-with-none";
 pub const UNSET_CONSTANTS: &str = "function-constants-left-unset";
 pub const OVERLAPPING_SLOTS: &str = "function-constants-overlapping-slots";
 pub const OVERLAPPING_ARGUMENTS: &str = "function-constants-overlapping-arguments";
@@ -81,7 +85,7 @@ pub struct LinkedFunctions {
 }
 
 /// The family.
-pub fn all() -> [LinkedFunctions; 24] {
+pub fn all() -> [LinkedFunctions; 26] {
     [
         LinkedFunctions {
             name: BY_NAME,
@@ -145,6 +149,13 @@ pub fn all() -> [LinkedFunctions; 24] {
             functions: "visible_table_functions",
             another: None,
             runs: tables_in_argument_buffers,
+        },
+        LinkedFunctions {
+            name: TABLES_PLAIN,
+            caller: "shader_programs/argument_tables_unoptimized",
+            functions: "visible_table_functions",
+            another: None,
+            runs: tables_without_optimization,
         },
         LinkedFunctions {
             name: HELD_IN_STRUCTS,
@@ -215,6 +226,13 @@ pub fn all() -> [LinkedFunctions; 24] {
             functions: "fpc_pointer_functions",
             another: None,
             runs: entry_kept,
+        },
+        LinkedFunctions {
+            name: ENTRY_COMPARED,
+            caller: "fpc_table_entries",
+            functions: "fpc_pointer_functions",
+            another: None,
+            runs: entry_compared,
         },
         LinkedFunctions {
             name: UNSET_CONSTANTS,
@@ -598,6 +616,16 @@ fn tables_in_argument_buffers() -> Vec<(String, LinkedRun)> {
     HELD.iter().map(run).collect()
 }
 
+/// [`tables_in_argument_buffers`], two frames deep: the kernels call the function that calls the
+/// table's.
+fn tables_without_optimization() -> Vec<(String, LinkedRun)> {
+    let mut runs = tables_in_argument_buffers();
+    for (_, run) in &mut runs {
+        run.call_stack = Some(2);
+    }
+    runs
+}
+
 fn held_in_structs() -> Vec<(String, LinkedRun)> {
     let run = |entry: &'static str| {
         let linked = [
@@ -755,6 +783,24 @@ fn entry_kept() -> Vec<(String, LinkedRun)> {
     ["abs_entry", "abs_entry_in_struct"]
         .map(|entry| (entry.to_owned(), run(entry)))
         .to_vec()
+}
+
+/// The kernel that compares a table's entry with none, and calls none: over a table of empty entries
+/// where the pipeline links nothing, and over one that holds `fpc_inc` at every other place.
+fn entry_compared() -> Vec<(String, LinkedRun)> {
+    let run = |linked: Vec<Linked>, held: Option<usize>| LinkedRun {
+        linked,
+        tables: vec![vec![held, None, held, None]],
+        second: Second::Table(0),
+        ..LinkedRun::new("fpc_own_table_entry", THREADS)
+    };
+    vec![
+        ("no-function-linked".to_owned(), run(Vec::new(), None)),
+        (
+            "one-linked".to_owned(),
+            run(vec![Linked::named("fpc_inc")], Some(0)),
+        ),
+    ]
 }
 
 /// Each kernel that starts a recursion through functions that pass on a function pointer or two
@@ -1148,6 +1194,8 @@ mod tests {
             (IN_CONSTANTS | IN_CONSTANTS_PLAIN, _) => each(|x| in_constants(site, x)),
             (KEPT_IN_A_COPY, _) | (ENTRY_KEPT, "abs_entry") => each(|x| op(x % 3, x)),
             (ENTRY_KEPT, _) => each(|x| op(x % 3, x) + 100 * (x & 1)),
+            (ENTRY_COMPARED, "one-linked") => each(|x| if x % 2 == 0 { 7 } else { 40 + x }),
+            (ENTRY_COMPARED, _) => each(|x| 40 + x),
             (PASSED_DOWN, "fpp_either_table") => each(|x| match x % 2 {
                 0 => 90 + x,
                 _ => op(x % 3, x),
@@ -1314,7 +1362,7 @@ mod tests {
                     continue;
                 }
                 let want = match case.name {
-                    TABLES_IN_ARGUMENT_BUFFERS => each(|tid| {
+                    TABLES_IN_ARGUMENT_BUFFERS | TABLES_PLAIN => each(|tid| {
                         let (entry, _, tables) = HELD[at];
                         match entry {
                             "argument_table_dispatch" => called(tables[0], tid, tid, 3),

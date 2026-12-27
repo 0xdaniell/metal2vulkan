@@ -11,16 +11,15 @@ Mac, once per case, and **replayed** anywhere — the replay leg needs no Metal 
 
 Comparison is exact by default. A loosened field names either a degrade notice's code or an entry of
 `docs/API.md`'s accepted differences, and the comparison fails where that entry is gone or the
-notice did not fire. A site may name several, because a notice is announced once per device per
-kind: the difference is justified where any of them holds.
+notice did not fire. A site may name several, since which of them a venue announces is its device's
+answer: the difference is justified where any of them holds.
 
 **Every degrade notice our side announces must be one the case names**, or the case is divergent.
 Metal announces none, so a notice of ours is always a difference, and the only thing that can
 account for it is the case naming its code. The codes a case names are a set and the notices its run
 announced must be a subset of it: declaring one code never excuses another's. A code the case names
 whose notice this run did not announce is the other direction, and is reported as an unfired
-allowance rather than failed — a notice is announced once per device per kind, so which of a case's
-notices its own run provokes depends on what ran before it in the same process.
+allowance rather than failed: a note of what a device lacks is announced on that device alone.
 
 **The one set of notices no case names is the device's own arithmetic.** The owner's rule
 (AGENTS.md, rule 1) makes the GPU's native arithmetic and value answers the contract — `float` and
@@ -48,6 +47,11 @@ bound validation may hold, and is never wider than that bound.
 A tolerance may name one element of a byte region rather than the whole site: the element's path is
 the site's and its byte offset in the region, `case/pass-0/words/24`; every other element of the
 region still compares exactly.
+
+The replay's report says what each row used of its case's allowances, a line a row
+(`allowed: CASE on DEVICE: ...`): for each bound and its justification, how many of the case's sites
+needed it, and the largest difference it let through. A bound no venue needs goes, and one that is
+wider than its documented bound comes down to it, never to the number one run gave.
 
 A site where plain Metal answered a call and we returned a typed error is a **refusal**, and no
 allowance can make it anything else: it counts in its own verdict and is never compliant.
@@ -191,6 +195,12 @@ is a sum over a tile, so nothing here judges which colour its texels held; `lost
 could hide. The replay's last line on such a venue is the count, 0 included, and a venue whose driver is of
 another version than the rows' is named above it, so that somebody looks again.
 
+One answer is the host's and no verdict: the translator's deadline, 20 seconds of wall time, met by a
+thread the host held up (an error of `Retry::Later`, which the runtime keeps nowhere). `replay` runs such a
+case once more, whose answer is then the row, and its last lines name the case, the wall time and its
+thread's CPU time, and count such cases. A first run of more than 5 seconds of CPU time is not run again
+and fails, as do more than two such cases in one replay (`late`).
+
 A row may also name the **venue** it is expected on, because a gap can be one venue's and not
 another's: a pipeline the runtime refuses on MoltenVK for a structural reason can translate on
 lavapipe, and a global row would then fail the lavapipe run for existing. The field is held, without
@@ -295,7 +305,8 @@ strength of a run whose case did not compare** — a run made off the recording 
 unless the fingerprint covers the difference between the two hosts. An `Unrecorded` case holds no
 verdict, so `replay` reads no row of it in either direction: it reports the case as one the ledger
 cannot carry, and says nothing about the rows. The row's own verdict is read where the case
-compares.
+compares. A case that lacks a feature on a card is read the same way: a row that names a driver covers
+every card of it, and one without the feature says nothing about the row.
 
 The venue is the other input, and it needs no warning: a notice a case does not declare is a real
 difference on that driver, and a row scoped to a venue holds only there.
@@ -436,6 +447,7 @@ one.
 | `cut_work` | Every case replayed with its work cut into more command buffers than it made |
 | `moved_blocks` | Every case replayed with its Shared buffers' memory moved ahead of each commit |
 | `second_process` | Every case replayed in a second process, over the first one's cache directory |
+| `late` | The translations the host held up past the translator's deadline, and the one more run their case gets |
 | `lost_writes` | The colour writes a driver loses now and then, and which difference passes for one |
 | `record`, `replay` | Taking Metal's answer, and comparing a run against it |
 | `report` | Verdict counts and the matrix of case against venue |
@@ -699,6 +711,7 @@ one.
 | `device_counts` | Programs within Metal's limits and past one of a Vulkan device's: twelve layers of a mesh function and 1,100 of a vertex one, 4,200 samplers, a texture buffer past 2^27 texels, 120 varying components, 20 KiB of a mesh or object thread's memory and an indirect command of fourteen buffers | run on Metal |
 | `forms_some_devices_refuse` | An indirect command that binds forty buffers, a surface a pass renders and reads, and SIMD groups that end short beside 32 KiB of threadgroup memory | run on Metal |
 | `failed_stencil_tests` | Two draws of one pass over two targets, the second failing its stencil test where the first stands, with a fetch of the first target, a write of a buffer, four samples or lines: each sample of both targets and of the stencil | run on Metal |
+| `freed_targets` | A stencil target cleared where a device may hand it the memory of a stencil target and of a white colour target of three formats, both let go of before it, and where it lies on a colour target of two formats in a placement heap, let go of or alive: every value it holds | run on Metal |
 | `option_pairs` | Each two options a program sets together in one render pass, one dispatch or one copy: 24, 17 and 16 dimensions of what a program sets by itself (a target's format, memory, place, view and samples; how it is drawn, blended, tested, counted and read; what stands before it and behind it, in which encoder, command buffer or queue), and 242 rows in which every two values of two dimensions meet. `option-pairs-render.tsv`, `option-pairs-compute.tsv` and `option-pairs-transfer.tsv` name the values, the pairs no program can ask for with the reason, and the rows | run on Metal |
 
 A carried answer is our own measurement of this chip, stated in the shape the case emits, and its

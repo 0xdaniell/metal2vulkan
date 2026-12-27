@@ -23,6 +23,11 @@
 //! sampler state it made, and of each upload into a 32-bit float depth or a multisample texture's
 //! 16-bit depth (`upload_note`), by the codes the suite's allowances name
 //! (`metal2vulkan-degrade-<kind>`).
+//!
+//! A state a command of an indirect command buffer set is one of those, whether or not the command
+//! runs: each is a state the CPU set, since a function that sets a command's state is the
+//! translator's refusal. A command a function encodes draws or dispatches with the state the CPU
+//! set on it, or with the encoder's.
 
 use crate::case::{
     Answer, ArgumentSlot, Bindings, Failure, Handle, SamplerSpec, ShaderSource, Side,
@@ -367,6 +372,21 @@ pub(crate) fn dma_buf_surfaces(
     unix && extensions.iter().all(|name| enabled.contains(name)) && exportable()
 }
 
+/// The handles a surface of `route` is asked of a device under, in turn, of those a host has: an NT
+/// handle on Windows and an fd elsewhere. A refusal names the last.
+pub(crate) fn surface_handles(
+    route: crate::case::SurfaceRoute,
+    windows: bool,
+) -> &'static [rt::ExportHandle] {
+    match (windows, route) {
+        (true, _) => &[rt::ExportHandle::OpaqueWin32],
+        (false, crate::case::SurfaceRoute::VaApi) => {
+            &[rt::ExportHandle::DmaBuf, rt::ExportHandle::OpaqueFd]
+        }
+        (false, crate::case::SurfaceRoute::Nvidia) => &[rt::ExportHandle::OpaqueFd],
+    }
+}
+
 /// Whether `physical`'s buffers of the floor's usage (`rt::floor::BUFFER_USAGE`) export as a
 /// dma-buf (`vkGetPhysicalDeviceExternalBufferProperties`), the runtime's query of the same.
 ///
@@ -550,10 +570,11 @@ pub struct RtSide<'a> {
     /// The fence of the command being encoded ([`crate::render::Fenced`]): its handle, and whether
     /// the encoder waits for it and updates it.
     fencing: Option<(Handle, bool, bool)>,
-    /// The pipelines the case dispatched, whose precision notes [`Side::announced`] answers.
+    /// The pipelines the case dispatched, or a command it encoded set, whose precision notes
+    /// [`Side::announced`] answers.
     dispatched: BTreeSet<usize>,
-    /// The render pipeline states a pass the case encoded set, whose precision notes
-    /// [`Side::announced`] answers too.
+    /// The render pipeline states a pass, or a command of an indirect command buffer, the case
+    /// encoded set, whose precision notes [`Side::announced`] answers too.
     drawn: BTreeSet<usize>,
     /// The static notes of what a pass the case encoded set beside its pipeline states: a depth
     /// bias other than 0 (`RenderCommandEncoder::DEPTH_BIAS_NOTE`), a draw of lines or a line
@@ -960,7 +981,10 @@ pub(crate) fn waited_for(command_buffer: &rt::CommandBuffer, bound: Duration) ->
         };
         let _ = sent.send(word);
     });
-    received.recv_timeout(bound).ok()
+    let word = received.recv_timeout(bound).ok()?;
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    crate::cut_work::goes_on();
+    Some(word)
 }
 
 /// The runtime's descriptor of a query, each field as the query states it, a zero included, so
@@ -2738,21 +2762,10 @@ impl Side for RtSide<'_> {
             (spec.planes.iter().enumerate()).map(laid).collect()
         };
         let on = self.on;
-        let (handles, pitch_multiple, start_multiple) = match spec.route {
-            crate::case::SurfaceRoute::VaApi => (
-                &[
-                    rt::ExportHandle::DmaBuf,
-                    rt::ExportHandle::OpaqueFd,
-                    rt::ExportHandle::OpaqueWin32,
-                ][..],
-                256,
-                256,
-            ),
-            crate::case::SurfaceRoute::Nvidia => (
-                &[rt::ExportHandle::OpaqueFd, rt::ExportHandle::OpaqueWin32][..],
-                4,
-                1,
-            ),
+        let handles = surface_handles(spec.route, cfg!(windows));
+        let (pitch_multiple, start_multiple) = match spec.route {
+            crate::case::SurfaceRoute::VaApi => (256, 256),
+            crate::case::SurfaceRoute::Nvidia => (4, 1),
         };
         let make = |handle| {
             let planes = planes(on.next_index(rt::IndexClass::Texture));
@@ -2775,7 +2788,7 @@ impl Side for RtSide<'_> {
         };
         // The handles in turn, as a consumer takes the route its device lays in place: the first
         // surface made in place is kept, and where none is, the first made at all, in the copy
-        // form. A handle the platform or the device does not export is passed over. Measured: the
+        // form. A handle the device does not export is passed over. Measured: the
         // RX 550's dma-buf surfaces took the copy form and its opaque fd's were in place (53627),
         // and the RTX 3090's two-plane surfaces took the copy form under both (53626).
         let mut answer = make(handles[0]);

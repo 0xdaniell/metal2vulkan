@@ -124,6 +124,7 @@ con_fetch_coverage.ll 500131645335df7b
 coverage_loop.ll cc6aad1d64c0d68e
 coverage_natural.ll 0efa488013b90d3a
 coverage_outputs.ll e4b6349e1201a1b7
+coverage_passes.ll a2a4bcb0725d63f9
 cube_face_reads.ll baea3447699aabe4
 cube_face_writes.ll 4bc0509788b68541
 dcs_dont_care_split.ll e84a9546dfc7dbaf
@@ -213,6 +214,7 @@ fpc_constant_tables.ll 055f8b5a4123b7be
 fpc_frames.ll c1ab8d0e476cf28f
 fpc_passed_pointers.ll 7dc56d79fd1cb7b5
 fpc_pointer_functions.ll 9b62fc35f14ca07c
+fpc_table_entries.ll 55aef601d8b83003
 fpv_bfloat_textures.ll 46c337c11910d04c
 fpv_rgbx_textures.ll 247ccce6625f8d63
 fpv_srgb_draw_storage.ll 7f341bafe60d13f0
@@ -260,6 +262,7 @@ gsm_global_builtins_fragment_quad.ll 5901ee79dab93694
 gsm_global_builtins_ushort.ll 59d5c38fe960da37
 handle_array_choices.ll 33c31254a7bc1d69
 handles.ll 732837d0fe57f160
+handles_kept_in_memory.ll 6508ee9e58f92d8e
 hfb_filter_bank.ll 8aeb1239b36b27ce
 hlf_float_linear.ll 5d28163a6ff06dc9
 hlf_float_read.ll 2dcb455cef081fef

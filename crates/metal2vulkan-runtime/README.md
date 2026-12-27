@@ -1558,7 +1558,8 @@ handle may outlive the block, unused. Neither `BlockMappings` hook runs for an e
 its bytes are undefined until written, as a taken block's are. No image is made in its memory,
 which is dedicated to its buffer (`VUID-vkBindImageMemory-memory-10926`): a texture over a buffer
 in it is the counted copy, as over several dma-bufs' import, and a heap texture's image in it is
-`Gap::HeapTexture` (a heap's texture buffer, which has no image, is made there). The `Block`
+`Gap::HeapTexture` (a heap's texture buffer, which has no image, is made there, and a `Stencil8`
+one, whose image is one of its own). The `Block`
 handle states no address (`BlockInfo::gpu_address` is `None`): an address of the block's memory
 goes out only as `Buffer::gpu_address` of a buffer in it, which counts in
 `Metrics::exported_blocks_addressed` (Textures over a buffer, the exported block's rule).
@@ -2850,8 +2851,14 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
   so no image starts in the 256 bytes another ends in: Mesa's ANV (26.2.6, on an Iris Xe) keeps a
   compressed image's compression data right after its texels, answers a size that ends with it, and
   the GPU writes that data by the whole 64-byte line, over what a neighbour wrote to the rest of the
-  line. A texture block holds images alone, and a heap's answers round the same way (below). So a
-  texture makes no allocation of its own. It has one only where the device requires one
+  line. A texture block holds images alone, and a heap's answers round the same way (below). An image
+  of a depth or stencil format takes the last room of a texture block and one of a colour format the
+  first, and in an allocation of the pool no byte that held an image of the first kind ever holds
+  anything else, nor the other way about, until the allocation is freed: so no depth or stencil
+  image lies where a freed colour image or buffer lay (the known gaps say what a driver does there).
+  Where the two kinds have used up an allocation between them, an image takes another one. A heap's
+  `Stencil8` texture takes such a place too, and no byte of its heap (below).
+  So a texture makes no allocation of its own. It has one only where the device requires one
   for it (`requiresDedicatedAllocation`; preferring one is no reason), where the blocks' memory
   type does not serve it, or where device-local memory has no texture block left. A place is free
   again once the image is freed, and a texture block that empties goes back to the pool, whose
@@ -3083,11 +3090,13 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
   block on a device with unified memory (`Device::has_unified_memory`, Vulkan's device type
   integrated or CPU) the image is the device's optimal image, bound in the Shared type's memory
   as one in a Private block is in the Private type's. On a device without it, whose Shared memory
-  is system memory it reaches across its link, a Shared heap's texture is an optimal image of
+  is system memory it reaches across its link, a Shared heap's texture, and in either class on
+  every device a `Stencil8` one of any sample count, is an optimal image of
   its own in device memory, made as `Device::new_texture` makes one but not zeroed, and its range
   in the heap is left unused: it takes a place in a texture block or an allocation of its own,
-  which spills as a texture's does, it aliases no other resource of the heap, and no write of
-  another moves it from undefined. Its placement is checked against
+  which spills as a texture's does, it aliases no other resource of the heap, so of two such
+  textures alive at one offset neither holds what the other was given, which Metal's documentation
+  nowhere promises of aliases, and no write of another moves it from undefined. Its placement is checked against
   `heap_texture_size_and_align`'s answers as one in the heap is, its uses take the heap's id in
   the hazard sets, a `use_heap` of its heap covers it, and it holds the block, as one in the heap
   does (the known gaps of textures). The host reaches its texels as any texture's, through
@@ -3772,6 +3781,19 @@ same colour with the larger mantissas.
   - a blit between two two-plane YCbCr textures of a region that covers a part of a chroma pair's
     texels (`Gap::TextureBytes`);
   - the levels of an `RGB10A8_2P_XR10` texture (`Gap::MipmapFilter`; `texture-levels-of-two-planes`).
+- NVIDIA's driver (620.85.02, on an RTX 2080) leaves values no command wrote (128, 130 and 132) in a
+  stencil image whose pass only clears it, where it lies on the bytes of a freed colour image of
+  storage usage whose channels a clear or a draw set to 1. Measured with `S8_UINT` images of 36 to
+  1,024 texels a side after `R8_UNORM`, `R8G8_UNORM`, `R8G8B8A8_UNORM` or `B8G8R8A8_UNORM`, in
+  programs of their own that wait for the queue after each: nearly every time, with every stage and
+  access in the barriers too, and never where the colour image has no storage usage, holds another
+  value or lies elsewhere, right beside the stencil among it (0 of 1,280 cases, none of its bytes
+  between), or where the last image is first written by a copy. `D32_SFLOAT`, `D32_SFLOAT_S8_UINT`
+  and `D16_UNORM` showed none, nor did an RTX 5080 (615.71.09), an RX 7900 XTX, a Radeon 780M or an
+  Iris Xe. The runtime places images of every depth and stencil format on no byte that held anything
+  else in its allocations, a heap's `Stencil8` textures' among them (Textures). A heap's textures of
+  the other depth and stencil formats lie where the consumer puts them, on what lay there before,
+  and the bytes they held count as the other kind's once the heap is gone.
 - Intel's driver for Windows copies part of a multisample stencil between two images
   (`vkCmdCopyImage`, on a UHD Graphics 630 at 101.2140: half its texels at 2 samples, a sixteenth at
   16), which a save and a restore of such a texture's contents pass through. So there
@@ -4132,14 +4154,17 @@ same colour with the larger mantissas.
   `VkFeature::AttachmentFeedbackLoopLayout`. A draw in a pass without inputs is
   `Gap::Draw` of `FetchedAttachment`. The runtime makes no shadow of the alpha plane.
   Trigger for the refusals: a guest's walk or kept stream that meets one.
+- A fragment function's read (`[[color(n)]]`) of an `R10Unorm_X6` or `RG10Unorm_X12` attachment
+  decodes the code the image holds, where Metal's tile holds the `half` each draw or clear of the
+  pass wrote, not clamped to `[0, 1]`: after a load the read is Metal's for every code, after a draw
+  or a clear a value inside `[0, 1]` reads within half a code (`1 / 2046`) and one outside it reads
+  `0` or `1` (`PrecisionNote::ExtendedRangeFetch`, docs/API.md).
 - The runtime makes no texture of a padded 10-bit `_sRGB` format, `RGB10A2Unorm_sRGB`,
   a bfloat format or `RGB10A8_2P_XR10_sRGB` (`Gap::TextureFormat`, above), and
-  the translator refuses a fragment function's read (`[[color(n)]]`) of these attachments
-  and the linear `R10Unorm_X6` and `RG10Unorm_X12` planes on
-  every device (`NotImplemented(Format)` naming `FormatCause::ExtendedRangeRead`). Metal's read of
-  the padded formats is measured (the conformance ledger's eleven `padded-fetch-*` rows), with no
-  lane until a guest meets it; Metal's read of the bfloat formats and that `_sRGB` twin is
-  unmeasured.
+  the translator refuses a fragment function's read (`[[color(n)]]`) of the last two kinds on
+  every device (`NotImplemented(Format)` naming `FormatCause::ExtendedRangeRead`), which are
+  unmeasured on Metal. Metal's read of the padded `_sRGB` formats is measured (the conformance
+  ledger's `padded-fetch-*` rows), with no lane until a guest meets it.
 - A single-sample colour render target of a format that has a word layout
   (`metal::format::WordAttachment::layout`: `RGB9E5Float`, the packed 16-bit `B5G6R5Unorm`,
   `A1BGR5Unorm`, `ABGR4Unorm`, `BGRA4Unorm` and `BGR5A1Unorm`, and the 8-bit sRGB `R8Unorm_sRGB`
@@ -4474,6 +4499,10 @@ same colour with the larger mantissas.
   placement is `Gap::HeapTexture`, which the consumer counts. lavapipe, the Radeon 780M and the
   Iris Xe (Mesa 26.2.6) take it. A device without unified memory makes it as an image of its own
   (below), whether or not its images take the Shared type.
+- A `Stencil8` texture of any heap is an image of its own in device memory, a byte a sample on top
+  of the heap's range for it, which is left unused, for the driver's fault that values are left in
+  a cleared stencil (above). Its make takes memory, as a Shared heap's texture's does in the next
+  entry.
 - On a device without unified memory, a Shared heap's texture is an image of its own in device
   memory, and its range in the heap is left unused, where a Mac whose Metal makes Shared heap
   textures has unified memory and the heap's memory is the textures'. So the device memory a
@@ -7107,13 +7136,14 @@ waits for (microseconds). Then, off every guest thread, it reads the keys of the
 holds, takes the latest one that is not full up again as the open part, and reads the full parts the
 last device to end made pipelines through. A creation meanwhile goes through the part that lists it,
 or, until the open part is taken up, through the empty one (`Metrics::creations_before_seed` counts
-those), and what those compiled is in no part: a later run compiles those pipelines again, once. A
-creation whose full part is not read yet reads it, and waits for that part alone. A part that does
-not check, whose data does not begin with the device's pipeline cache header (whole, the
-`pipelineCacheUUID` a new driver version changes included), or that the driver refuses, is removed. A
-pipeline the driver does not find in the part that lists it is listed in the open part from then on,
-so one that a part lost costs a compile in at most two runs. A pipeline library that takes no shader
-stage stays where it is listed: ANV answers for one each time that the cache did not hold it.
+those), and what those compiled is in no part: a later run compiles those pipelines again, and so
+does each run that makes them before the part is taken up. A creation whose full part is not read
+yet reads it, and waits for that part alone. A part that does not check, whose data does not begin
+with the device's pipeline cache header (whole, the `pipelineCacheUUID` a new driver version changes
+included), or that the driver refuses, is removed. A pipeline the driver does not find in the part
+that lists it is listed in the open part from then on, so one that a part lost costs a compile in at
+most two runs. A pipeline library that takes no shader stage stays where it is listed: ANV answers
+for one each time that the cache did not hold it.
 
 Once pipeline creation has been quiet for 20 ms (no creation running and none ending) after a
 creation, the cache thread looks at the open part: it reads its size (`vkGetPipelineCacheData` with no
@@ -7552,6 +7582,11 @@ cache is answered compile-required on both.
   `ArgumentBufferCause::StaticAndHeap`) where the constexpr sampler has a level bias or Metal's
   bicubic filter: the word that states a sampler beside its resource ID holds neither. The
   conformance case `fixture-argument-buffer-or-bound` holds Metal's answers.
+- A function that stores a bound or constexpr sampler into device memory (`scene.by = mine;`,
+  `scene` an argument buffer it writes) is refused (`Error::Translation`, `AccessCause::HandleUse`),
+  and with it the whole pipeline. The Metal Shading Language forbids the store (2.13.1: a sampler goes
+  into an argument buffer straight from another argument buffer alone); Metal's compiler takes it, and
+  Metal runs the rest of the function. A texture, bound or an argument buffer's, may be stored.
 - A simdgroup sum, product, prefix sum or prefix product is a tree of shuffles with ordinary
   arithmetic on every device, never the device's subgroup arithmetic, which is slower than the tree
   on every NVIDIA card measured (an RTX 3090, an RTX 2080 and an RTX 5080 Laptop GPU) and faster on
@@ -8407,6 +8442,14 @@ cache is answered compile-required on both.
   vertex, in the same way, where the state's fragment function reads a flat input or
   `[[barycentric_coord]]`; any other state draws through one `VkPipeline` under both modes, and
   one made for the first vertex is created as on a device without the mode.
+- A state with alpha to coverage or alpha to one says so in its fragment stage too, in both ways of
+  making a `VkPipeline` below: the stage's create info gives two bytes to a specialization constant no
+  module has, which Vulkan ignores. Mesa's KosmicKrisp (26.3.1 and 26.3.2) compiles both into the
+  fragment shader and keeps its compiled shaders under a key that holds the stage and not them, so
+  such a state drew with the shader of its equal without them, every sample covered. The report's
+  title is "kosmickrisp: alphaToCoverageEnable and alphaToOneEnable are lowered into the fragment
+  shader but are not in its cache key"; the entry goes once the oldest KosmicKrisp in use has the
+  fix. Every other state is made without it.
 - How each `VkPipeline` is made is one query's choice (Floor, Pipeline libraries). On a device
   with graphics pipeline libraries, each of a content's `VkPipeline`s, the triangle class's
   included, is a link of two libraries with no link-time optimization
@@ -8650,11 +8693,20 @@ cache is answered compile-required on both.
   function's raster order group on memory it reads and writes is refused at creation
   (`RasterOrderGroups`). Of the venues run, KosmicKrisp on the M3 Max and RADV on the RX 550 lack
   it.
-- A fragment function that reads `[[sample_mask, post_depth_coverage]]`, the coverage after the
-  early depth and stencil tests, is refused at creation on every device, an `Error::Translation`
-  naming `PostDepthCoverage` (`NotImplemented`). Vulkan's one form for it is
-  `VK_EXT_post_depth_coverage`, which the floor does not enable, and the translator keeps no
-  lowering for it.
+- In a pipeline of more than one sample, a fragment function that reads both `[[sample_mask]]` and
+  its own sample (`[[sample_id]]`, a `sample_perspective` varying or a colour attachment), which Metal runs once per
+  covered sample with the pixel's whole coverage, is refused at creation, an `Error::Translation`
+  naming `PixelCoverageAtSampleRate`, where it also reads a colour attachment, runs a simdgroup
+  operation or a barrier, or names `[[early_fragment_tests]]` without `post_depth_coverage`. Every
+  other such function runs once per pixel and loops over the pixel's samples, as one Vulkan
+  invocation sees the whole coverage only so: its outputs are then one pass's for every sample
+  (`PrecisionNote::LoopedSampleOutputs`), which a colour made of the sample's own attachment value
+  could not be; a simdgroup holds each sample's run on Metal; and under early tests the coverage
+  from before them and the samples that pass them are never both one invocation's.
+- On a device without `VK_EXT_post_depth_coverage`, a fragment function that reads
+  `[[sample_mask, post_depth_coverage]]`, the coverage after the early depth and stencil tests, is
+  refused at creation, an `Error::Translation` naming `PostDepthCoverage` and the extension. Of the
+  venues run, the RX 550 lacks it.
 - Intel's Windows driver 101.2140 on the UHD Graphics 630 runs a fragment function that interpolates
   at a sample (`interpolate_at_sample`) once for each covered sample of a pixel of four, each run's
   `[[sample_mask]]` holding that sample's bit alone, where Metal runs it once with the pixel's whole
@@ -11119,11 +11171,17 @@ of the record's address, on every device: no extension, and no kernel beside the
   the push bytes (above), a fixed-function vertex binding, or a
   vertex layout that must draw from base instance 0 (`DrawInput`).
 - Commands draw with the executing encoder's render states, their pipeline state apart, whatever the
-  descriptor's other `inherit*` properties say. Not built: a function's copies of compute commands, its
-  `set_compute_pipeline_state` and `set_imageblock_width_and_height`, and compute commands encoded by a
-  vertex or fragment function: that is the translator's
+  descriptor's other `inherit*` properties say. Not built: a function's
+  `set_imageblock_width_and_height`, whose size a command's record does not hold, and compute commands
+  encoded by a vertex or fragment function: that is the translator's
   refusal (`Unsupported{GpuEncodedIndirectCommands, NotImplemented}`), as every other operation of a
   command is.
+- A function's `set_compute_pipeline_state` and `set_render_pipeline_state` are the same refusal. Which
+  state a command takes only the GPU knows, and an execution binds each pipeline before it, so N commands
+  that may be of S states would run S times N times (1,024 commands of 2 kinds take 24 ms of the GPU on an
+  RTX 2080 as generated commands and 0.70 ms as draws over the records, above, where one kind takes 0.06
+  and 0.02). The other form, a set of pipelines the commands index (`VkIndirectExecutionSetEXT`), is one
+  few drivers offer, takes only pipelines made for it, and would leave every other device the first.
 - What a kernel gives the commands of a dispatch is refused (`EncodedSizes`) where the runtime
   cannot know it as it encodes: at an execution, a threadgroup size the kernel finds as it runs,
   for a state whose kernel observes its threadgroups, and such a threadgroup memory length or index
@@ -11131,7 +11189,18 @@ of the record's address, on every device: no extension, and no kernel beside the
   N - 1 of them with no workgroups, behind one dispatch of the range kernel, where Metal runs each
   once. Of several sizes, those past the state's `maxTotalThreadsPerThreadgroup` are left out: Metal
   defines no command of such a size under that state.
-- A kernel that encodes dispatches must have its buffer declared: its dispatch by an encoder that
+- A kernel's `compute_command::copy_command` copies the command's record, its dispatch and the buffers
+  of the slots both commands hold. Which command it copies only the GPU knows, so at the kernel's
+  dispatch every buffer of dispatches its encoder declares written takes what the commands of all
+  the encoder declares hold beside their records: the threadgroup sizes, the memory lengths, a
+  barrier and the pipeline state. They must have one pipeline state between them, the commands
+  copied over among them, and none of them a kernel buffer's stride, an imageblock size other than 1 by 1 or
+  more workgroups than the device dispatches: an execution of the copies, and their copy into a
+  buffer, are refused otherwise (`CommandCopies`). Commands that inherit the encoder's state take
+  none. From the dispatch to its commit the CPU changes no command of those buffers
+  (`StateAfterExecution`). Where the encoder does not declare a buffer the kernel copies from, which
+  Metal does not allow, a command of a size no other holds runs nothing.
+- A kernel that encodes or copies dispatches must have its buffer declared: its dispatch by an encoder that
   declares no buffer of dispatches written is refused (`UndeclaredCommands`), one a residency set
   alone makes resident included, since the runtime has no residency set. Where the encoder declares
   one buffer and the kernel writes another, which Metal does not allow, a command whose size that
@@ -11165,7 +11234,7 @@ of the record's address, on every device: no extension, and no kernel beside the
   `command-pipelines-linked-arguments`, which record Metal's answer on an M3 Max). No program that
   ran on Metal can hold such a state.
 - A function's `set_vertex_buffer` with an attribute stride other than the pipeline's own is the
-  translator's refusal, as is its `set_render_pipeline_state`.
+  translator's refusal.
 - Mesh draw commands (`MTLIndirectCommandTypeDrawMeshThreadgroups` and
   `MTLIndirectCommandTypeDrawMeshThreads`, alone or beside other types) are refused as
   `CommandTypes`. They need a record of their own (each draw's group counts, threadgroup sizes,
@@ -11381,6 +11450,7 @@ Presenting runs on the runtime's own device.
 | `VK_KHR_shader_quad_control` | device, where listed | a fragment function's group operations over other lanes, through the quad-control feature below |
 | `VK_EXT_fragment_shader_interlock` | device, where listed | a fragment function's raster order groups on memory it reads and writes, through the pixel-interlock feature below |
 | `VK_EXT_shader_stencil_export` | device, where listed | a fragment function's `[[stencil]]` output as the fragment's stencil reference (`FragStencilRefEXT`); a device without it draws the output, and a blit's copy into a multisample texture's stencil, by bits (the known gaps); RADV, ANV, lavapipe, KosmicKrisp and the UHD 630's Windows driver list it, NVIDIA's 615 and 620 drivers do not |
+| `VK_EXT_post_depth_coverage` | device, where listed | a fragment function's `[[sample_mask, post_depth_coverage]]`, the coverage after the early depth and stencil tests; a device without it refuses the function (Known gaps of render pipeline states) |
 | `VK_KHR_portability_enumeration` | instance, where offered | listing portability devices, each checked against the floor as any other |
 | `VK_KHR_portability_subset` | device, where listed | Vulkan requires it enabled where a device lists it; the device is asked for the portability features below |
 | `VK_EXT_attachment_feedback_loop_layout` | device, with the feedback loop | a draw's read of an attachment of its own pass through a texture, in the feedback layout (Render encoders) |

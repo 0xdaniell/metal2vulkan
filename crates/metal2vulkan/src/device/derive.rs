@@ -202,6 +202,7 @@ fn derive_fields(desc: &DeviceDescription) -> ProfileFields {
             && !has(VkFeature::FragmentShaderPixelInterlock),
         barycentric: has(VkFeature::FragmentShaderBarycentric),
         stencil_export: ext(VkExtension::ExtShaderStencilExport),
+        post_depth_coverage: ext(VkExtension::ExtPostDepthCoverage),
         sample_rate_shading: has(VkFeature::SampleRateShading),
         dual_src_blend: has(VkFeature::DualSrcBlend),
         independent_blend: has(VkFeature::IndependentBlend),

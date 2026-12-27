@@ -170,6 +170,7 @@ pub mod frame_queues;
 pub mod frame_rounds;
 pub mod frame_steps;
 pub mod frame_targets;
+pub mod freed_targets;
 pub mod fresh_contents;
 pub mod fresh_pipelines;
 pub mod function_bindings;
@@ -223,6 +224,7 @@ pub mod line_multisample_coverage;
 pub mod linked_frames;
 pub mod linked_functions;
 pub mod long_command_buffers;
+pub mod long_copies;
 pub mod long_threadgroups;
 pub mod made_patches;
 pub mod managed_draws;
@@ -718,6 +720,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(handler_probes::all()),
         boxed(resource_probes::all()),
         boxed(failed_stencil_tests::all()),
+        boxed(freed_targets::all()),
         boxed(option_pairs::all()),
         boxed(order_probes::all()),
         boxed(program_probes::all()),
@@ -962,6 +965,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(extended_range_offsets::all()),
         boxed(own_color_types::all()),
         boxed(refused_constants::all()),
+        boxed(long_copies::all()),
         boxed(quad_handles::all()),
         boxed(once_set_bindings::all()),
         boxed(forms_some_devices_refuse::all()),

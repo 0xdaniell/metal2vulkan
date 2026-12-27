@@ -539,6 +539,9 @@ impl Failure {
     /// The functions a refused pipeline state names are the case's own, a diagnostic: the failure
     /// holds the error's text without them.
     pub fn of_rt(error: &metal2vulkan_runtime::Error) -> Self {
+        if let metal2vulkan_runtime::Error::Translation { error, .. } = error {
+            crate::late::meets(error);
+        }
         let text = match error {
             metal2vulkan_runtime::Error::Translation { error, .. } => {
                 let unnamed = metal2vulkan_runtime::Error::Translation {
@@ -570,6 +573,7 @@ impl Failure {
     /// library itself: recorded as the runtime's `Error::Translation` of it, the form the runtime
     /// gives it in.
     pub fn of_translation(error: &metal2vulkan::error::Error) -> Self {
+        crate::late::meets(error);
         let lacks = match error {
             metal2vulkan::error::Error::Unsupported(unsupported) => device_gap_of(unsupported),
             _ => None,
@@ -3330,11 +3334,11 @@ impl SurfaceTexture {
 /// (`Device::new_exported_surface`): the handles it tries in turn and the layout's multiples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SurfaceRoute {
-    /// VA-API's: a dma-buf at 256-byte pitch and start multiples, then an opaque fd and an NT
-    /// handle at the same multiples, the first surface in place kept.
+    /// VA-API's: a dma-buf at 256-byte pitch and start multiples, then an opaque fd at the same
+    /// multiples, the first surface in place kept; on Windows an NT handle at them.
     VaApi,
-    /// NVIDIA's decoder's: an opaque fd, then an NT handle, at a pitch multiple of 4 and a start
-    /// multiple of 1, each plane directly below the one before.
+    /// NVIDIA's decoder's: an opaque fd, or on Windows an NT handle, at a pitch multiple of 4 and a
+    /// start multiple of 1, each plane directly below the one before.
     Nvidia,
 }
 
