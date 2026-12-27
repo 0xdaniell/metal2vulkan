@@ -56,7 +56,10 @@
 //!    (`choices`). A called function's own memory is read so before its calls copy it. All run over the
 //!    body SCCP specialized, and SCCP runs again where it changed one. **Constant tables**: then a
 //!    pointer loaded from a constant table at an index only the run knows is the `select` chain over
-//!    the table's elements, and SCCP runs again where one was (`const_tables`). **Generic
+//!    the table's elements, and SCCP runs again where one was (`const_tables`). A texture or sampler
+//!    read through a choice of addresses in two objects is a choice of the handles read there
+//!    (`handle_choices`), and at the end one copied as the integer of its bits is the handle itself
+//!    (`handle_words`). **Generic
 //!    pointers**: then each pointer of MSL 4.1's generic address space becomes a pointer of the
 //!    one space every pointer it may hold comes from, or, where the run picks among spaces, a
 //!    pointer of each and which it is; its space queries are answered, and SCCP runs again where
@@ -159,6 +162,8 @@ mod generic;
 mod global_binding;
 mod global_builtin;
 mod group_copy;
+mod handle_choices;
+mod handle_words;
 mod inline;
 mod inline_sampler;
 mod interface;
@@ -178,6 +183,7 @@ mod out;
 mod packed_numbers;
 mod pieces;
 pub mod plain;
+mod pointer_words;
 mod promote;
 mod prune;
 mod rate_map;
@@ -730,62 +736,49 @@ pub fn specialize_dynamic(
         body
     };
 
+    // A choice between two structs of handles, as a function that returns one of two leaves, is one
+    // between each member of theirs.
+    let params = entry_params(&parts, func)?.to_vec();
+    let body = members::chosen(body, &mut parts, &params, m)?;
+
     // SCCP. The body it read is freed as soon as it has run.
     let mut body = solve(body, &mut parts, (&fcs, &name), &mut undefined_reads, m)?;
     // The constant tables that hold samplers, whose addresses have no bytes.
     let samplers = (abi.static_samplers.iter())
         .chain(linked_samplers.groups.iter().flat_map(|(group, _)| group))
         .map(|sampler| sampler.global)
-        .collect();
+        .collect::<BTreeSet<GlobalId>>();
     let tables = const_tables::of_samplers(&parts, &samplers, m)?;
-    let params = entry_params(&parts, func)?.to_vec();
-    loop {
-        // Thread-memory fields that one store wrote, read as its value, and the objects no read is
-        // left of removed: a closure's captured addresses are the captured objects' own (`forward`).
-        // It runs over the body SCCP specialized to the constants, whose size is the variant's, not
-        // the whole function's; SCCP runs again over a body it changed, to fold what the values it
-        // read decide.
-        // The fields several stores write are read as values too, with a PHI where different ones
-        // meet (`promote`), and the choices among constant loads that leaves, each as one load
-        // (`choices`).
-        let (forwarded, read) = forward::forward(body, &mut parts, &params, m)?;
-        let forwarded = match read.values {
-            true => one_load(forwarded, &mut parts, &params, m)?,
-            false => forwarded,
-        };
-        body = match read.changed {
-            true => {
-                let reads = &mut undefined_reads;
-                solve(forwarded, &mut parts, (&fcs, &name), reads, m)?
-            }
-            false => forwarded,
-        };
-        // A copy of an element of a table of samplers, whose address may be one just read, is its
-        // members' loads and stores, whose values are read as the others are.
-        let (split, changed) = const_tables::copied(body, &mut parts, &tables, m)?;
-        body = split;
-        if !changed {
-            break;
-        }
-    }
-    // A pointer loaded from a constant table at an index only the run knows is the `select` chain
-    // over the table's elements: a `constexpr` sampler table read at a dynamic index, through the
-    // table's own address or one `forward` read back from thread memory. SCCP runs again over a
-    // body that changed, to fold what the elements decide.
-    let (tabled, changed) = const_tables::fold(body, &mut parts, func, &tables, m)?;
-    body = if changed {
-        solve(tabled, &mut parts, (&fcs, &name), &mut undefined_reads, m)?
-    } else {
-        tabled
-    };
+    let arguments = handle_words::Arguments::of(&parts, &params, ep.params.iter(), m)?;
+    let known = (&fcs, &name);
+    body = memory_read(
+        body,
+        &mut parts,
+        (func, &params, &tables, &arguments),
+        known,
+        &mut undefined_reads,
+        m,
+    )?;
     // MSL 4.1's generic pointers, each a pointer of the one space its pointers come from; SCCP
     // runs again over a body whose space queries that answered.
     let (resolved, queried) = generic::resolve(body, &mut parts, func, &name, m)?;
-    body = if queried {
-        solve(resolved, &mut parts, (&fcs, &name), &mut undefined_reads, m)?
-    } else {
-        resolved
+    body = match queried {
+        Some(true) => solve(resolved, &mut parts, (&fcs, &name), &mut undefined_reads, m)?,
+        _ => resolved,
     };
+    // What was copied through one is thread memory's now: a struct of handles an unoptimized program
+    // passes by value.
+    if queried.is_some() {
+        body = memory_read(
+            body,
+            &mut parts,
+            (func, &params, &tables, &arguments),
+            known,
+            &mut undefined_reads,
+            m,
+        )?;
+    }
+    m.release(arguments.bytes());
     // Loops whose trip count the constants decided, unrolled where their counters decide a texel
     // offset of their body, in nests of at most `unroll::OFFSET_TRIPS` runs, and kept: every
     // offset is then a constant. SCCP after each round folds the copies' offsets.
@@ -867,6 +860,9 @@ pub fn specialize_dynamic(
     // Aggregate loads and stores of buffer, threadgroup and stack memory as their members'
     // accesses.
     let body = aggregates::expand(body, &mut parts, func, m)?;
+    // The choices between structs that thread memory read as a value leaves, as above, and the structs
+    // too large for lowering to hold as one value.
+    let body = members::chosen(body, &mut parts, &params, m)?;
     // Threadgroup pointers kept in memory threads share, held there as integers.
     let body = shared_pointers::expand(body, &mut parts, &params, m)?;
     // The address of a program-scope object that a constant expression makes an integer.
@@ -968,9 +964,16 @@ pub fn specialize_dynamic(
             }
         }
     }
+    // A texture or sampler moved as the integer of its bits is moved as the pointer it is.
+    let types = entry_params(&parts, func)?;
+    let bound = ep.params.iter().chain(&absent);
+    let arguments = handle_words::Arguments::of(&parts, types, bound, m)?;
+    handle_words::expand(&mut parts, func, &arguments, &samplers, m)?;
     // A texture or sampler table copied into thread memory is copied handle by handle, so lowering
     // follows each handle it stores; a removed table's handles included.
-    table_copy::expand(&mut parts, func, ep.params.iter().chain(&absent), m)?;
+    let tables = ep.params.iter().chain(&absent);
+    table_copy::expand(&mut parts, func, tables, &arguments, m)?;
+    m.release(arguments.bytes());
     let absent_handles = interface::absent_arguments(&mut parts, func, &ep, &absent, m)?;
     // What nothing observes goes before pruning, so nothing it alone reaches is kept.
     interface::unobserved_code(&mut parts, func, &ep, m)?;
@@ -1072,12 +1075,24 @@ pub fn specialize_dynamic(
     })
 }
 
+/// What is known of the function constants, and the entry's name.
+type Known<'a> = (&'a HashMap<GlobalId, sccp::FcState>, &'a DiagName);
+
+/// The entry, its parameters' types, the constant tables that hold samplers, and the entry's texture
+/// and sampler arguments.
+type Handles<'a> = (
+    FuncId,
+    &'a [TypeId],
+    &'a BTreeSet<GlobalId>,
+    &'a handle_words::Arguments,
+);
+
 /// SCCP over `body` with the module's constants and the function constants `fcs`: the body it
 /// leaves, its reads of undefined values added to `reads`.
 fn solve(
     mut body: Body,
     parts: &mut ModuleParts,
-    (fcs, name): (&HashMap<GlobalId, sccp::FcState>, &DiagName),
+    (fcs, name): Known<'_>,
     reads: &mut BTreeSet<u32>,
     m: &mut Meter,
 ) -> Result<Body, Error> {
@@ -1089,6 +1104,59 @@ fn solve(
     };
     reads.extend(sccp::run(&mut body, &mut cx, m)?);
     Ok(body)
+}
+
+/// `body`, whose entry takes `params`, with the thread memory it reads back read as the values stored
+/// there, down to the elements it copies out of the constant `tables` that hold samplers.
+fn memory_read(
+    mut body: Body,
+    parts: &mut ModuleParts,
+    (func, params, tables, arguments): Handles<'_>,
+    known: Known<'_>,
+    reads: &mut BTreeSet<u32>,
+    m: &mut Meter,
+) -> Result<Body, Error> {
+    loop {
+        // Thread-memory fields that one store wrote, read as its value, and the objects no read is
+        // left of removed: a closure's captured addresses are the captured objects' own (`forward`).
+        // It runs over the body SCCP specialized to the constants, whose size is the variant's, not
+        // the whole function's; SCCP runs again over a body it changed, to fold what the values it
+        // read decide.
+        // The fields several stores write are read as values too, with a PHI where different ones
+        // meet (`promote`), and the choices among constant loads that leaves, each as one load
+        // (`choices`).
+        let (forwarded, read) = forward::forward(body, parts, params, m)?;
+        let forwarded = match read.values {
+            true => one_load(forwarded, parts, params, m)?,
+            false => forwarded,
+        };
+        body = match read.changed {
+            true => solve(forwarded, parts, known, reads, m)?,
+            false => forwarded,
+        };
+        // A copy of an element of a table of samplers, whose address may be one just read, is its
+        // members' loads and stores, whose values are read as the others are.
+        let (split, copied) = const_tables::copied(body, parts, tables, m)?;
+        // A handle read through a choice between a program-scope sampler and an argument's is the
+        // choice between the two handles, one of them a load of such a table.
+        let (chosen, apart) = handle_choices::apart(split, parts, (params, arguments), tables, m)?;
+        body = match apart {
+            true => solve(chosen, parts, known, reads, m)?,
+            false => chosen,
+        };
+        if !copied && !apart {
+            break;
+        }
+    }
+    // A pointer loaded from a constant table at an index only the run knows is the `select` chain
+    // over the table's elements: a `constexpr` sampler table read at a dynamic index, through the
+    // table's own address or one `forward` read back from thread memory. SCCP runs again over a
+    // body that changed, to fold what the elements decide.
+    let (tabled, changed) = const_tables::fold(body, parts, func, tables, m)?;
+    match changed {
+        true => solve(tabled, parts, known, reads, m),
+        false => Ok(tabled),
+    }
 }
 
 /// The entry's visible-function-table parameters.
@@ -1367,8 +1435,8 @@ fn inline_rounds(
 }
 
 /// `body` with its thread memory read as values ([`forward`]) where the program takes the address of
-/// a function of its own, or compares pointers beside functions that a table can hold: a function
-/// pointer it keeps in a variable, as every one is in a library compiled without optimization, is
+/// a function of its own, or compares pointers that can be a table's entries: a function pointer it
+/// keeps in a variable, as every one is in a library compiled without optimization, is
 /// devirtualized as the function stored there.
 fn held_functions(
     body: Body,
@@ -1377,7 +1445,7 @@ fn held_functions(
     m: &mut Meter,
 ) -> Result<Body, Error> {
     let held = promote::has_memory(&body)
-        && (words.taken() || words.any() && function_memory::compares(&body, parts, params, m)?);
+        && (words.taken() || function_memory::compares(&body, parts, params, words.any(), m)?);
     if !held {
         return Ok(body);
     }

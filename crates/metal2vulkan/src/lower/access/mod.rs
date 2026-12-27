@@ -767,13 +767,12 @@ pub struct AccessPlan {
     pub index_extensions: BTreeSet<InstId>,
     /// The function's index words ([`index`]): planned with the index extensions.
     pub index_words: BTreeSet<InstId>,
-    /// The function's handle words ([`handle`]): integer loads of a handle-array element or of an
-    /// argument-buffer member's resource id that only `inttoptr`s back to the handle read, and the
-    /// members of the word webs that hold one class's handles (`memory::provenance::WordWebs`),
-    /// held as the handle index.
-    pub handle_words: BTreeMap<InstId, handle::HandleWord>,
-    /// The constant handles ([`handle`]): each `ptrtoint` constant a planned word web merges, and
-    /// each non-null pointer constant a handle phi takes in, with its handle index.
+    /// The function's handle words ([`handle`]), each with its handle's class: integer loads of an
+    /// argument-buffer member's resource id that only `inttoptr`s back to the handle read, held as
+    /// the handle.
+    pub handle_words: BTreeMap<InstId, crate::memory::provenance::HandleClass>,
+    /// The constant handles ([`handle`]): each non-null pointer constant a handle phi takes in, with
+    /// its handle index.
     pub handle_constants: BTreeMap<crate::air::ir::ConstId, u32>,
     /// The handle phis whose every constant incoming value is a handle: null, or one of
     /// `handle_constants` ([`handle`]).
@@ -787,9 +786,18 @@ pub struct AccessPlan {
     /// An upper estimate of the words the samplings of textures chosen among slots make their
     /// heap handles with (`handle::plan_chosen`).
     pub chosen_words: u32,
-    /// The stores of static handles into thread memory held as data, each writing its handle's
-    /// resource ID ([`cell`]).
+    /// The stores of handles into thread memory held as data ([`cell`]) and into device memory
+    /// ([`handle`]), each writing its handle's resource ID.
     pub data_handles: BTreeSet<InstId>,
+    /// Those of textures whose bytes nothing reads, which write nothing.
+    pub unread_handles: BTreeSet<InstId>,
+    /// The `ptrtoint`s of handles whose every use is one of those stores, which store the handles.
+    pub handle_bits: BTreeSet<InstId>,
+    /// The argument buffers' textures held as their resource IDs, which such a store writes: every
+    /// handle of a group, or none ([`handle`]).
+    pub kept_ids: BTreeSet<InstId>,
+    /// The groups of handles tried, each with whether it is held so.
+    pub kept_groups: BTreeMap<u32, bool>,
     /// The encodings the loads of each pointer-cell slot group read ([`cell`]), by group: planned
     /// before any store is selected ([`cell::plan_reads`]).
     pub cell_reads: BTreeMap<InstId, cell::Reads>,

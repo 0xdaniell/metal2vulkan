@@ -15,13 +15,14 @@
 //! What is split: a non-volatile, non-atomic access in `device`, `constant`, `threadgroup` or
 //! `thread` memory of an array or struct that holds no pointer, with at least one and at most
 //! [`MAX_MEMBERS`] members, nested at most [`MAX_DEPTH`] deep. The rest stays whole: a pointer
-//! member (a handle or a resource) is lowering's to follow, and lowering holds no larger
-//! aggregate, so it refuses the access (`Lowering(Access)` `AccessType`). A stack allocation's
-//! whole-aggregate access is split like the rest because lowering holds only scalars and vectors
-//! there too.
+//! member (a handle or a resource) is lowering's to follow, and lowering refuses an access of more
+//! members (`Lowering(Access)` `AccessType`). A stack allocation's whole-aggregate access is split
+//! like the rest because lowering holds only scalars and vectors there too. The members of a struct
+//! too large for lowering to hold as one value are then values of their own
+//! ([`super::members::chosen`]).
 //!
-//! A struct that holds a pointer is split where [`super::forward`] follows its memory
-//! ([`of_objects`]): a compiler that does not optimize keeps a struct of textures in a stack
+//! A struct that holds a pointer is split where it is in a stack allocation ([`of_objects`], which
+//! [`super::forward`] calls): a compiler that does not optimize keeps a struct of textures in a stack
 //! allocation, stores a function's result there whole and loads it whole for a call's argument. Its
 //! members' accesses are ones `forward` reads as the values they stored.
 
@@ -36,7 +37,7 @@ use super::pieces::Bytes;
 use super::rewrite::{self, entry_params, invariant, Becomes};
 
 /// The most members an access is split into.
-pub(super) const MAX_MEMBERS: usize = 256;
+pub(super) const MAX_MEMBERS: usize = 2048;
 /// The deepest member an access is split to, counted in `insertvalue` indices.
 pub(super) const MAX_DEPTH: usize = 8;
 
@@ -416,7 +417,7 @@ pub(super) fn of_objects(
     let mut members = Vec::new();
     let mut splits: Vec<(InstId, Split)> = Vec::new();
     let r = (|| -> Result<(), Error> {
-        for o in objects.iter().filter(|o| o.pointers && !o.out) {
+        for o in objects.iter().filter(|o| o.pointers) {
             m.tick(1)?;
             let loads = o.loads.iter().map(|&(i, _, ty)| (i, ty));
             let stores = (o.writes.iter()).filter_map(|w| {

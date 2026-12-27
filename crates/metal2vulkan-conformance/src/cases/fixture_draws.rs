@@ -103,6 +103,7 @@ const NOTICES: &[(Degradation, &[&str])] = &[
             "drawn-coverage-loop",
             "drawn-coverage-outputs",
             "drawn-lost-writes",
+            "drawn-pdc-post-depth-coverage",
         ],
     ),
     (
@@ -130,7 +131,6 @@ const NOTICES: &[(Degradation, &[&str])] = &[
             "drawn-alv-levels",
             "drawn-bary-weights",
             "drawn-color-groups-fetch",
-            "drawn-coverage-loop",
             "drawn-debug-locals",
             "drawn-debug-locals-g",
             "drawn-dfk-dead-group",
@@ -196,7 +196,6 @@ const NOTICES: &[(Degradation, &[&str])] = &[
     (
         Degradation::ExtrapolatedInterpolation,
         &[
-            "drawn-coverage-loop",
             "drawn-interpolants-chosen-a-pixel",
             "drawn-pull-model-interpolants",
         ],

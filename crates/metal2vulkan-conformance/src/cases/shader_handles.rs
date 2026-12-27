@@ -1,7 +1,8 @@
 //! Rows that find a texture, a sampler or a pointer at run time: in an array of argument buffers,
 //! in a local array or struct, by a choice between an argument buffer's and a bound one, and in
-//! the members of two argument buffers merged. And rows whose argument buffer holds them in structs
-//! of one member each.
+//! the members of two argument buffers merged. Rows whose argument buffer holds them in structs of
+//! one member each. Rows of structures that hold them, chosen whole, passed by value, and kept in
+//! arrays. And argument buffers a kernel writes.
 
 use crate::allowance::Allowance;
 use crate::degradation::Degradation;
@@ -11,17 +12,17 @@ use crate::shader_programs::{
     answer, f32s, given, u32s, Buffer, Image, Row, ShaderPrograms, State, Word,
 };
 use crate::transcript::Element::{self, F32, U32};
-use Image::{Colour, Written};
+use Image::{Colour, Depth, Square, Written};
 use State::{Clamp, Repeat};
 use Word::{Address, Plain, Sampler, Texture};
 
 /// Every case of this module.
-pub fn all() -> [ShaderPrograms; 9] {
+pub fn all() -> [ShaderPrograms; 18] {
     CASES
 }
 
 /// The cases of this module.
-const CASES: [ShaderPrograms; 9] = [
+const CASES: [ShaderPrograms; 18] = [
     ShaderPrograms {
         name: "shader-argument-buffer-elements",
         rows: elements,
@@ -35,17 +36,17 @@ const CASES: [ShaderPrograms; 9] = [
     ShaderPrograms {
         name: "shader-argument-buffer-locals",
         rows: locals,
-        allowances: both_samplers,
+        allowances: argument_samplers,
     },
     ShaderPrograms {
         name: "shader-locals-not-optimized",
         rows: || locals_of("unoptimized_locals"),
-        allowances: both_samplers,
+        allowances: argument_samplers,
     },
     ShaderPrograms {
         name: "shader-structs-not-optimized",
         rows: structs,
-        allowances: both_samplers,
+        allowances: argument_samplers,
     },
     ShaderPrograms {
         name: "shader-chosen-handles",
@@ -67,6 +68,51 @@ const CASES: [ShaderPrograms; 9] = [
         rows: offsets,
         allowances: Vec::new,
     },
+    ShaderPrograms {
+        name: "structures-of-handles-chosen",
+        rows: whole_choices,
+        allowances: depth_and_samplers,
+    },
+    ShaderPrograms {
+        name: "handles-passed-by-value-without-optimization",
+        rows: by_value,
+        allowances: both_samplers,
+    },
+    ShaderPrograms {
+        name: "textures-of-merged-argument-buffers",
+        rows: merged_buffers,
+        allowances: Vec::new,
+    },
+    ShaderPrograms {
+        name: "arrays-of-structures-of-handles",
+        rows: arrays,
+        allowances: both_samplers,
+    },
+    ShaderPrograms {
+        name: "argument-buffers-of-bound-handles-written",
+        rows: handles_written,
+        allowances: both_samplers,
+    },
+    ShaderPrograms {
+        name: "handles-of-two-objects",
+        rows: constants_and_objects,
+        allowances: both_samplers,
+    },
+    ShaderPrograms {
+        name: "handles-of-two-objects-without-optimization",
+        rows: || two_objects("shader_programs/handles_of_two_objects_unoptimized"),
+        allowances: both_samplers,
+    },
+    ShaderPrograms {
+        name: "structures-of-handles-with-functions",
+        rows: || with_functions("shader_programs/handles_with_functions"),
+        allowances: both_samplers,
+    },
+    ShaderPrograms {
+        name: "structures-of-handles-with-functions-without-optimization",
+        rows: || with_functions("shader_programs/handles_with_functions_unoptimized"),
+        allowances: both_samplers,
+    },
 ];
 
 /// The notice of a sample through an argument buffer's sampler, whose state is not known where
@@ -82,6 +128,269 @@ fn both_samplers() -> Vec<Allowance> {
     let mut notices = argument_samplers();
     notices.push(pixel_sampler_scaling_notice());
     notices
+}
+
+/// The same, and that of a `Depth32Float` texture loaded with values, here of 0 to 1, which every
+/// device keeps.
+fn depth_and_samplers() -> Vec<Allowance> {
+    let mut notices = both_samplers();
+    notices.push(notice_allowance(Degradation::RestrictedDepthUpload.code()));
+    notices
+}
+
+/// One of two or three structures of textures, samplers and pointers, returned by a function whole.
+fn whole_choices() -> Vec<Row> {
+    const FIXTURE: &str = "shader_programs/chosen_structs";
+    const SAMPLED: [&[&str]; 4] = [
+        &["chosen_by_a_switch"],
+        &["chosen_by_their_width"],
+        &["chosen_with_an_array_of_structures"],
+        &["chosen_with_an_array_of_textures"],
+    ];
+    let run = |entries: &'static [&'static str]| Row::new(entries[0], FIXTURE, entries, 8);
+    let edges = [(0, Clamp), (1, Repeat)];
+    let mut rows: Vec<Row> = (SAMPLED.into_iter())
+        .map(|entries| {
+            run(entries)
+                .buffers([answer(0, 8, F32)])
+                .textures([(0, Square), (1, Colour(5))])
+                .samplers(edges)
+        })
+        .collect();
+    rows.push(
+        run(&["chosen_depths"])
+            .buffers([answer(0, 8, F32)])
+            .textures([(0, Depth)])
+            .samplers(edges),
+    );
+    rows.push(run(&["chosen_textures_written"]).textures([(0, Written(0)), (1, Written(1))]));
+    let table = Buffer::argument([
+        Texture(Colour(1)),
+        Sampler(Repeat),
+        Texture(Colour(2)),
+        Sampler(Clamp),
+    ]);
+    rows.push(
+        run(&["chosen_or_a_table_s"])
+            .buffers([answer(0, 8, F32), table.at(1, 0)])
+            .textures([(0, Square), (1, Colour(5))])
+            .samplers(edges),
+    );
+    let answers = [answer(0, 8, F32), answer(1, 8, F32), given(2, 0..16)];
+    rows.push(run(&["chosen_pointers"]).buffers(answers));
+    rows
+}
+
+/// Structures of textures, samplers and pointers passed by value in a library compiled without
+/// optimization, and bindings of program scope read there.
+fn by_value() -> Vec<Row> {
+    const FIXTURE: &str = "shader_programs/handles_by_value";
+    let run = |entries: &'static [&'static str]| {
+        Row::new(entries[0], FIXTURE, entries, 8).buffers([answer(0, 8, F32)])
+    };
+    let material = Buffer::argument([Texture(Colour(1)), Texture(Colour(2)), Sampler(Clamp)]);
+    vec![
+        run(&["handles_returned_and_passed"]).textures([(0, Square)]),
+        run(&["pointers_nested_and_passed"]).buffers([given(1, 3..12)]),
+        run(&["handles_chosen_and_passed"])
+            .textures([(0, Square), (1, Colour(5))])
+            .samplers([(0, Clamp), (1, Repeat)]),
+        run(&["handles_of_a_buffer_passed"]).buffers([material.at(1, 0)]),
+        run(&["a_table_s_sampler_passed"]).textures([(0, Square)]),
+        run(&["bindings_of_program_scope"])
+            .textures([(0, Square)])
+            .samplers([(0, Clamp)]),
+    ]
+}
+
+/// A `float` in the last eight bytes of an argument buffer's struct.
+fn weight(value: f32) -> Word {
+    Plain(u64::from(value.to_bits()))
+}
+
+/// Textures read through a reference to one of two argument buffers, and along a list of them.
+fn merged_buffers() -> Vec<Row> {
+    const FIXTURE: &str = "shader_programs/argument_buffers_merged";
+    let run = |entries: &'static [&'static str]| {
+        Row::new(entries[0], FIXTURE, entries, 8).buffers([answer(0, 8, F32)])
+    };
+    let table = |first: u32| {
+        Buffer::argument([
+            Texture(Colour(first)),
+            weight(1.0),
+            Texture(Colour(first + 1)),
+            weight(2.0),
+        ])
+    };
+    // The scene's near and far tables are the row's buffers 1 and 2, its bound table the third.
+    let scene = |entries| {
+        let scene = Buffer::argument([Address(1, 0), Address(2, 0), Plain(2)]);
+        run(entries).buffers([table(1), table(3), table(5).at(2, 0), scene.at(1, 0)])
+    };
+    // Each node names the one listed before it, and the last to be read none.
+    let node = |next, image, by| Buffer::argument([next, Texture(Colour(image)), weight(by)]);
+    vec![
+        scene(&["nested_or_bound"]),
+        scene(&["either_nested"]),
+        scene(&["stepped_along"]),
+        run(&["walked_along"]).buffers([
+            node(Plain(0), 1, 1.0),
+            node(Address(1, 0), 2, 2.0),
+            node(Address(2, 0), 0, 1.0).at(1, 0),
+        ]),
+    ]
+}
+
+/// Arrays of structures of textures and samplers, made null, set, sorted, copied and read.
+fn arrays() -> Vec<Row> {
+    const FIXTURE: &str = "shader_programs/arrays_of_handles";
+    const BOUND: [&[&str]; 5] = [
+        &["made_then_set"],
+        &["pushed_and_popped"],
+        &["sorted"],
+        &["copied_backwards"],
+        &["left_null"],
+    ];
+    let run = |entries: &'static [&'static str]| {
+        Row::new(entries[0], FIXTURE, entries, 8).textures([(0, Square), (1, Colour(5))])
+    };
+    let bound = |entries| {
+        run(entries)
+            .buffers([answer(0, 8, F32)])
+            .samplers([(0, Clamp), (1, Repeat)])
+    };
+    let table = [
+        Texture(Colour(1)),
+        weight(1.0),
+        Texture(Colour(2)),
+        weight(2.0),
+    ];
+    let tabled = |entries| bound(entries).buffers([Buffer::argument(table).at(1, 0)]);
+    let mut rows: Vec<Row> = BOUND.into_iter().map(bound).collect();
+    rows.push(tabled(&["set_in_a_loop"]));
+    rows.push(tabled(&["used_and_kept"]));
+    rows.push(run(&["read_and_written"]).textures([(2, Written(0))]));
+    rows
+}
+
+/// Argument buffers one kernel writes, of handles bound to it, and another reads.
+fn handles_written() -> Vec<Row> {
+    const FIXTURE: &str = "shader_programs/handles_written";
+    // What the first kernel writes over names the textures it writes, which makes them resident.
+    let written = || {
+        let mut words = vec![Plain(0); 24];
+        words[..3].copy_from_slice(&[Square, Colour(1), Colour(2)].map(Texture));
+        Buffer::argument(words).at(1, 0).scratch()
+    };
+    let table = || {
+        let words = [
+            Texture(Colour(1)),
+            Sampler(Repeat),
+            weight(1.0),
+            Texture(Colour(2)),
+            Sampler(Clamp),
+            weight(2.0),
+            Texture(Square),
+            Sampler(Repeat),
+            weight(4.0),
+        ];
+        Buffer::argument(words).at(2, 0)
+    };
+    let run = |entries: &'static [&'static str]| {
+        Row::new(entries[0], FIXTURE, entries, 8).buffers([answer(0, 8, F32), written(), table()])
+    };
+    let values = Buffer::of(f32s((1..17u8).map(f32::from)));
+    vec![
+        run(&["materials_written", "materials_read"]),
+        run(&["materials_written_whole", "materials_read"]),
+        run(&["materials_moved", "materials_read"]),
+        run(&["draws_written", "draws_read"]).buffers([values.at(3, 0)]),
+    ]
+}
+
+/// One dispatch of eight threads by the kernels `entries` of `fixture`, one of
+/// `handles_of_two_objects`' two.
+fn of_objects(fixture: &'static str, entries: &'static [&'static str]) -> Row {
+    Row::new(entries[0], fixture, entries, 8)
+        .buffers([answer(0, 8, F32)])
+        .textures([(0, Square), (1, Colour(5)), (2, Colour(2)), (3, Colour(3))])
+        .samplers([(0, Clamp), (1, Repeat)])
+}
+
+/// [`two_objects`], and a program-scope sampler or an argument's element, which Metal makes a pipeline
+/// of from an optimized library alone.
+fn constants_and_objects() -> Vec<Row> {
+    let fixture = "shader_programs/handles_of_two_objects";
+    let run = |entries| of_objects(fixture, entries);
+    let mut rows = vec![
+        run(&["a_constant_or_an_element"]),
+        run(&["constants_chosen_in_a_loop"]),
+    ];
+    rows.extend(two_objects(fixture));
+    rows
+}
+
+/// Textures and samplers chosen between an argument's elements, a program-scope sampler, an argument
+/// buffer's member and a local copy, and copied between arrays at places only the run knows, of
+/// `fixture`.
+fn two_objects(fixture: &'static str) -> Vec<Row> {
+    let run = |entries| of_objects(fixture, entries);
+    let materials = Buffer::argument([
+        Texture(Colour(1)),
+        Sampler(Repeat),
+        Texture(Square),
+        Sampler(Clamp),
+    ]);
+    let materials = || [materials.clone().at(1, 0)];
+    let textures = [1, 4, 6, 7].map(|n| Texture(Colour(n)));
+    let table = Buffer::argument([&textures[..], &[Sampler(Clamp), Sampler(Repeat)]].concat());
+    let filled = Buffer::argument([Plain(0); 6]).at(2, 0).scratch();
+    vec![
+        run(&["elements_copied_backwards"]),
+        run(&["elements_chosen_in_a_loop"]),
+        run(&["constants_of_a_table"]),
+        run(&["a_member_or_a_constant"]).buffers(materials()),
+        run(&["a_member_or_an_element"]).buffers(materials()),
+        run(&["the_wider_of_two"]),
+        run(&["an_element_of_either"]).buffers([table.clone().at(1, 0)]),
+        run(&["an_element_through_a_reference"]).buffers([table.clone().at(1, 0)]),
+        run(&["a_table_filled", "a_table_read"]).buffers([table.at(1, 0), filled]),
+    ]
+}
+
+/// Structures of a texture and a sampler with functions of their own, of `fixture`: swapped, kept on
+/// a stack, pointed at, captured and copied.
+fn with_functions(fixture: &'static str) -> Vec<Row> {
+    let run = |entries: &'static [&'static str]| {
+        Row::new(entries[0], fixture, entries, 8)
+            .buffers([answer(0, 8, F32)])
+            .textures([(0, Square), (1, Colour(5)), (2, Colour(2)), (3, Colour(3))])
+            .samplers([(0, Clamp), (1, Repeat)])
+    };
+    // Two scenes, their weights the buffer before them.
+    let scene = |first: u32, sampler, weights| {
+        let mut words: Vec<Word> = (first..first + 8).map(|n| Texture(Colour(n))).collect();
+        words.extend([Sampler(sampler), Address(1, weights)]);
+        words
+    };
+    let scenes = || {
+        let weights = Buffer::of(f32s((1..17u8).map(f32::from)));
+        let scenes = Buffer::argument([scene(0, Repeat, 0), scene(7, Repeat, 32)].concat());
+        [weights, scenes.at(1, 0)]
+    };
+    vec![
+        run(&["layers_nested"]),
+        run(&["layers_swapped"]),
+        run(&["layers_on_a_stack"]),
+        run(&["a_layer_pointed_at"]),
+        run(&["layers_walked"]),
+        run(&["a_layer_captured"]),
+        run(&["the_first_that_fits"]),
+        run(&["a_scene_copied"]).buffers(scenes()),
+        run(&["a_scene_s_or_a_bound_one"]).buffers(scenes()),
+        run(&["a_group_s_cells"]).threadgroup_memory(32),
+        run(&["a_texture_a_switch_returns"]),
+    ]
 }
 
 /// Two `float`s as eight bytes of an argument buffer.

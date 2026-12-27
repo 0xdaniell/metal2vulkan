@@ -432,12 +432,14 @@ the runtime's, the command line's, the compile worker's and every validation too
   one topology. A kernel's
   `compute_command`, its `set_kernel_buffer`, `set_threadgroup_memory_length`,
   `concurrent_dispatch_threadgroups`, `concurrent_dispatch_threads`, `set_stage_in_region`,
-  `set_barrier`, `clear_barrier` and `reset` write the records
+  `set_barrier`, `clear_barrier`, `copy_command` and `reset` write the records
   `pipeline::IndirectDispatchLayout` states, and what a pipeline or the command stream holds of them
   the module states: each threadgroup size (`RuntimeFact::EncodedDispatch`), each threadgroup memory
   length (`RuntimeFact::EncodedThreadgroupMemory`), none where the kernel finds it as it runs, and a
-  barrier (`RuntimeFact::EncodedBarrier`). Any other
-  indirect-command operation, a compute command's copy, its pipeline state and a vertex or fragment
+  barrier (`RuntimeFact::EncodedBarrier`). A kernel that copies dispatches states
+  `RuntimeFact::DispatchCopies`: the consumer gives the copy what it keeps of the source beside its
+  record. Any other
+  indirect-command operation, a compute command's pipeline state and a vertex or fragment
   function's compute command among them, is
   `Unsupported{GpuEncodedIndirectCommands}`. A render pipeline state made with
   `support_indirect_command_buffers` compiles its vertex function under
@@ -1355,9 +1357,12 @@ Where Metal's rules differ from Vulkan's, the pipeline gives Metal's answer:
   pixel, with the same note: the consumer reads the attachment's texture there and orders each
   fetching draw after the earlier draws of its pass. Linking refuses an attachment the read
   cannot take: none attached, or one of another numeric class than the read's
-  (`InvalidDescriptor` at the color attachment), or one of a rotated or Y'CbCr format, or an
-  extended-range one held raw (`Unsupported{Format}` naming `FormatCause::RotatedRead`,
-  `VideoRead` or `ExtendedRangeRead`). Metal's tile holds an attachment of
+  (`InvalidDescriptor` at the color attachment), or one of a rotated or Y'CbCr format, or a
+  bfloat or two-plane `_sRGB` one held raw (`Unsupported{Format}` naming `FormatCause::RotatedRead`,
+  `VideoRead` or `ExtendedRangeRead`). A read of a padded 10-bit attachment (`R10Unorm_X6`,
+  `RG10Unorm_X12`, their `_sRGB` twins and `RGB10A2Unorm_sRGB`) takes the raw words of its unsigned
+  image, through an element or an input of `uint` texels, and decodes them, a missing channel `0` and
+  a missing alpha `1`; it records `PrecisionNote::ExtendedRangeFetch` too. Metal's tile holds an attachment of
   Apple's extended-range formats (`BGR10_XR`, `BGRA10_XR`, `RGB10A8_2P_XR10` and their `_sRGB`
   twins) as `half` through the render pass and rounds it to the codes only at the store, so a
   read or a blend after an earlier draw's write sees that draw's `half`, which the stored codes do
@@ -3268,7 +3273,13 @@ Probed, the RTX 5080 Laptop GPU hung at 48 KiB and the RTX 3090 at
 - `metal2vulkan-degrade-extended-range-fetch` (precision). `PrecisionNote::ExtendedRangeFetch`: A
   fragment function reads a color input or shader blend destination of a
   `BGR10_XR`, `BGRA10_XR`, `BGR10_XR_sRGB`, `BGRA10_XR_sRGB` or
-  `RGB10A8_2P_XR10` color attachment. For an `_sRGB` one the device also computes the signed
+  `RGB10A8_2P_XR10` color attachment, or a color input of a padded 10-bit one (`R10Unorm_X6`,
+  `RG10Unorm_X12`, their `_sRGB` twins and `RGB10A2Unorm_sRGB`). Of a padded one Metal's tile holds
+  the `half` each draw or clear of the pass wrote, unclamped, and the read decodes the code stored
+  of it: after a load it is Metal's for every code, after a draw or a clear a channel written
+  inside `[0, 1]` reads within half a code (`1 / 2046`) of Metal's, and one written outside it reads
+  `0` or `1` where Metal reads what was written (the conformance suite's `padded-fetch-*`). The rest
+  of this entry is of the others. For an `_sRGB` one the device also computes the signed
   sRGB transfer (`PrecisionNote::DevicePackConversion`), whose value is clamped to
   `[-0.7529, 1.2510]`. The measurements below cover linear XR.
   The read decodes the code the attachment's image holds and rounds its value to
@@ -3445,8 +3456,8 @@ Probed, the RTX 5080 Laptop GPU hung at 48 KiB and the RTX 3090 at
 - `metal2vulkan-degrade-looped-sample-outputs` (precision). `PrecisionNote::LoopedSampleOutputs`: A
   fragment function that reads `[[sample_mask]]`, runs once per covered sample on Metal and writes
   an output runs once per pixel in a multisampled pipeline, its body once per covered sample, on
-  every device. The samples Metal writes are written, but each with the last
-  pass's outputs, where Metal writes each sample's from that sample's run: equal where every pass
+  every device. The samples Metal writes are written, but each with the outputs of the last pass
+  that did not discard, where Metal writes each sample's from that sample's run: equal where every pass
   computes the same outputs. Vulkan hands an invocation under sample shading only its own sample's
   bit of the coverage. Metal writes each covered sample's outputs from that sample's own run, which
   keeps the sample where its sample mask output has the sample's bit (an M3 Max under macOS 27.0.1).
@@ -4087,6 +4098,13 @@ named states the rule in full.
   `PrecisionNote::DeviceFragmentRuns` (section 9). The conformance case `a2c-off-4-alpha-50` records
   four runs of a fully covered pixel at four samples on an Apple M3 Max, and compares the runs word
   as nonzero alone.
+- **A sample's run that discarded changes no memory behind its `discard_fragment()`.** The Metal
+  Shading Language Specification, version 4.1, section 6.11.1.3: "The fragment will discard the
+  fragment output and discard all writes to buffer or texture after discard_fragment." An Apple M3 Max
+  (macOS 27.0.1) lands the atomics behind the discard of a function that reads `[[sample_id]]` and
+  `[[sample_mask]]` and does nothing across its quad after it, one for each discarded sample, and
+  drops them where a derivative follows the discard. Here they are dropped in both. The conformance
+  case `draw-facts-sample-passes` compares the second, and writes ahead of its other discards.
 - **A `Boolean` visibility result is any nonzero word.** Metal documents a
   nonzero result where a sample passed the depth and stencil tests and 0 where none did
   (`MTLVisibilityResultModeBoolean`); an Apple M3 Max writes 1. Here a `Boolean` mode writes what
