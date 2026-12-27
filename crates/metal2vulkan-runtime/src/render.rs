@@ -924,6 +924,12 @@ pub(crate) struct RenderCompiled {
     pub(crate) passes: Mutex<Vec<PipelineCall>>,
     /// What the content was made for beside its descriptor, as [`render_pipeline_state`] takes it.
     content: MadeFor,
+    /// The digest its record is named by ([`render_pipeline_state`]); `None` for a mesh state's,
+    /// which has none.
+    record: Option<Hash256>,
+    /// Observed secondary topologies (`cache::TOPOLOGY_LINES` / `cache::TOPOLOGY_POINTS`) drawn at
+    /// default raster state, kept beside the record so later runs can make them in `finish`.
+    observed_topologies: std::sync::atomic::AtomicU8,
 }
 
 /// Metal's `maxTotalThreadgroupsPerMeshGrid` of a mesh descriptor that states 0, as an M3 Max
@@ -2117,9 +2123,9 @@ pub(crate) fn render_state_of(
 /// its attributes itself ([`RenderPipelineState::folded`]), counted
 /// ([`Metrics::depth_range_twins`](crate::Metrics::depth_range_twins),
 /// [`Metrics::viewport_twins`](crate::Metrics::viewport_twins),
-/// [`Metrics::pulled_twins`](crate::Metrics::pulled_twins)). The device's map of contents keeps each under the descriptor's key with them, and the cache directory neither
-/// reads nor keeps such a content's record: a record is a state's own content's, one with that map
-/// and one without. Where `asked` is an encoder's, the lookup counts in
+/// [`Metrics::pulled_twins`](crate::Metrics::pulled_twins)). The device's map of contents keeps each under the descriptor's key with them, and the cache directory
+/// its record: a state's own content's by the descriptor's digest, one with that map and one
+/// without, any other's by [`variant_digest`]. Where `asked` is an encoder's, the lookup counts in
 /// [`Metrics::content_lookups_at_encode`](crate::Metrics), and a content made here counts in
 /// [`Metrics::translations_at_encode`](crate::Metrics), and one for `chroma`'s 4:2:2 textures in
 /// [`Metrics::chroma_contents`](crate::Metrics) too, and for its textures held in two planes in
@@ -2153,19 +2159,20 @@ fn render_pipeline_state(
                 core.counters.count(Metric::TwoPlaneContents);
             }
             let made = (|| -> Result<Arc<RenderCompiled>, Error> {
-                let content = key.pipeline.digest();
-                // A content for a pass's 2D arrays or for its draws' bindings or viewport has no
-                // record of its own, nor has one that reads its commands' records, whose name
-                // would be that of the state's content under the device's other form of executions.
-                let own = key.made_for.is_own() && !reads_records(core, descriptor);
-                let content = (content, chroma.kinds.maps());
-                let record = match own {
-                    true => recorded(core, descriptor, content),
-                    false => None,
+                let digest = key.pipeline.digest();
+                let records = reads_records(core, descriptor);
+                let variant;
+                let content = match key.made_for.is_own() && !records {
+                    true => (digest, chroma.kinds.maps()),
+                    false => {
+                        variant = variant_digest(digest, &key.made_for, records);
+                        (&variant, false)
+                    }
                 };
-                // The lowerings a record names, or those made now, which a content of its own
-                // keeps in its record, its no inputs form's fragment lowering with them where
-                // it needs one ([`RenderCompiled::bare`]).
+                let record = recorded(core, descriptor, content);
+                // The lowerings a record names, or those made now, which the content keeps in its
+                // record, its no inputs form's fragment lowering with them where it needs one
+                // ([`RenderCompiled::bare`]).
                 let (lowered, bare, mut lowerings, kept) = match record {
                     Some((lowered, bare, lowerings)) => (lowered, bare, lowerings, true),
                     None => {
@@ -2185,10 +2192,11 @@ fn render_pipeline_state(
                         (lowerings.bare, bared) = (made.fragment, true);
                         Ok(bare)
                     })?;
-                if own && (!kept || bared) {
+                if !kept || bared {
                     cache::keep_record(core, content, &lowerings);
                 }
                 compiled.origin = Origin::render(descriptor, began);
+                compiled.record = Some(*content.0);
                 let twins = [
                     (fold.depth(), Metric::DepthRangeTwins),
                     (fold.viewport(), Metric::ViewportTwins),
@@ -3239,6 +3247,19 @@ fn lowered_without_inputs(
     lowered_content(core, &descriptor, made_for, false)
 }
 
+/// The digest that names the record of a content of the state `base` that is not its own: one for
+/// what its draws bind or its pass sets (`made_for`), or one that reads its commands' records
+/// (`records`). Hashed under a tag of its own, so that it is no state's digest.
+pub(crate) fn variant_digest(base: &Hash256, made_for: &MadeFor, records: bool) -> Hash256 {
+    use sha2::{Digest, Sha256};
+    Sha256::new()
+        .chain_update(b"render-variant-v1")
+        .chain_update(base)
+        .chain_update(format!("{made_for:?} {records}"))
+        .finalize()
+        .into()
+}
+
 /// `descriptor` with each `Function` stage the lowering its content's record names, where the
 /// cache directory holds the record of `content`, the descriptor's key and whether the content
 /// holds the map of extended-range textures (`Kinds::maps`), and every lowering it
@@ -3665,6 +3686,8 @@ impl RenderCompiled {
             object_memory: None,
             id: crate::pipeline::CONTENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             content: content.made_for,
+            record: None,
+            observed_topologies: std::sync::atomic::AtomicU8::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             meeting: Meeting::default(),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -3693,6 +3716,24 @@ impl RenderCompiled {
                 Ok(Some(nanos)) => self.core.counters.finished(nanos),
                 Ok(None) => {}
                 Err(error) => failed = failed.or(Some(error)),
+            }
+        }
+        // Pre-warm secondary line/point topologies observed in earlier sessions on this cache
+        // directory so their first draws avoid synchronous compilation on the encoding thread.
+        if let Some(record) = self.record.filter(|_| !self.draws.patches) {
+            let mask = self.core.caches.topologies(&record);
+            if mask != 0 {
+                self.observed_topologies.fetch_or(mask, Relaxed);
+                for (bit, class) in [
+                    (cache::TOPOLOGY_LINES, vk::PrimitiveTopology::LINE_LIST),
+                    (cache::TOPOLOGY_POINTS, vk::PrimitiveTopology::POINT_LIST),
+                ] {
+                    if (mask & bit) != 0 && self.named != Some(class) {
+                        let _ = cells
+                            .later_cell(class, Raster::default())
+                            .make_ahead(|| self.make_formed(class, Raster::default(), true));
+                    }
+                }
             }
         }
         match failed {
@@ -3944,9 +3985,26 @@ impl RenderCompiled {
             (T::POINT_LIST, true) => FirstUse::Points,
             _ => FirstUse::Raster,
         };
-        cells
+        let pipeline = cells
             .later_cell(class, raster)
-            .pipeline(counters, site, make)
+            .pipeline(counters, site, make)?;
+        let bit = match site {
+            FirstUse::Lines => cache::TOPOLOGY_LINES,
+            FirstUse::Points => cache::TOPOLOGY_POINTS,
+            _ => 0,
+        };
+        if let Some(record) = self.record.filter(|_| bit != 0) {
+            let prev = self.observed_topologies.fetch_or(bit, Relaxed);
+            if (prev & bit) == 0 {
+                let on_disk = self.core.caches.topologies(&record);
+                let merged = prev | on_disk | bit;
+                self.observed_topologies.fetch_or(merged, Relaxed);
+                if (on_disk & bit) == 0 {
+                    cache::keep_topologies(&self.core, &record, merged);
+                }
+            }
+        }
+        Ok(pipeline)
     }
 
     /// For the device tests: [`pipeline`](Self::pipeline) for a draw of `topology` at the default
@@ -3995,10 +4053,11 @@ impl RenderCompiled {
     /// the feedback loop, of the other form in the same make, kept in its cells: so a draw of a
     /// pass of either form makes nothing a draw of the other would not, and a state's
     /// `finish_pipeline` makes both forms' main `VkPipeline`s. The two forms' makes share nothing
-    /// but the device's pipeline cache, which creating threads share (`crate::cache`), so the
-    /// other form's runs on one helper thread that lives only for this make, with
-    /// [`COMPILE_STACK`](crate::device::COMPILE_STACK), beside this form's
-    /// on the calling thread, and the make takes as long as the longer of the two. Where the
+    /// but the device's pipeline cache, which creating threads share (`crate::cache`), so while no
+    /// other `VkPipeline` is being made, the other form's runs on one helper thread that lives only
+    /// for this make, with [`COMPILE_STACK`](crate::device::COMPILE_STACK), beside this form's
+    /// on the calling thread, and the make takes as long as the longer of the two. Where others are
+    /// being made, whose threads have the processors and the driver's cache busy already, or the
     /// helper cannot start, the calling thread makes the other form after its own. Where the
     /// other's fails, this form's is given back and the error answered; where this form's fails,
     /// the other's stays in its cell.
@@ -4016,20 +4075,26 @@ impl RenderCompiled {
             let make = || self.formed(|| self.make_twinned(class, raster, !inputs));
             self.ahead(cells, (class, raster), make)
         };
-        let (made, other) = std::thread::scope(|scope| {
-            let helper = std::thread::Builder::new()
-                .name("m2v-form".into())
-                .stack_size(crate::device::COMPILE_STACK)
-                .spawn_scoped(scope, other);
+        let spawn_helper = self.core.caches.creating() == 0 || self.meeting_held();
+        let (made, other) = if spawn_helper {
+            std::thread::scope(|scope| {
+                let helper = std::thread::Builder::new()
+                    .name("m2v-form".into())
+                    .stack_size(crate::device::COMPILE_STACK)
+                    .spawn_scoped(scope, other);
+                let made = self.formed(|| self.make_twinned(class, raster, inputs));
+                let other = match helper {
+                    Ok(helper) => {
+                        (helper.join()).unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    }
+                    Err(_) => other(),
+                };
+                (made, other)
+            })
+        } else {
             let made = self.formed(|| self.make_twinned(class, raster, inputs));
-            let other = match helper {
-                Ok(helper) => {
-                    (helper.join()).unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                }
-                Err(_) => other(),
-            };
-            (made, other)
-        });
+            (made, other())
+        };
         match (made, other) {
             (Ok(made), Ok(())) => Ok(made),
             (Ok(made), Err(error)) => {
@@ -4037,6 +4102,18 @@ impl RenderCompiled {
                 Err(error)
             }
             (Err(error), _) => Err(error),
+        }
+    }
+
+    /// Whether the test synchronization hook [`Meeting`] is active for this content.
+    fn meeting_held(&self) -> bool {
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        {
+            self.meeting.held.load(Relaxed)
+        }
+        #[cfg(not(all(test, any(m2v_gpu, m2v_cpu_icd))))]
+        {
+            false
         }
     }
 

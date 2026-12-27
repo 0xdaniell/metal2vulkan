@@ -651,26 +651,22 @@ pub(crate) fn heap_element(
 
 /// [`heap_element`] of a texel access of a sampler's: where `padded`, the null element for a
 /// handle that names a padded plane ([`padded_mark`]), whose unsigned image a `float` access may
-/// not reach and whose value the site replaces with the plane's own. `index`, where given, stands
-/// for the handle's own element.
+/// not reach and whose value the site replaces with the plane's own.
 pub(crate) fn sampled_heap_element(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     (group, handle): (u32, ValueId),
     padded: bool,
-    index: Option<SValue>,
 ) -> BResult<HeapElement> {
+    if !padded {
+        return heap_element(cx, fb, group, handle);
+    }
     let declared = heap_declared(cx, group)?;
     let h = crate::lower::access::handle::heap_value(cx, fb, handle)?;
-    let mut element = match index {
-        Some(index) => index,
-        None => heap_element_index(cx, fb, h)?,
-    };
-    if padded {
-        let plane = padded_mark(fb, h)?;
-        let null = u32s(fb, 1, 0)?;
-        element = fb.select(plane, null, element)?;
-    }
+    let element = heap_element_index(cx, fb, h)?;
+    let plane = padded_mark(fb, h)?;
+    let null = u32s(fb, 1, 0)?;
+    let element = fb.select(plane, null, element)?;
     heap_element_at(cx, fb, declared, (element, h))
 }
 
@@ -883,7 +879,7 @@ pub(crate) fn image_ref_live(
             else {
                 return Err(cx.fail(format!("heap group {group} is not declared")));
             };
-            let h = cx.operand(fb, handle)?;
+            let h = crate::lower::access::handle::heap_value(cx, fb, handle)?;
             let element = heap_element_index(cx, fb, h)?;
             occupancy_live(cx, fb, occupancy_base_for(&decl), element)
         }

@@ -201,6 +201,16 @@ const RECORD: &[u8; 8] = b"m2vrndr2";
 /// The length of a render content's record ([`record_bytes`]): its first bytes, two versions, the
 /// descriptor's key, three stages of a tag and a digest each, and the checksum.
 pub(crate) const RECORD_LEN: usize = 8 + 4 + 4 + 32 + 3 * 33 + 8;
+/// The first bytes of a render content's observed secondary topologies file.
+const TOPOLOGIES: &[u8; 8] = b"m2vtopo1";
+/// The length of a render content's observed secondary topologies file ([`topology_bytes`]):
+/// magic, semantics version, content digest, observed topology bitmask, and checksum.
+pub(crate) const TOPOLOGY_LEN: usize = 8 + 4 + 32 + 1 + 8;
+/// Observed secondary topology bit for `LINE_LIST` at default raster state.
+pub(crate) const TOPOLOGY_LINES: u8 = 1 << 0;
+/// Observed secondary topology bit for `POINT_LIST` at default raster state.
+pub(crate) const TOPOLOGY_POINTS: u8 = 1 << 1;
+const TOPOLOGY_ALL: u8 = TOPOLOGY_LINES | TOPOLOGY_POINTS;
 /// The directory, under a generation, the store writes each file in before it renames it into its
 /// own ([`write_through`]).
 pub(crate) const NEW: &str = "new";
@@ -1528,6 +1538,38 @@ fn recorded_stage(bytes: &[u8]) -> Option<(Option<Hash256>, &[u8])> {
     Some((stage, rest))
 }
 
+/// The observed secondary topologies file for a render content of content digest `digest`:
+/// [`TOPOLOGIES`], the translator's semantics version, `digest`, the non-zero bitmask
+/// (`TOPOLOGY_LINES` / `TOPOLOGY_POINTS`), and the [`checksum`] of all preceding bytes.
+pub(crate) fn topology_bytes(digest: &Hash256, mask: u8) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(TOPOLOGY_LEN);
+    bytes.extend_from_slice(TOPOLOGIES);
+    bytes.extend_from_slice(&SEMANTICS_VERSION.to_le_bytes());
+    bytes.extend_from_slice(digest);
+    bytes.push(mask & TOPOLOGY_ALL);
+    let sum = checksum(&bytes);
+    bytes.extend_from_slice(&sum.to_le_bytes());
+    bytes
+}
+
+/// The observed secondary topologies bitmask `bytes` record for `digest`, or `None` if malformed,
+/// for another digest/version, empty, or containing unknown bits.
+pub(crate) fn read_topologies(bytes: &[u8], digest: &Hash256) -> Option<u8> {
+    let (body, sum) = bytes.split_last_chunk::<8>()?;
+    let (magic, rest) = body.split_first_chunk::<8>()?;
+    let (semantics, rest) = rest.split_first_chunk::<4>()?;
+    let (key, rest) = rest.split_first_chunk::<32>()?;
+    let (&mask, rest) = rest.split_first()?;
+    (rest.is_empty()
+        && magic == TOPOLOGIES
+        && u32::from_le_bytes(*semantics) == SEMANTICS_VERSION
+        && key == digest
+        && mask != 0
+        && (mask & !TOPOLOGY_ALL) == 0
+        && u64::from_le_bytes(*sum) == checksum(body))
+    .then_some(mask)
+}
+
 /// A device's caches: the lowerings in the store, and the `VkPipelineCache` every `VkPipeline`
 /// is made through, in parts.
 pub(crate) struct Caches {
@@ -1915,6 +1957,20 @@ pub(crate) fn keep_record(
     );
 }
 
+/// Hands the observed secondary topologies bitmask (`TOPOLOGY_LINES` / `TOPOLOGY_POINTS`) for a
+/// render content of content digest `digest` to the cache thread, to keep under `renders/`.
+pub(crate) fn keep_topologies(core: &Core, digest: &Hash256, mask: u8) {
+    let mask = mask & TOPOLOGY_ALL;
+    if mask == 0 {
+        return;
+    }
+    keep(
+        core,
+        Caches::topology_file(digest),
+        topology_bytes(digest, mask),
+    );
+}
+
 /// Hands `bytes` to the cache thread, to write as `file` in the store ([`keep_translation`]).
 fn keep(core: &Core, file: String, bytes: Vec<u8>) {
     let Some(store) = &core.caches.store else {
@@ -2226,7 +2282,6 @@ impl Caches {
     }
 
     /// Creations that have not ended, those waiting for [`Caches::creations`] among them.
-    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn creating(&self) -> usize {
         self.creating.load(SeqCst)
     }
@@ -2399,6 +2454,23 @@ impl Caches {
     pub(crate) fn record(&self, content: &Hash256, extended: bool) -> Option<Lowerings> {
         let file = Caches::record_file(content, extended);
         (self.store.as_ref()?).get(&file, |bytes| read_record(bytes, content))
+    }
+
+    /// The file, under a generation, holding observed secondary topologies for a render content
+    /// of content digest `digest`.
+    pub(crate) fn topology_file(digest: &Hash256) -> String {
+        format!("{RENDERS}/{}-topo", hex(digest))
+    }
+
+    /// The observed secondary topologies bitmask for `digest`, or `0` if none is persisted.
+    pub(crate) fn topologies(&self, digest: &Hash256) -> u8 {
+        let Some(store) = self.store.as_ref() else {
+            return 0;
+        };
+        let file = Caches::topology_file(digest);
+        store
+            .get(&file, |bytes| read_topologies(bytes, digest))
+            .unwrap_or(0)
     }
 
     /// What `decode` makes of the bytes kept for a lowered kernel of key digest `key`, where they

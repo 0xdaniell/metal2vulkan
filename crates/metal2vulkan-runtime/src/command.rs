@@ -2456,7 +2456,9 @@ impl Building {
                 false => self.resume(),
             }
         }
-        if self.nothing_for_gpu() {
+        // After loss the submit thread retires this without submitting it. Leave the
+        // recording for its pool reset: even vkEndCommandBuffer can crash a lost driver.
+        if self.nothing_for_gpu() || self.device.core().work.lost() {
             return Ok(());
         }
         if self.last().command.is_none() {

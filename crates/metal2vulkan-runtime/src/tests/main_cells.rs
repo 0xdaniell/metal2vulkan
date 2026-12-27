@@ -217,3 +217,56 @@ fn kinds_hold_their_handles_beside_each_functions_state() {
         }
     }
 }
+
+#[test]
+fn a_contents_record_is_named_by_all_it_is_made_for() {
+    use crate::kernel_map::{Chroma, Kinds, Layered, MadeFor, SlotForm};
+    use crate::render::variant_digest;
+
+    let own = MadeFor::default();
+    let mut aliased = MadeFor::default();
+    aliased.aliases.slots[1].push(SlotForm {
+        slot: 3,
+        alias: None,
+        swizzle: None,
+    });
+    let made_for = [
+        MadeFor {
+            layered: Layered {
+                arrays: 1,
+                ..own.layered
+            },
+            ..own.clone()
+        },
+        MadeFor {
+            words: 1 << 32,
+            ..own.clone()
+        },
+        aliased,
+        MadeFor::of(Chroma {
+            planes: [0, 8],
+            ..own.chroma
+        }),
+        MadeFor::of(Chroma {
+            kinds: Kinds::default().extended(true),
+            planes: [0, 8],
+            ..own.chroma
+        }),
+        MadeFor {
+            placed: true,
+            ..own.clone()
+        },
+        own.clone(),
+    ];
+    let mut names = vec![[0x42; 32], [0x43; 32]];
+    names.push(variant_digest(&[0x43; 32], &own, true));
+    for made_for in &made_for {
+        for records in [false, true] {
+            names.push(variant_digest(&[0x42; 32], made_for, records));
+        }
+    }
+    let count = names.len();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), count);
+}

@@ -232,6 +232,59 @@ fn a_record_reads_only_as_its_own_content_s() {
 }
 
 #[test]
+fn observed_topologies_round_trip_and_validate() {
+    use crate::cache::{
+        read_topologies, topology_bytes, TOPOLOGY_LEN, TOPOLOGY_LINES, TOPOLOGY_POINTS,
+    };
+
+    let content = digest(11);
+    for mask in [
+        TOPOLOGY_LINES,
+        TOPOLOGY_POINTS,
+        TOPOLOGY_LINES | TOPOLOGY_POINTS,
+    ] {
+        let bytes = topology_bytes(&content, mask);
+        assert_eq!(bytes.len(), TOPOLOGY_LEN);
+        assert_eq!(read_topologies(&bytes, &content), Some(mask));
+        assert_eq!(read_topologies(&bytes, &digest(12)), None, "another digest");
+        for bit in 0..TOPOLOGY_LEN * 8 {
+            let mut flipped = bytes.clone();
+            flipped[bit / 8] ^= 1 << (bit % 8);
+            assert_eq!(read_topologies(&flipped, &content), None, "bit {bit}");
+        }
+    }
+    // Mask 0 and unknown bits are rejected even with a valid checksum.
+    let mut bad = topology_bytes(&content, TOPOLOGY_LINES);
+    for bad_mask in [0u8, 1 << 2, 0xff] {
+        bad[44] = bad_mask;
+        let sum = checksum(&bad[..TOPOLOGY_LEN - 8]).to_le_bytes();
+        bad[TOPOLOGY_LEN - 8..].copy_from_slice(&sum);
+        assert_eq!(
+            read_topologies(&bad, &content),
+            None,
+            "mask {bad_mask:#x} refused"
+        );
+    }
+
+    // Store lookup uses the renders/ directory index: an absent content makes zero opens once listed.
+    let scratch = Scratch::new("store-topologies");
+    let store = Store::open(scratch.0.clone(), 4096, Counters::new(), Versions::BUILT);
+    let file = Caches::topology_file(&content);
+    let bytes = topology_bytes(&content, TOPOLOGY_LINES | TOPOLOGY_POINTS);
+    assert!(store.put(&file, &bytes));
+    store.list();
+    assert_eq!(
+        store.get(&file, |b| read_topologies(b, &content)),
+        Some(TOPOLOGY_LINES | TOPOLOGY_POINTS)
+    );
+    let missing = Caches::topology_file(&digest(99));
+    let before_opens = store.file_opens.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(store.get(&missing, |b| read_topologies(b, &digest(99))), None);
+    let after_opens = store.file_opens.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(before_opens, after_opens, "listed store skips absent -topo file");
+}
+
+#[test]
 fn a_hit_in_old_moves_into_young_and_outlives_the_next_generation() {
     let scratch = Scratch::new("store-old");
     let store = Store::open(scratch.0.clone(), 1000, Counters::new(), Versions::BUILT);

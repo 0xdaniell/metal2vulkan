@@ -3264,7 +3264,7 @@ pub(crate) mod on_device {
             // Hold execution on the GPU. A Metal event wait holds the submission on the host.
             let core = device.core();
             let gate = crate::complete::timeline(&core.device).expect("a timeline semaphore");
-            core.work.hold_next(gate, 1);
+            (core.work).hold_next(crate::submit::HoldAt::First, gate, 1);
             let first = submit(&source, &color).expect("the first draw was submitted");
             // Submit the changed occupancy word while the draw reading slot 4096 is pending.
             let second = source

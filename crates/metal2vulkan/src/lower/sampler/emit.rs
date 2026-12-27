@@ -12,7 +12,7 @@ use crate::spirv::error::{BResult, BuildError, OperandRule};
 use crate::spirv::ids::{GlobalId, Value as SValue};
 use crate::spirv::ir::{
     BinOp, Constant, Contraction, ConvOp, DerivOp, GlslOp, ImageOperands, ImageQuery, MemAccess,
-    QuadDirection, Type as SType, UnOp,
+    Type as SType, UnOp,
 };
 
 use crate::air::ir::ValueId;
@@ -569,7 +569,7 @@ pub(super) fn sampled_image(
     fb: &mut FunctionBuilder<'_>,
     source: Source,
 ) -> BResult<(SValue, CombinedImage)> {
-    let (parts, image) = sampled_parts(cx, fb, source, false, None)?;
+    let (parts, image) = sampled_parts(cx, fb, source, false)?;
     Ok((fb.sampled_image(parts.img, parts.sampler)?, image))
 }
 
@@ -602,7 +602,6 @@ pub(super) fn sampled_parts(
     fb: &mut FunctionBuilder<'_>,
     source: Source,
     padded: bool,
-    index: Option<SValue>,
 ) -> BResult<(Parts, CombinedImage)> {
     match source {
         Source::Combined(key) => {
@@ -622,7 +621,7 @@ pub(super) fn sampled_parts(
         // array of the use, as a texture slot's sampling reads it.
         Source::Heap { handle, key } => {
             let use_ = heap_use(cx, key.group, key.compare)?;
-            let element = sampled_heap_element(cx, fb, (key.group, handle), padded, index)?;
+            let element = sampled_heap_element(cx, fb, (key.group, handle), padded)?;
             let sampler = identity_sampler(cx, fb, key.sampler, use_)?;
             Ok(of_element(&element, sampler))
         }
@@ -633,7 +632,7 @@ pub(super) fn sampled_parts(
         } => {
             let use_ = heap_use(cx, key.group, key.compare)?;
             let g = sampler_array(cx, use_)?;
-            let element = sampled_heap_element(cx, fb, (key.group, handle), padded, index)?;
+            let element = sampled_heap_element(cx, fb, (key.group, handle), padded)?;
             let sampler = heap_sampler(cx, fb, sampler, g)?;
             Ok(of_element(&element, sampler))
         }
@@ -647,7 +646,7 @@ pub(super) fn sampled_parts(
         } => {
             let use_ = heap_use(cx, key.group, key.compare)?;
             let g = sampler_array(cx, use_)?;
-            let element = sampled_heap_element(cx, fb, (key.group, handle), padded, index)?;
+            let element = sampled_heap_element(cx, fb, (key.group, handle), padded)?;
             let index = identity_element(cx, fb, sampler, key, use_)?;
             let base = fb.module().global_value(g)?;
             let p = fb.access_chain_non_uniform(base, index)?;
@@ -747,13 +746,13 @@ pub fn sampling_value(
     Ok(value)
 }
 
-/// The sampled index and its occupancy bit in set 1 binding 7,
+/// Whether the element `source` samples holds an image, by its occupancy bit in set 1 binding 7;
 /// `None` on devices with native `nullDescriptor`.
-fn source_occupancy(
+fn source_live(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     source: Source,
-) -> BResult<Option<(SValue, SValue)>> {
+) -> BResult<Option<SValue>> {
     if cx.decl.families.texture.occupancy.is_none() {
         return Ok(None);
     }
@@ -763,37 +762,16 @@ fn source_occupancy(
         Source::Heap { handle, .. }
         | Source::HeapSampler { handle, .. }
         | Source::HeapArray { handle, .. } => {
-            let h = cx.operand(fb, handle)?;
+            let h = crate::lower::access::handle::heap_value(cx, fb, handle)?;
             heap_element_index(cx, fb, h)?
         }
     };
-    let live = occupancy_live(
+    occupancy_live(
         cx,
         fb,
         crate::pipeline::OCCUPANCY_SAMPLED_WORD_BASE,
         element,
-    )?;
-    Ok(live.map(|live| (element, live)))
-}
-
-/// OpImageQueryLod needs the coordinates of the entire quad. Fill missing lanes with a
-/// live image of the same type, first across each row and then between rows. Index zero
-/// is reserved, so the resulting guard skips exactly the quads with no live image.
-fn quad_lod_index(
-    fb: &mut FunctionBuilder<'_>,
-    element: SValue,
-    live: SValue,
-) -> BResult<(SValue, SValue)> {
-    let zero = fb.u32_const(0)?;
-    let zero = fb.module().const_value(zero)?;
-    let mut index = fb.select(live, element, zero)?;
-    let mut any = live;
-    for dir in [QuadDirection::Horizontal, QuadDirection::Vertical] {
-        let other = fb.group_quad_swap(index, dir)?;
-        index = fb.select(any, index, other)?;
-        any = fb.binary(BinOp::INotEqual, index, zero)?;
-    }
-    Ok((any, index))
+    )
 }
 
 /// The implicit-level sample `s` where the pixels of a quad may name different textures or samplers
@@ -853,88 +831,44 @@ pub(super) fn sampled_value<'c>(
     s: &Sampling,
     grads: Option<(SValue, SValue)>,
 ) -> BResult<SValue> {
-    if let Some((element, live)) = source_occupancy(cx, fb, s.source)? {
-        let heap = s.source.heap_element().is_some();
-        let quad_lod = heap && matches!(s.op, SampleOp::Lod { .. });
-        let (guard, index) = match quad_lod {
-            true => {
-                let (any, index) = quad_lod_index(fb, element, live)?;
-                (any, Some(index))
-            }
-            false => (live, None),
-        };
-        // For a heap handle whose occupancy condition may be non-uniform across a fragment quad,
-        // hoist implicit derivatives before branching so the sample inside the live arm uses
-        // explicit gradients.
-        let mut owned = None;
-        let mut grads = grads;
-        if heap && grads.is_none() && cx.plan.stage == crate::pipeline::sym::Stage::Fragment {
-            if let SampleOp::Sample {
-                lod: Lod::Implicit { bias, .. },
-                dref,
-                min_lod,
-                offset,
-            } = &s.op
-            {
-                let h = Hoist {
-                    coord: s.coord,
-                    lanes: s.lanes,
-                    bias: *bias,
-                };
-                grads = Some(hoisted_gradients(cx, fb, &h)?);
-                let mut cloned = s.clone();
-                cloned.op = SampleOp::Sample {
-                    lod: Lod::Hoisted,
-                    dref: *dref,
-                    min_lod: *min_lod,
-                    offset: offset.clone(),
-                };
-                owned = Some(cloned);
-            }
-        }
-        let s_ref: &Sampling = owned.as_ref().unwrap_or(s);
+    if let Some(live) = source_live(cx, fb, s.source)? {
+        // One answer over a quad wherever the device takes the level from its derivatives: a
+        // handle its pixels may differ in has its gradients taken already, or its query asked
+        // for each lane's ([`Mixed`]).
         let then: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
-            let v = sampled_value_live(cx, fb, s_ref, grads, index)?;
+            let v = sampled_value_live(cx, fb, s, grads)?;
             Ok(ArmEnd::FallThrough(vec![v]))
         });
         let zero: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
-            let z = zero_of_demote(cx, fb, &s_ref.result)?;
+            let z = zero_of_demote(cx, fb, &s.result)?;
             Ok(ArmEnd::FallThrough(vec![z]))
         });
-        let Merged(merged) = fb.if_(cx, guard, then, Some(zero))?;
+        let Merged(merged) = fb.if_(cx, live, then, Some(zero))?;
         let [v] = merged[..] else {
             return Err(cx.fail("a guarded sampling without its merged value"));
         };
-        // A lane whose own image is not live queried a live neighbour's.
-        if !quad_lod {
-            return Ok(v);
-        }
-        let ty = fb.value_ty(v)?;
-        let zero = fb.module().constant(Constant::Null { ty })?;
-        let zero = fb.module().const_value(zero)?;
-        return fb.select(live, v, zero);
+        return Ok(v);
     }
-    sampled_value_live(cx, fb, s, grads, None)
+    sampled_value_live(cx, fb, s, grads)
 }
 
 /// [`sampled_value`] of a sampling `s` whose element holds an image, or whose device reads zero of
-/// one that holds none. `index` replaces a heap handle's own element ([`quad_lod_index`]).
+/// one that holds none.
 fn sampled_value_live<'c>(
     cx: &mut EmitCx<'c>,
     fb: &mut FunctionBuilder<'_>,
     s: &Sampling,
     grads: Option<(SValue, SValue)>,
-    index: Option<SValue>,
 ) -> BResult<SValue> {
     let (Some(_), Some((group, handle))) = (s.padded, s.source.heap_element()) else {
-        return sampled_native(cx, fb, s, grads, index);
+        return sampled_native(cx, fb, s, grads);
     };
     let h = crate::lower::access::handle::heap_value(cx, fb, handle)?;
     let slopes = super::extended::padded_slopes(cx, fb, s, grads)?;
     // The device's sample keeps its place, so an implicit level's derivatives stay in the
     // fragment's uniform control flow: of the null element where the handle names a plane, whose
     // value the plane's own replaces.
-    let native = sampled_native(cx, fb, s, grads, index)?;
+    let native = sampled_native(cx, fb, s, grads)?;
     let test = crate::lower::texture::padded_mark(fb, h)?;
     let plane: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
         let v = super::extended::padded_sample(cx, fb, s, (group, h), slopes)?;
@@ -955,9 +889,8 @@ fn sampled_native(
     fb: &mut FunctionBuilder<'_>,
     s: &Sampling,
     grads: Option<(SValue, SValue)>,
-    index: Option<SValue>,
 ) -> BResult<SValue> {
-    let (parts, image) = sampled_parts(cx, fb, s.source, s.padded.is_some(), index)?;
+    let (parts, image) = sampled_parts(cx, fb, s.source, s.padded.is_some())?;
     let si = fb.sampled_image(parts.img, parts.sampler)?;
     if let SampleOp::QueryLevel { min } = &s.op {
         return query_level(cx, fb, si, *min);
