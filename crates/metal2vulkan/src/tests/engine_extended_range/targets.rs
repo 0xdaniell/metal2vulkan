@@ -630,7 +630,8 @@ fn fragment_outputs_to_unorm_targets_write_codes() {
                     let inputs = fragment_inputs(&r, &p);
                     let compiled = compile_with(&bc, entry, &p, &inputs);
                     let destination_alpha = (four || planes) && name == "destination-over";
-                    if destination_alpha && !srgb && stem == "moltenvk-m3" {
+                    // (The function blends all of the four-code twin, and reads it for either.)
+                    if (destination_alpha || four && srgb) && stem == "moltenvk-m3" {
                         match compiled {
                             Err(e) => super::blended_pipelines::lacks_fetch(&e, &what),
                             other => panic!("{what}: {:?}", other.map(|_| ())),

@@ -457,14 +457,6 @@ pub struct SimdPlan {
     pub quad_free: bool,
 }
 
-impl SimdPlan {
-    pub(crate) fn require_quad_swaps(&mut self) {
-        self.direct_ops = self.direct_ops.union(OpBits::QUAD);
-        self.cluster_ops = self.cluster_ops.union(OpBits::QUAD);
-        self.groups = true;
-    }
-}
-
 /// Whether every cross-lane operation of a function stays inside its quad: some group operation,
 /// each of quad scope and none a fill past its quad ([`group::wide_fill`]), and no simdgroup-scope
 /// operation, multiply-add, barrier or fence (a threadgroup barrier may order memory at that

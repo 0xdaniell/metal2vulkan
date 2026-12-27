@@ -1882,11 +1882,6 @@ fn select_one(
             )
         }
         TexOp::CalculateLod { clamped } if fragment => {
-            if matches!(image, ImageRef::Heap { .. })
-                && !cx.profile.fields().descriptors.null_descriptor
-            {
-                cx.families.simd.require_quad_swaps();
-            }
             (SampleOp::Lod { clamped }, None, None, true)
         }
         // MSL leaves `calculate_*_lod` undefined outside a fragment function (MSL 6.13), of every

@@ -66,6 +66,7 @@ use crate::air::abi::{AbiInt, Builtin, ParamBinding, ParamRole};
 use crate::air::intrinsics::{AirIntrinsic, Fragment};
 use crate::air::ir::{Callee, Inst, InstId, InstKind, Value, ValueId};
 use crate::budget::Meter;
+use crate::device::subgroup::OpBits;
 use crate::error::{Attachment, Error, Feature, ImageblockCause, LowerFamily, Unsupported};
 use crate::lower::arith::legal::{form_on, FloatFmt, Form, Held};
 use crate::lower::arith::ops;
@@ -341,7 +342,10 @@ pub fn finish(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
     }
     if !quad_exits.is_empty() {
         // The exits' quad swaps are quad operations of the simd family's class.
-        cx.families.simd.require_quad_swaps();
+        let simd = &mut cx.families.simd;
+        simd.direct_ops = simd.direct_ops.union(OpBits::QUAD);
+        simd.cluster_ops = simd.cluster_ops.union(OpBits::QUAD);
+        simd.groups = true;
     }
     // The requirement is the feature alone: a Vulkan 1.3 device has it in core, and below 1.3
     // the description lists it only with its extension.

@@ -212,8 +212,9 @@ fn wide_gamut_client_pipelines_blend_the_codes_or_are_refused() {
                                             && [color, alpha].iter().any(|f| second.contains(f))
                                     }
                                 };
+                                // (The clear reads no destination, and the twin's is the function's.)
                                 if shader
-                                    && !twin
+                                    && name != "clear"
                                     && !mask.is_empty()
                                     && matches!(stem, "runtime-floor" | "moltenvk-m3")
                                 {
@@ -271,12 +272,17 @@ fn wide_gamut_client_pipelines_blend_the_codes_or_are_refused() {
         }
     }
     // Of the twelve blends of the linear format, five require a fetch in place on MoltenVK.
-    // On the floor all but clear and plus require one. An empty mask drops it.
+    // On the floor all but clear and plus require one. The function computes all of the twin's,
+    // and all but clear require one on either. An empty mask drops it.
     let shapes = depth_stencil.len() * 2 * 2;
     let all = blends.len() * 2 * shapes;
-    assert_eq!(made_count, FORMATS.len() * VENUES.len() * all - 5 * shapes);
-    assert_eq!(no_read, (5 + 10) * shapes);
-    assert_eq!(floor_count, FORMATS.len() * all - 10 * shapes);
+    let twins = blends.len() - 1;
+    assert_eq!(
+        made_count,
+        FORMATS.len() * VENUES.len() * all - (5 + twins) * shapes
+    );
+    assert_eq!(no_read, (5 + 10 + 2 * twins) * shapes);
+    assert_eq!(floor_count, FORMATS.len() * all - (10 + twins) * shapes);
 }
 
 /// A pipeline without a fragment function and one whose function writes no color (depth alone)
@@ -363,8 +369,8 @@ fn unwritten_and_masked_extended_range_attachments_are_made() {
     assert_eq!(made_count, FORMATS.len() * VENUES.len() * shapes * 2);
 }
 
-/// On the runtime's floor `BGRA10_XR_sRGB` blends in the function wherever its image is a color
-/// attachment, which the floor's description lacks. For `BGRA10_XR` there the function cannot read the destination for source-over and Vulkan lacks
+/// On the runtime's floor `BGRA10_XR_sRGB` blends in the function, which needs the destination as an
+/// input attachment. For `BGRA10_XR` there the function cannot read the destination for source-over and Vulkan lacks
 /// the image for plus. Adding the image allows plus. Adding `dualSrcBlend` too allows
 /// source-over with a second output. The unwritten attachment takes no blend on either.
 #[test]
@@ -407,14 +413,13 @@ fn the_floor_blends_bgra10_xr_codes_and_its_twin_in_the_function() {
             Err(e) => lacks_fetch(&e, &what),
             other => panic!("{what}: {:?}", other.map(|_| ())),
         }
-        for (pf, blended) in [
-            (PixelFormat::BGRA10XR, true),
-            (PixelFormat::BGRA10XRSRGB, false),
-        ] {
-            match compile(&floor, pf, plus, Some(fill)) {
-                Err(Error::Unsupported(u)) => floor_lacks_the_image(&u, &what, blended),
-                other => panic!("{what} {pf:?} plus: {:?}", other.map(|_| ())),
-            }
+        match compile(&floor, PixelFormat::BGRA10XR, plus, Some(fill)) {
+            Err(Error::Unsupported(u)) => floor_lacks_the_image(&u, &what, true),
+            other => panic!("{what} plus: {:?}", other.map(|_| ())),
+        }
+        match compile(&floor, PixelFormat::BGRA10XRSRGB, plus, Some(fill)) {
+            Err(e) => lacks_fetch(&e, &what),
+            other => panic!("{what} twin plus: {:?}", other.map(|_| ())),
         }
     }
     for (dev, dual) in [(paired, true), (single, false)] {
@@ -428,11 +433,8 @@ fn the_floor_blends_bgra10_xr_codes_and_its_twin_in_the_function() {
                         let b = a.blend.expect("a blend");
                         assert_eq!(b.dst_color, vk::BlendFactor::ONE_MINUS_SRC1_ALPHA, "{what}");
                     }
-                    (PixelFormat::BGRA10XR, false, Err(e)) => lacks_fetch(&e, &what),
-                    (PixelFormat::BGRA10XRSRGB, _, Ok(pipe)) => {
-                        let a = pipe.graphics.color_attachments[0].expect("attachment");
-                        assert!(a.blend.is_none(), "{what}");
-                    }
+                    (PixelFormat::BGRA10XR, false, Err(e))
+                    | (PixelFormat::BGRA10XRSRGB, _, Err(e)) => lacks_fetch(&e, &what),
                     (_, _, other) => panic!("{what}: {:?}", other.map(|_| ())),
                 }
                 if pf == PixelFormat::BGRA10XR {
