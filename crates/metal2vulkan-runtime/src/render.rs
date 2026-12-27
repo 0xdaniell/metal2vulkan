@@ -2117,9 +2117,9 @@ pub(crate) fn render_state_of(
 /// its attributes itself ([`RenderPipelineState::folded`]), counted
 /// ([`Metrics::depth_range_twins`](crate::Metrics::depth_range_twins),
 /// [`Metrics::viewport_twins`](crate::Metrics::viewport_twins),
-/// [`Metrics::pulled_twins`](crate::Metrics::pulled_twins)). The device's map of contents keeps each under the descriptor's key with them, and the cache directory neither
-/// reads nor keeps such a content's record: a record is a state's own content's, one with that map
-/// and one without. Where `asked` is an encoder's, the lookup counts in
+/// [`Metrics::pulled_twins`](crate::Metrics::pulled_twins)). The device's map of contents keeps each under the descriptor's key with them, and the cache directory
+/// its record: a state's own content's by the descriptor's digest, one with that map and one
+/// without, any other's by [`variant_digest`]. Where `asked` is an encoder's, the lookup counts in
 /// [`Metrics::content_lookups_at_encode`](crate::Metrics), and a content made here counts in
 /// [`Metrics::translations_at_encode`](crate::Metrics), and one for `chroma`'s 4:2:2 textures in
 /// [`Metrics::chroma_contents`](crate::Metrics) too, and for its textures held in two planes in
@@ -2153,19 +2153,20 @@ fn render_pipeline_state(
                 core.counters.count(Metric::TwoPlaneContents);
             }
             let made = (|| -> Result<Arc<RenderCompiled>, Error> {
-                let content = key.pipeline.digest();
-                // A content for a pass's 2D arrays or for its draws' bindings or viewport has no
-                // record of its own, nor has one that reads its commands' records, whose name
-                // would be that of the state's content under the device's other form of executions.
-                let own = key.made_for.is_own() && !reads_records(core, descriptor);
-                let content = (content, chroma.kinds.maps());
-                let record = match own {
-                    true => recorded(core, descriptor, content),
-                    false => None,
+                let digest = key.pipeline.digest();
+                let records = reads_records(core, descriptor);
+                let variant;
+                let content = match key.made_for.is_own() && !records {
+                    true => (digest, chroma.kinds.maps()),
+                    false => {
+                        variant = variant_digest(digest, &key.made_for, records);
+                        (&variant, false)
+                    }
                 };
-                // The lowerings a record names, or those made now, which a content of its own
-                // keeps in its record, its no inputs form's fragment lowering with them where
-                // it needs one ([`RenderCompiled::bare`]).
+                let record = recorded(core, descriptor, content);
+                // The lowerings a record names, or those made now, which the content keeps in its
+                // record, its no inputs form's fragment lowering with them where it needs one
+                // ([`RenderCompiled::bare`]).
                 let (lowered, bare, mut lowerings, kept) = match record {
                     Some((lowered, bare, lowerings)) => (lowered, bare, lowerings, true),
                     None => {
@@ -2185,7 +2186,7 @@ fn render_pipeline_state(
                         (lowerings.bare, bared) = (made.fragment, true);
                         Ok(bare)
                     })?;
-                if own && (!kept || bared) {
+                if !kept || bared {
                     cache::keep_record(core, content, &lowerings);
                 }
                 compiled.origin = Origin::render(descriptor, began);
@@ -3237,6 +3238,19 @@ fn lowered_without_inputs(
     let mut descriptor = descriptor.clone();
     descriptor.vertex = lowered.vertex.clone();
     lowered_content(core, &descriptor, made_for, false)
+}
+
+/// The digest that names the record of a content of the state `base` that is not its own: one for
+/// what its draws bind or its pass sets (`made_for`), or one that reads its commands' records
+/// (`records`). Hashed under a tag of its own, so that it is no state's digest.
+pub(crate) fn variant_digest(base: &Hash256, made_for: &MadeFor, records: bool) -> Hash256 {
+    use sha2::{Digest, Sha256};
+    Sha256::new()
+        .chain_update(b"render-variant-v1")
+        .chain_update(base)
+        .chain_update(format!("{made_for:?} {records}"))
+        .finalize()
+        .into()
 }
 
 /// `descriptor` with each `Function` stage the lowering its content's record names, where the
