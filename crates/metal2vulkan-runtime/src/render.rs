@@ -924,6 +924,9 @@ pub(crate) struct RenderCompiled {
     pub(crate) passes: Mutex<Vec<PipelineCall>>,
     /// What the content was made for beside its descriptor, as [`render_pipeline_state`] takes it.
     content: MadeFor,
+    /// Observed secondary topologies (`cache::TOPOLOGY_LINES` / `cache::TOPOLOGY_POINTS`) drawn at
+    /// default raster state, persisted so later runs can pre-warm them in `finish`.
+    observed_topologies: std::sync::atomic::AtomicU8,
 }
 
 /// Metal's `maxTotalThreadgroupsPerMeshGrid` of a mesh descriptor that states 0, as an M3 Max
@@ -3679,6 +3682,7 @@ impl RenderCompiled {
             object_memory: None,
             id: crate::pipeline::CONTENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             content: content.made_for,
+            observed_topologies: std::sync::atomic::AtomicU8::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             meeting: Meeting::default(),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -3707,6 +3711,24 @@ impl RenderCompiled {
                 Ok(Some(nanos)) => self.core.counters.finished(nanos),
                 Ok(None) => {}
                 Err(error) => failed = failed.or(Some(error)),
+            }
+        }
+        // Pre-warm secondary line/point topologies observed in earlier sessions on this cache
+        // directory so their first draws avoid synchronous compilation on the encoding thread.
+        if !self.draws.patches {
+            let mask = self.core.caches.topologies(&self.digest);
+            if mask != 0 {
+                self.observed_topologies.fetch_or(mask, Relaxed);
+                for (bit, class) in [
+                    (cache::TOPOLOGY_LINES, vk::PrimitiveTopology::LINE_LIST),
+                    (cache::TOPOLOGY_POINTS, vk::PrimitiveTopology::POINT_LIST),
+                ] {
+                    if (mask & bit) != 0 && self.named != Some(class) {
+                        let _ = cells
+                            .later_cell(class, Raster::default())
+                            .make_ahead(|| self.make_formed(class, Raster::default(), true));
+                    }
+                }
             }
         }
         match failed {
@@ -3958,9 +3980,26 @@ impl RenderCompiled {
             (T::POINT_LIST, true) => FirstUse::Points,
             _ => FirstUse::Raster,
         };
-        cells
+        let pipeline = cells
             .later_cell(class, raster)
-            .pipeline(counters, site, make)
+            .pipeline(counters, site, make)?;
+        let bit = match site {
+            FirstUse::Lines => cache::TOPOLOGY_LINES,
+            FirstUse::Points => cache::TOPOLOGY_POINTS,
+            _ => 0,
+        };
+        if bit != 0 {
+            let prev = self.observed_topologies.fetch_or(bit, Relaxed);
+            if (prev & bit) == 0 {
+                let on_disk = self.core.caches.topologies(&self.digest);
+                let merged = prev | on_disk | bit;
+                self.observed_topologies.fetch_or(merged, Relaxed);
+                if (on_disk & bit) == 0 {
+                    cache::keep_topologies(&self.core, &self.digest, merged);
+                }
+            }
+        }
+        Ok(pipeline)
     }
 
     /// For the device tests: [`pipeline`](Self::pipeline) for a draw of `topology` at the default
