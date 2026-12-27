@@ -6469,7 +6469,7 @@ pub(crate) mod on_device {
                 Some(report.clone()),
                 "{name}: the reported loss"
             );
-            let ends = || device.core().segment_ends.load(Ordering::SeqCst);
+            let ends = || device.core().stands.segment_ends.load(Ordering::SeqCst);
             let before = ends();
             late.commit().expect("a commit");
             finished(name, &late);
