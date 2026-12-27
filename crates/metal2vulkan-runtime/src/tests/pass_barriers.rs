@@ -251,7 +251,7 @@ const WRITES: &[(&str, &str, Ordered)] = &[
     ("encoder.rs", "record_either", Ordered::Taken),
     ("render_encoder.rs", "begin", Ordered::Marked),
     ("render_encoder.rs", "end", Ordered::Marked),
-    ("render_encoder.rs", "execution_counts", Ordered::Taken),
+    ("render_encoder.rs", "counts_ahead", Ordered::Taken),
     (
         "render_encoder.rs",
         "record_ycbcr_rendering",

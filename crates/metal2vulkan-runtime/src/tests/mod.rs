@@ -31,6 +31,7 @@ mod border;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod budget;
 mod buffer_accesses;
+mod buffer_makes;
 mod cache;
 mod capture_replay;
 mod choice;
@@ -72,6 +73,7 @@ mod depth_stencil_route;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod depth_zeros;
 mod device;
+mod device_dma_buf;
 mod disjoint_overs;
 mod dispatch_tiles;
 mod dma_buf_modifier;
@@ -119,6 +121,7 @@ mod function_tables;
 mod gpu_span;
 mod half_fma;
 mod half_simd_reductions;
+mod handed_back;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod handler_lines;
 mod hazard;
@@ -148,6 +151,7 @@ mod interleave;
 mod interpolation;
 mod interpolation_exact;
 mod kept;
+mod kept_alpha;
 mod kept_libraries;
 mod kernel_map;
 mod kernel_variants;
@@ -173,6 +177,7 @@ mod loaded_pointer_ends;
 mod lock_spread;
 #[cfg(m2v_gpu)]
 mod locks;
+mod loop_regions;
 mod lost_progress;
 mod lost_writes;
 mod lowered;
@@ -185,12 +190,14 @@ mod managed_settle;
 mod memory;
 mod memory_after_reads;
 mod memoryless;
+mod mesh_commands;
 mod mesh_draw;
 mod mesh_state;
 mod min_lod;
 mod mipmaps;
 mod mismatched_varyings;
 mod moltenvk_semaphores;
+mod moments;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod moves_within_a_buffer;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]

@@ -678,6 +678,26 @@ impl<'a> RtSide<'a> {
         let _ = wait;
     }
 
+    /// How many command buffers the case's work was cut into so far, but for those it commits itself.
+    fn pieces_so_far(&self) -> usize {
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        if let Some(cuts) = &self.cuts {
+            return cuts.pieces_so_far();
+        }
+        0
+    }
+
+    /// Those of them from the place `first` on, in the order of the work: of a command buffer the case
+    /// encoded since, what lies ahead of the part it commits itself.
+    fn pieces_from(&self, first: usize) -> Vec<rt::CommandBuffer> {
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        if let Some(cuts) = &self.cuts {
+            return cuts.pieces_from(first);
+        }
+        let _ = first;
+        Vec::new()
+    }
+
     /// Ahead of a case's own commit: commits those that waited for it.
     fn pieces_go(&self) -> Answer<()> {
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -2307,6 +2327,15 @@ impl Side for RtSide<'_> {
         self.highest_signal(values)
     }
 
+    fn shared_event_handle_round_trip(
+        &mut self,
+        label: &str,
+    ) -> Answer<crate::shared_events::EventHandleRoundTrip> {
+        // As for the rising values: no label is kept, so none is set.
+        let _ = label;
+        self.event_handle_round_trip()
+    }
+
     fn shared_event_rises(&mut self, label: &str) -> Answer<crate::shared_events::EventRise> {
         // The runtime keeps no label to set: the side states none, and refuses its read-back.
         let _ = label;
@@ -2326,6 +2355,10 @@ impl Side for RtSide<'_> {
         states: crate::host_writes::States,
     ) -> Answer<crate::host_writes::HostWrites> {
         self.host_writes_behind_wait(states)
+    }
+
+    fn host_writes_beside_the_gpus(&mut self) -> Answer<crate::beside_writes::BesideWrites> {
+        self.writes_beside_the_gpus()
     }
 
     fn event_wait_behind_a_running_signal(
@@ -2546,6 +2579,15 @@ impl Side for RtSide<'_> {
 
     fn mesh_command_buffer(&mut self, commands: &[crate::case::MeshCommand]) -> Answer<Handle> {
         self.mesh_commands(commands)
+    }
+
+    fn execute_mesh_commands(
+        &mut self,
+        targets: &[Handle],
+        commands: Handle,
+        used: &[Handle],
+    ) -> Answer<crate::case::PassOutcome> {
+        self.run_mesh_commands(targets, commands, used)
     }
 
     fn visible_function_table(

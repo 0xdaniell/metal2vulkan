@@ -69,8 +69,8 @@ the last 4,000 for sampler states bound with LOD clamps of their own, which no I
 writes reaches, its sampled-image array 131,072, the last 65,536 the second elements (plus an
 optional 4,096-element fetch tail past `2 * 65,536` for unswizzled `[[color(n)]]` fetches of
 swizzled attachments, and for fetches of a level, slice or cube's face past a texture's first, when the device's update-after-bind limits hold it), and its
-storage-image array 131,072, the last 65,536 the level elements: 4,096
-runs of 16, each the single-level storage views of one texture's levels in order from its first,
+storage-image array 131,072, the last 65,536 the level elements: runs of
+1, 2, 4, 8 or 16, each the single-level storage views of one texture's levels in order from its first,
 which a slot written or read at a level other than the constant 0 indexes. The slot pushes the
 run's first element (`PushField::TextureLevelBase`) beside the texture's level count
 (`PushField::TextureLevels`), and an access at level `l` takes element
@@ -242,7 +242,9 @@ word's bits, bit 30 clear, and its reads answer the image's raw UNORM fields. It
 ## The texture buffer word
 
 `metal2vulkan::metal::resource_word::TextureWord::of_texture_buffer(pixelFormat, width, usage)`:
-the texture word of its format under each channel's own swizzle. Where the format has a word layout,
+the texture word of its format under each channel's own swizzle, whatever the swizzle it was made
+with, which no word of a texture buffer carries: a function that applies it finds it by the ID's
+index (`PushField::TexelSwizzles`, docs/API.md section 5). Where the format has a word layout,
 bit 13 is set and bits 0-11 hold the layout's fields in place of the border texels; a read
 through a sampler of such a texture buffer takes its format's border texels from its code. Every
 other texture buffer's word is its texture word, border texels included:

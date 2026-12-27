@@ -2487,13 +2487,6 @@ side! { pub trait Side {
         after: std::time::Duration,
     ) -> Answer<crate::host_detach::DetachedInHandler> = "detachBacking";
 
-    /// What a shared event's value did, by the rising-value probe ([`crate::shared_events`]):
-    /// `newSharedEvent`, its label, the host's sets, two GPU signals, three host waits, and a
-    /// signal of `u64::MAX`.
-    ///
-    /// One call rather than a dozen, because the facts are a **sequence** — a value that did not
-    /// fall when a lower one was set — and a case cannot state that as independent calls whose
-    /// order nothing fixes.
     /// `newSharedEventHandle` of a shared event, then `newSharedEventWithHandle:` of what it
     /// answered, and what the two events then say about themselves
     /// ([`EventHandleRoundTrip`](crate::shared_events::EventHandleRoundTrip)).
@@ -2510,6 +2503,13 @@ side! { pub trait Side {
         label: &str,
     ) -> Answer<crate::shared_events::EventHandleRoundTrip>;
 
+    /// What a shared event's value did, by the rising-value probe ([`crate::shared_events`]):
+    /// `newSharedEvent`, its label, the host's sets, two GPU signals, three host waits, and a
+    /// signal of `u64::MAX`.
+    ///
+    /// One call rather than a dozen, because the facts are a **sequence** — a value that did not
+    /// fall when a lower one was set — and a case cannot state that as independent calls whose
+    /// order nothing fixes.
     fn shared_event_rises(&mut self, label: &str) -> Answer<crate::shared_events::EventRise>;
 
     /// What the cross-queue wait probe observed ([`crate::event_orders::CrossQueueWait`]): one
@@ -2553,6 +2553,12 @@ side! { pub trait Side {
         &mut self,
         states: crate::host_writes::States,
     ) -> Answer<crate::host_writes::HostWrites>;
+
+    /// What two buffers held behind a command buffer that wrote a box of a texture over each, the
+    /// host having written other rows of them while it ran ([`crate::beside_writes::BesideWrites`]).
+    ///
+    /// One call, because the fact is an order between a host write and a running command buffer.
+    fn host_writes_beside_the_gpus(&mut self) -> Answer<crate::beside_writes::BesideWrites>;
 
     /// What the wait-behind-a-running-signal probe observed
     /// ([`crate::event_orders::WaitBehindRunningSignal`]) on an `MTLSharedEvent` where `shared`,

@@ -173,9 +173,11 @@ rt:Limit	NoCaptureReplay	consumer
 rt:Limit	ReplayAddress	consumer
 rt:Gap	IndirectCommandBuffers:Extension	host	Every test device has `VK_EXT_device_generated_commands`, or `multiDrawIndirect` and `drawIndirectCount`
 rt:Gap	IndirectCommandBuffers:CommandTypes	case indirect-command-buffer-descriptor-properties
+rt:Gap	IndirectCommandBuffers:DrawsAndMeshDraws	case indirect-command-buffer-descriptor-properties
+rt:Gap	IndirectCommandBuffers:MeshStages	case indirect-command-buffer-descriptor-properties
 rt:Gap	IndirectCommandBuffers:TessellationStages	case indirect-commands-copied-by-a-blit-indexed-patch-draws
 rt:Gap	IndirectCommandBuffers:StateAfterExecution	case commands-set-again-behind-their-execution
-rt:Gap	IndirectCommandBuffers:CommandCopies	case commands-set-again-behind-their-execution
+rt:Gap	IndirectCommandBuffers:CommandCopies	case kernel-commands-beside-the-hosts
 rt:Gap	IndirectCommandBuffers:Capacity	host	No test device's `maxIndirectSequenceCount` is below the most commands Metal's page allows a buffer
 rt:Gap	IndirectCommandBuffers:BindCount	metal	Metal's validation layer refuses 32 buffers a command: at most 31 (macOS 27.0.1)
 rt:Gap	IndirectCommandBuffers:UnflaggedState	metal	Metal's validation layer refuses an execution under a state made without `supportIndirectCommandBuffers` (macOS 27.0.1)
@@ -199,7 +201,7 @@ rt:Gap	KernelInput:UniformConstantBuffer	consumer
 rt:Gap	ImageblockLength	case pipeline-facts-compute-imageblock
 rt:Gap	PartialSimdgroups	case simd-groups-beside-threadgroup-memory-of-two-kinds
 rt:Gap	PartialThreadgroups	host ?	a device whose subgroups cannot take the kernel's SIMD-group width
-rt:Gap	TextureBufferSwizzle	case texel-swizzles-r32float
+rt:Gap	TextureBufferSwizzle	consumer	Only a function the consumer compiled without `LoweringInputs::texel_swizzles` is refused; the runtime lowers every other for it
 rt:Gap	TextureFormat	case astc-10x10-hdr
 rt:Gap	ChromaPairsUse:RenderTarget	metal ?	no render pipeline takes the format
 rt:Gap	ChromaPairsUse:Swizzle	case texture-forms-read
@@ -271,8 +273,8 @@ rt:Gap	Draw:DividedBaseInstance	case vertex-step-rate-instances
 rt:Gap	Draw:StencilOutput	case stencil-output
 rt:Gap	Draw:SamplePositions	case interpolated-at-samples-of-custom-positions
 rt:Gap	Draw:VertexStride	consumer
-rt:Gap	Draw:AttachmentRead/StandIn	case a-surface-drawn-and-read-in-one-pass
-rt:Gap	Draw:AttachmentRead/StoredPlane	case two-planes-drawn-and-read-after-a-barrier
+rt:Gap	Draw:AttachmentRead/StandIn	no-oracle	Only a barrier over render targets leaves such a read refused, and Apple's feature set tables say that no Apple GPU supports `MTLBarrierScope.renderTargets`
+rt:Gap	Draw:AttachmentRead/StoredPlane	no-oracle	Only a barrier over render targets leaves such a read refused, and Apple's feature set tables say that no Apple GPU supports `MTLBarrierScope.renderTargets`
 rt:Gap	Draw:AttachmentRead/DepthStencil	metal	An M3 Max's validation layer stops it (macOS 27.0.1): "uses Texture binding at index 0 ... which is also the depth attachment. This may be a conflict as the depth attachment's storeAction == MTLStoreActionStore and depth writes are enabled"
 rt:Gap	Draw:AttachmentRead/ImageWithoutReads	case target-read-through-a-texture-buffer
 rt:Gap	Draw:AttachmentRead/NoShadowView	none	A texture a function reads has a sampled view and an index, and so a view of the shadow
