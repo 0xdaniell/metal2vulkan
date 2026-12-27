@@ -16,6 +16,7 @@
 //! | [`CHOSEN`] | functions called through pointers a kernel chose at run time among their addresses and a table's entries: by a select, a branch and a loop, out of thread and threadgroup arrays, compared, converted to an integer and back, and recursing; and the same of functions that are not visible |
 //! | [`ON_DEEP_STACKS`] | a function that calls itself with 64 words live across each call, seven deep at most, on a stack of 8 calls and on one of 96 |
 //! | [`IN_CONSTANTS`] | functions called through pointers a program-scope constant holds, at an index the run knows: an array of linked functions and one of functions that are not visible, structs with a function beside a number, arrays in structs, and an array with nulls, compared |
+//! | [`CHOSEN_PLAIN`], [`IN_CONSTANTS_PLAIN`] | the kernels of [`CHOSEN`], and all but one of [`IN_CONSTANTS`], compiled without optimization, where each pointer to a function lies in a variable of the kernel's until it is compared or called |
 //! | [`PASSED_DOWN`] | functions that recurse and pass on another function pointer each time: one chosen by the depth, two that change places, and one read from a thread's array that holds none in one place; the same of two tables that change places, one of them the null table, and a table chosen between a bound one and none |
 //! | [`KEPT_IN_A_COPY`] | a table called through a copy of it, by a kernel compiled without optimization |
 //! | [`ENTRY_KEPT`] | a table's entry kept in a variable, and in a struct passed by value, by kernels compiled without optimization |
@@ -54,6 +55,8 @@ pub const PASSED_ON: &str = "functions-passed-to-functions";
 pub const CHOSEN: &str = "functions-chosen-at-run-time";
 pub const ON_DEEP_STACKS: &str = "linked-functions-on-deep-stacks";
 pub const IN_CONSTANTS: &str = "functions-held-in-program-scope-constants";
+pub const CHOSEN_PLAIN: &str = "functions-chosen-without-optimization";
+pub const IN_CONSTANTS_PLAIN: &str = "functions-in-constants-without-optimization";
 pub const PASSED_DOWN: &str = "functions-passed-down-a-recursion";
 pub const KEPT_IN_A_COPY: &str = "function-table-kept-in-a-copy";
 pub const ENTRY_KEPT: &str = "function-table-entry-kept-in-memory";
@@ -78,7 +81,7 @@ pub struct LinkedFunctions {
 }
 
 /// The family.
-pub fn all() -> [LinkedFunctions; 22] {
+pub fn all() -> [LinkedFunctions; 24] {
     [
         LinkedFunctions {
             name: BY_NAME,
@@ -179,6 +182,20 @@ pub fn all() -> [LinkedFunctions; 22] {
             runs: held_in_constants,
         },
         LinkedFunctions {
+            name: CHOSEN_PLAIN,
+            caller: "shader_programs/functions_chosen_unoptimized",
+            functions: "fpc_pointer_functions",
+            another: None,
+            runs: || one_frame(chosen_at_run_time()),
+        },
+        LinkedFunctions {
+            name: IN_CONSTANTS_PLAIN,
+            caller: "shader_programs/functions_in_constants_unoptimized",
+            functions: "fpc_pointer_functions",
+            another: None,
+            runs: held_without_optimization,
+        },
+        LinkedFunctions {
             name: PASSED_DOWN,
             caller: "fpc_passed_pointers",
             functions: "fpc_passed_pointers",
@@ -247,6 +264,7 @@ fn by_name() -> Vec<(String, LinkedRun)> {
     let run = |linked| LinkedRun {
         linked,
         second: Second::Output,
+        call_stack: Some(2),
         ..LinkedRun::new("linked_visible_caller", THREADS)
     };
     let (scale, blend) = (Linked::named("linked_scale"), Linked::named("linked_blend"));
@@ -416,6 +434,7 @@ fn compiled_to_a_binary() -> Vec<(String, LinkedRun)> {
     };
     let referred = |linked| LinkedRun {
         linked,
+        call_stack: Some(2),
         ..LinkedRun::new("visible_pointer_dispatch", THREADS)
     };
     let of_one_name = Linked {
@@ -525,6 +544,7 @@ fn one_name_referred_to() -> Vec<(String, LinkedRun)> {
         LinkedRun {
             linked,
             second: Second::Output,
+            call_stack: Some(2),
             ..LinkedRun::new("linked_visible_caller", THREADS)
         }
     };
@@ -620,6 +640,7 @@ fn passed_on() -> Vec<(String, LinkedRun)> {
                 at: 0,
                 tables: [Some(0), Some(1)],
             },
+            call_stack: Some(2),
             ..LinkedRun::new(entry, THREADS)
         };
         (entry.to_owned(), run)
@@ -674,6 +695,24 @@ fn chosen_at_run_time() -> Vec<(String, LinkedRun)> {
     .to_vec()
 }
 
+/// The kernels of [`held_in_constants`] but `fpc_own_constant_pairs`, for which Metal on an M3 Max calls
+/// another function than the constant names (the ledger's row of [`IN_CONSTANTS`]).
+fn held_without_optimization() -> Vec<(String, LinkedRun)> {
+    let mut runs = one_frame(held_in_constants());
+    runs.retain(|(name, _)| name != "fpc_own_constant_pairs");
+    runs
+}
+
+/// `runs` whose kernels call through one pointer, or none, a function that calls nothing: one frame
+/// below the kernel, in AIR compiled without optimization too. A kernel that recurses states its own.
+fn one_frame(runs: Vec<(String, LinkedRun)>) -> Vec<(String, LinkedRun)> {
+    let stated = |(name, run): (String, LinkedRun)| {
+        let call_stack = run.recursion.is_none().then_some(1);
+        (name, LinkedRun { call_stack, ..run })
+    };
+    runs.into_iter().map(stated).collect()
+}
+
 /// `frames_nest88` over depths of 0 to 7, on a stack that holds eight calls and on one that holds 96.
 /// Each call keeps an array of 256 bytes, so the second stack is past 24 KiB a thread.
 fn on_deep_stacks() -> Vec<(String, LinkedRun)> {
@@ -698,6 +737,7 @@ fn kept_in_a_copy() -> Vec<(String, LinkedRun)> {
         linked: ["fpc_inc", "fpc_dbl", "fpc_sq"].map(Linked::named).to_vec(),
         tables: vec![vec![Some(0), Some(1), Some(2)]],
         second: Second::Table(0),
+        call_stack: Some(2),
         ..LinkedRun::new("abl_table", THREADS)
     };
     vec![(run.entry.to_owned(), run)]
@@ -709,6 +749,7 @@ fn entry_kept() -> Vec<(String, LinkedRun)> {
         linked: ["fpc_inc", "fpc_dbl", "fpc_sq"].map(Linked::named).to_vec(),
         tables: vec![vec![Some(0), Some(1), Some(2)]],
         second: Second::Table(0),
+        call_stack: Some(2),
         ..LinkedRun::new(entry, THREADS)
     };
     ["abs_entry", "abs_entry_in_struct"]
@@ -940,7 +981,30 @@ impl Case for LinkedFunctions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::call_frames::{Library, Pipeline};
     use crate::transcript::Node;
+
+    /// Each run's pipeline states a stack that holds its longest chain of calls.
+    #[test]
+    fn every_stack_holds_its_calls() {
+        let library = |name: &'static str| {
+            let bitcode = Fixture::new(name)
+                .bitcode()
+                .expect("a fixture that assembles");
+            Library::of(&bitcode).unwrap_or_else(|why| panic!("{name}: {why}"))
+        };
+        let mut past = Vec::new();
+        for case in all() {
+            let caller = library(case.caller);
+            let functions = [Some(case.functions), case.another].map(|name| name.map(library));
+            let functions = functions.each_ref().map(Option::as_ref);
+            for (site, run) in (case.runs)() {
+                let held = Pipeline::run_holds(&caller, &functions, &run);
+                past.extend(held.err().map(|why| format!("{}/{site}: {why}", case.name)));
+            }
+        }
+        assert!(past.is_empty(), "{past:#?}");
+    }
 
     /// What Metal's recording of `case` holds at `run`: its words, or `None` where the creation
     /// was refused.
@@ -1057,7 +1121,7 @@ mod tests {
                     _ => op(op(x, 5), 7),
                 }
             }),
-            (CHOSEN, _) => each(|x| chosen(site, buffer, x)),
+            (CHOSEN | CHOSEN_PLAIN, _) => each(|x| chosen(site, buffer, x)),
             // `called_by_group`, whose groups change no answer.
             (BY_GROUP, _) => each(|x| {
                 let call = |entry: u32, a: u32, b: u32| match entry {
@@ -1081,7 +1145,7 @@ mod tests {
                     })
                 })
             }),
-            (IN_CONSTANTS, _) => each(|x| in_constants(site, x)),
+            (IN_CONSTANTS | IN_CONSTANTS_PLAIN, _) => each(|x| in_constants(site, x)),
             (KEPT_IN_A_COPY, _) | (ENTRY_KEPT, "abs_entry") => each(|x| op(x % 3, x)),
             (ENTRY_KEPT, _) => each(|x| op(x % 3, x) + 100 * (x & 1)),
             (PASSED_DOWN, "fpp_either_table") => each(|x| match x % 2 {
