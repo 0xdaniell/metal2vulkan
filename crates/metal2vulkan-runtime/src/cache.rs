@@ -2282,7 +2282,6 @@ impl Caches {
     }
 
     /// Creations that have not ended, those waiting for [`Caches::creations`] among them.
-    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn creating(&self) -> usize {
         self.creating.load(SeqCst)
     }

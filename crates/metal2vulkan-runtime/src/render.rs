@@ -4048,10 +4048,11 @@ impl RenderCompiled {
     /// the feedback loop, of the other form in the same make, kept in its cells: so a draw of a
     /// pass of either form makes nothing a draw of the other would not, and a state's
     /// `finish_pipeline` makes both forms' main `VkPipeline`s. The two forms' makes share nothing
-    /// but the device's pipeline cache, which creating threads share (`crate::cache`), so the
-    /// other form's runs on one helper thread that lives only for this make, with
-    /// [`COMPILE_STACK`](crate::device::COMPILE_STACK), beside this form's
-    /// on the calling thread, and the make takes as long as the longer of the two. Where the
+    /// but the device's pipeline cache, which creating threads share (`crate::cache`), so while no
+    /// other `VkPipeline` is being made, the other form's runs on one helper thread that lives only
+    /// for this make, with [`COMPILE_STACK`](crate::device::COMPILE_STACK), beside this form's
+    /// on the calling thread, and the make takes as long as the longer of the two. Where others are
+    /// being made, whose threads have the processors and the driver's cache busy already, or the
     /// helper cannot start, the calling thread makes the other form after its own. Where the
     /// other's fails, this form's is given back and the error answered; where this form's fails,
     /// the other's stays in its cell.
@@ -4069,20 +4070,26 @@ impl RenderCompiled {
             let make = || self.formed(|| self.make_twinned(class, raster, !inputs));
             self.ahead(cells, (class, raster), make)
         };
-        let (made, other) = std::thread::scope(|scope| {
-            let helper = std::thread::Builder::new()
-                .name("m2v-form".into())
-                .stack_size(crate::device::COMPILE_STACK)
-                .spawn_scoped(scope, other);
+        let spawn_helper = self.core.caches.creating() == 0 || self.meeting_held();
+        let (made, other) = if spawn_helper {
+            std::thread::scope(|scope| {
+                let helper = std::thread::Builder::new()
+                    .name("m2v-form".into())
+                    .stack_size(crate::device::COMPILE_STACK)
+                    .spawn_scoped(scope, other);
+                let made = self.formed(|| self.make_twinned(class, raster, inputs));
+                let other = match helper {
+                    Ok(helper) => {
+                        (helper.join()).unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    }
+                    Err(_) => other(),
+                };
+                (made, other)
+            })
+        } else {
             let made = self.formed(|| self.make_twinned(class, raster, inputs));
-            let other = match helper {
-                Ok(helper) => {
-                    (helper.join()).unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                }
-                Err(_) => other(),
-            };
-            (made, other)
-        });
+            (made, other())
+        };
         match (made, other) {
             (Ok(made), Ok(())) => Ok(made),
             (Ok(made), Err(error)) => {
@@ -4090,6 +4097,18 @@ impl RenderCompiled {
                 Err(error)
             }
             (Err(error), _) => Err(error),
+        }
+    }
+
+    /// Whether the test synchronization hook [`Meeting`] is active for this content.
+    fn meeting_held(&self) -> bool {
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        {
+            self.meeting.held.load(Relaxed)
+        }
+        #[cfg(not(all(test, any(m2v_gpu, m2v_cpu_icd))))]
+        {
+            false
         }
     }
 
