@@ -75,7 +75,11 @@ which a slot written or read at a level other than the constant 0 indexes. The s
 run's first element (`PushField::TextureLevelBase`) beside the texture's level count
 (`PushField::TextureLevels`), and an access at level `l` takes element
 `first + min(l, max(count, 1) - 1)` only where `l < count`; a texture of one level pushes its own
-index, and nil 0 with count 0. No ID reaches a level element. Element `i` of each image array is the
+index, and nil 0 with count 0. A function that reaches a storage texture by its ID at such a level
+has nothing pushed for it: it reads entry `i`, the ID's index, of a table of 65,536 `u32`s at the
+address the consumer pushes (`PushField::HandleLevels`), a `metal::resource_word::HandleLevels`: the
+run's first element in bits 0-23 and the level count in bits 24-31, or 0, one level at element `i`.
+No ID reaches a level element. Element `i` of each image array is the
 texture whose ID holds index `i`, and element `i` of each texel-buffer array the texture buffer
 whose ID holds it (a read texture buffer is a uniform texel buffer, a written one a storage texel
 buffer), so the consumer writes an element once, as it makes the texture, for every pipeline; a
@@ -93,7 +97,8 @@ texture atomic or of `RG32Uint` for a `ulong` texture's reads and writes; a text
 the same, a texel buffer) is a variable of its descriptor type's binding.
 
 A shader takes a texture slot's ID from the slot's push field (`PushField::SlotGuestBase`), and an
-argument buffer's texture's ID from the member's 8 bytes, with no table between. It indexes the
+argument buffer's texture's ID from the member's 8 bytes, with no table between; so also from the 8
+bytes at any place the function reads as a texture, whatever its buffer is declared. It indexes the
 arrays with the low word, answers `is_null_texture` by whether the index is 0, and,
 where it checks a `read` itself (a device without `robustImageAccess2`), takes an out-of-bounds
 alpha of 1 from bit 12 of the word. A texture buffer whose word names a format the device holds

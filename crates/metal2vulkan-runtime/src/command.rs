@@ -4,6 +4,7 @@
 use crate::agreed::Late;
 use crate::alias::{Aliased, Marks, Placement, Use};
 use crate::blit::CopyRun;
+use crate::bound::Size;
 use crate::buffer::{Buffer, BufferInner, BufferObject};
 use crate::capture::{self, ByAddress};
 use crate::coherence::{self, Ranges};
@@ -24,6 +25,7 @@ use crate::hazard::{Access, Hazards, Marked};
 use crate::indirect::IndirectCommandBuffer;
 use crate::joined::{OpenPass, Uses};
 use crate::kept::{empty, ByKind, Handle, Lent, Uncounted, KEPT_BOUND};
+use crate::loops::Loops;
 use crate::memory::{Block, BlockId};
 use crate::over::{self, Outside, Overs, Reached, Through};
 use crate::pipeline::{Compiled, ComputePipelineState, Listed, PUSH_STAGES};
@@ -383,6 +385,9 @@ pub(crate) struct Building {
     /// The rendering the last render encoder's end left open, which the next command ends
     /// ([`settle_pass`](Self::settle_pass)).
     pub(crate) open_pass: Option<OpenPass>,
+    /// A rendering may be open or images may wait in the feedback layout, with no render encoder
+    /// open: what the next command settles ([`settle_pass`](Self::settle_pass)).
+    pub(crate) unsettled: bool,
     /// The copies recorded ahead of the current segment's commands ([`Segment::ahead`]), none
     /// while it has none.
     pub(crate) ahead: Option<CopyRun>,
@@ -412,9 +417,16 @@ pub(crate) struct Building {
     /// What the current segment's commands wrote since the last barrier that ordered every
     /// earlier command before every later one ([`order`](Self::order)).
     unordered: Unordered,
-    /// The compute pipeline bound in the current segment's command buffer; set 1 is bound at the
-    /// compute bind point with the first ([`bind_compute`](Self::bind_compute)).
-    bound: Option<vk::Pipeline>,
+    /// The images its passes left in the feedback layout: none once a command buffer ends
+    /// ([`close`](Self::close)).
+    loops: Loops,
+    /// The compute pipeline bound in the current segment's command buffer
+    /// ([`bind_compute`](Self::bind_compute)).
+    pub(crate) bound: Option<vk::Pipeline>,
+    /// The size of set 0 in that pipeline's layout, and whether set 1 is bound at the compute bind
+    /// point with the layout of that size.
+    sized: Option<Size>,
+    arrays: bool,
     /// The set of set 0 written last, and whether the current segment's command buffer has it
     /// bound at the compute bind point (`crate::bound`).
     views: crate::bound::Held,
@@ -544,6 +556,8 @@ pub(crate) struct Again {
     /// ([`Building::overs_after_again`]): the segment, and the state of its [`over::Overs`]
     /// ([`over::Overs::changes()`]).
     pub(crate) overs: Option<(usize, u64)>,
+    /// The buffer slots (bit `i` slot `i`) that hold another buffer since the dispatch both are of.
+    pub(crate) moved: u32,
     /// The held set of set 0 begins with the dispatch's descriptors ([`Building::bind_views`]).
     pub(crate) views: bool,
 }
@@ -692,6 +706,7 @@ pub(crate) struct Standing {
     pub(crate) index: Option<(vk::Buffer, u64, vk::IndexType)>,
     pub(crate) vertex: Vec<(u32, vk::Buffer, u64, Option<u64>)>,
     pub(crate) unordered: crate::unordered::Standing,
+    pub(crate) loops: Vec<(vk::Image, bool, bool)>,
     pub(crate) dynamic: crate::dynamic::Held,
     pub(crate) numbers: (u64, u64),
     pub(crate) kept: [usize; 11],
@@ -1097,6 +1112,7 @@ impl CommandBuffer {
                         draws_again: 0,
                         reads_unbound: false,
                         open_pass: None,
+                        unsettled: false,
                         ahead: None,
                         uses: Uses::default(),
                         gpu,
@@ -1106,7 +1122,10 @@ impl CommandBuffer {
                         stamps: None,
                         owed: None,
                         unordered: Unordered::default(),
+                        loops: Loops::default(),
                         bound: None,
+                        sized: None,
+                        arrays: false,
                         views: crate::bound::Held::default(),
                         again: Again::default(),
                         drawn: None,
@@ -2612,6 +2631,8 @@ impl Building {
 
     fn forget_bindings(&mut self) {
         self.bound = None;
+        self.sized = None;
+        self.arrays = false;
         self.views.unbound();
         self.drawn = None;
         self.looped = None;
@@ -2638,7 +2659,25 @@ impl Building {
         moves: &[vk::ImageMemoryBarrier2<'static>],
         end: Option<Pair>,
     ) -> Result<(), Error> {
+        // The images left in the feedback layout go home in the end barrier. None is a drawable's,
+        // whose move it may hold too: a swapchain's image is never in that layout.
+        let homes = match self.loops.wait() {
+            true => self.loops.home(),
+            false => Vec::new(),
+        };
+        let all;
+        let moves = match homes.is_empty() {
+            true => moves,
+            false => {
+                all = [moves, homes.as_slice()].concat();
+                all.as_slice()
+            }
+        };
         self.settle_pass();
+        debug_assert!(
+            !self.loops.unread(),
+            "an image left in the feedback layout as its command buffer ends"
+        );
         let core = Arc::clone(self.device.core());
         match self.last().command {
             Some(command) => {
@@ -2728,6 +2767,11 @@ impl Building {
     /// ([`list_handed`](Self::list_handed)).
     fn split(&mut self) -> Result<(), Error> {
         self.resume();
+        // A render encoder's pass begins in the next one, for what its attachments ask of a heap:
+        // it finds there no image an earlier pass left in the feedback layout.
+        if self.loops.passing() {
+            self.loops_home();
+        }
         self.close(&[], None)?;
         self.advance_segment();
         Ok(())
@@ -3595,6 +3639,30 @@ impl Building {
         Ok(())
     }
 
+    /// The images its passes left in the feedback layout.
+    pub(crate) fn loops(&mut self) -> &mut Loops {
+        &mut self.loops
+    }
+
+    /// [`loops`](Self::loops), to look at.
+    pub(crate) fn loops_held(&self) -> &Loops {
+        &self.loops
+    }
+
+    /// Before a command that may reach them there: the images its passes left in the feedback
+    /// layout go home, in one barrier that orders every earlier command before every later one,
+    /// which pays what is owed.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn loops_home(&mut self) {
+        let homes = self.loops.home();
+        // Every one was left there by a pass of this command buffer (`close`).
+        let command = (self.last().command).expect("an image left in the command buffer recording");
+        self.owed = None;
+        self.hazards().restart(true);
+        self.order(command, &homes, Metric::OtherBarriers);
+    }
+
     /// The fences the encoders wait on and update.
     pub(crate) fn fences(&mut self) -> &mut Fences {
         &mut self.gpu.fences
@@ -3620,6 +3688,7 @@ impl Building {
             index: self.index,
             vertex: self.vertex.clone(),
             unordered: self.unordered.standing(),
+            loops: self.loops.standing(),
             dynamic: self.gpu.dynamic.standing(),
             numbers: (self.segment, self.number),
             kept: self.gpu.kept.counts(),
@@ -3637,6 +3706,13 @@ impl Building {
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn wrote_host_for_test(&self) -> bool {
         self.host_written
+    }
+
+    /// For the device tests: whether a command recorded so far counts block `id` as written
+    /// ([`CommandBuffer::wrote_block`]).
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn wrote_block_for_test(&self, id: BlockId) -> bool {
+        self.gpu.kept.wrote_blocks.contains(id.0)
     }
 
     /// What it holds of Shared memory, where the device's Shared type is not host-coherent: a
@@ -3702,38 +3778,52 @@ impl Building {
     }
 
     /// Binds the compute pipeline `pipeline` into `command`, the current segment's command
-    /// buffer, where another or none is bound there; before the command buffer's first compute
-    /// pipeline, set 1 at the compute bind point, where it stays bound across the pipelines after
-    /// it, every pipeline's layout sharing it. Every compute pipeline a command buffer binds, a
-    /// program's or the runtime's own, is bound here, so no dispatch runs without set 1.
+    /// buffer, where another or none is bound there, and set 1 before the first of them that reads
+    /// it (`arrays`, `crate::pipeline::reads_arrays`), where it stays bound across the pipelines
+    /// after it. Sets bound with a layout whose set 0 has another `size` do not serve a pipeline
+    /// (Vulkan's pipeline layout compatibility: a set is compatible where every set before it is),
+    /// so behind a pipeline of another size each set is bound again, before the next pipeline or
+    /// dispatch that reads it. Every compute pipeline a command buffer binds, a program's or the
+    /// runtime's own, is bound here.
     ///
     /// # Safety
     ///
     /// `command` is the current segment's, recording outside any render pass; `pipeline` is a
-    /// compute pipeline of `core`'s layout, which the command buffer keeps until it retires.
+    /// compute pipeline of `core`'s layout of `size` ([`Core::kernel_layout`]), which the command
+    /// buffer keeps until it retires.
     pub(crate) unsafe fn bind_compute(
         &mut self,
         core: &Core,
         command: vk::CommandBuffer,
-        pipeline: vk::Pipeline,
+        (pipeline, size, arrays): (vk::Pipeline, Size, bool),
     ) {
+        if self.bound == Some(pipeline) {
+            // One pipeline is of one size.
+            debug_assert_eq!(self.sized, Some(size));
+            return;
+        }
         // SAFETY: by the caller; the layout and set 1 are the device's, set 1 of that layout and
         // update-after-bind.
         unsafe {
-            if self.bound.is_none() {
+            if self.sized != Some(size) {
+                self.sized = Some(size);
+                self.arrays = false;
+                self.views.unbound();
+                self.planes[0] = false;
+            }
+            if arrays && !self.arrays {
                 core.device.cmd_bind_descriptor_sets(
                     command,
                     vk::PipelineBindPoint::COMPUTE,
-                    core.layout,
+                    core.kernel_layout(size, false),
                     1,
                     &[core.arrays.set()],
                     &[],
                 );
+                self.arrays = true;
             }
-            if self.bound != Some(pipeline) {
-                core.device
-                    .cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, pipeline);
-            }
+            core.device
+                .cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, pipeline);
         }
         self.bound = Some(pipeline);
     }
@@ -3743,10 +3833,10 @@ impl Building {
     /// there: before the segment's first pipeline at that point that reads it
     /// (`crate::pipeline::reads_second_planes`), where it stays bound across the pipelines after
     /// it. Set 2 is made here where no texture made it yet (`Arrays::plane_set_made`), and bound
-    /// with the device's second layout (`Core::planes_layout`), whose sets 0 and 1 and push range
-    /// are its one layout's: Vulkan's pipeline layout compatibility then keeps it bound across the
-    /// binds of sets 0 and 1 and the pushes recorded with the one layout, and keeps those across
-    /// it.
+    /// with the device's second layout (`Core::planes_layout`), at the compute bind point the one of
+    /// the bound pipeline's size, whose sets 0 and 1 and push range are the first's: Vulkan's
+    /// pipeline layout compatibility then keeps it bound across the binds of sets 0 and 1 and the
+    /// pushes recorded with the first, and keeps those across it.
     ///
     /// Whether it bound set 2 now, which may leave a higher set bound before it unbound.
     ///
@@ -3780,6 +3870,10 @@ impl Building {
         let (Some(layout), Some(set)) = (core.planes_layout, set) else {
             return Ok(false);
         };
+        let layout = match self.sized {
+            Some(size) if point == vk::PipelineBindPoint::COMPUTE => core.kernel_layout(size, true),
+            _ => layout,
+        };
         // SAFETY: by the caller; the layout and set 2 are the device's, set 2 of that layout and
         // update-after-bind.
         unsafe {
@@ -3796,7 +3890,11 @@ impl Building {
     ///
     /// Err: [`Error::Vulkan`] where the device makes no pool.
     pub(crate) fn input_set(&mut self, core: &Core) -> Result<vk::DescriptorSet, Error> {
-        (self.gpu.input_sets.take(core, &core.input_sets)).map(|(set, _)| set)
+        (self
+            .gpu
+            .input_sets
+            .take(core, (&core.input_sets, Size::Whole)))
+        .map(|(set, _)| set)
     }
 
     /// The dynamic state the current command buffer holds.
@@ -3826,10 +3924,15 @@ impl Building {
         descriptors: &[crate::bound::Descriptor],
     ) -> Result<(), Error> {
         let same = self.again.views;
+        // The bound pipeline's.
+        let size = self.sized.unwrap_or(Size::Whole);
         // SAFETY: by the caller; the sets are the command buffer's.
         let written = unsafe {
-            self.views
-                .bind(core, (command, &mut self.gpu.sets), (descriptors, same))
+            self.views.bind(
+                core,
+                (command, &mut self.gpu.sets),
+                (descriptors, size, same),
+            )
         }?;
         self.again.views = true;
         self.tally.count(Metric::BoundDispatches);
@@ -4080,6 +4183,13 @@ impl Building {
     /// Counts `n` more of `metric`, added to the device's counters once the command buffer commits.
     pub(crate) fn count_by(&mut self, metric: Metric, n: u64) {
         self.tally.count_by(metric, n);
+    }
+
+    /// For the device tests: how many of `metric` its commands so far counted.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn counted_for_test(&self, metric: Metric) -> u64 {
+        let counts = self.tally.counts();
+        (counts.iter().find(|(at, _)| *at == metric as usize)).map_or(0, |(_, count)| *count)
     }
 
     /// An encoder of `before`'s command buffer goes on in this one
@@ -4989,6 +5099,25 @@ impl Building {
             return;
         }
         self.overs_after_anew(reached(), unbound);
+    }
+
+    /// Ahead of [`overs_after_again`](Self::overs_after_again) for a command that differs from the
+    /// encoder's last in the buffers of some slots, with `reached` those it holds there: where
+    /// [`Again::overs`] holds, their writes are all it adds to the last one's.
+    pub(crate) fn overs_moved<'a>(
+        &mut self,
+        reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
+    ) {
+        if !self.copies_over() {
+            return;
+        }
+        let (segment, left) = (self.gpu.segments.len(), self.again.overs);
+        let overs = &mut self.last().overs;
+        if left == Some((segment, overs.changes())) {
+            overs.after(reached, false);
+            let changes = overs.changes();
+            self.again.overs = Some((segment, changes));
+        }
     }
 
     /// [`overs_after`](Self::overs_after), and what it left, for the encoder's next command

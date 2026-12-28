@@ -143,6 +143,8 @@ dfl_half_edge.ll b0a8af7631faf60a
 dfl_half_edge_fast.ll 21c629f6348e4473
 dfl_precise_trig_fast.ll d49d5b749b55db6a
 dic_post_process.ll 0589a351b21155ae
+differences.ll f3ae0aaa41f46b53
+differences_o0.ll 09a48502e47caf32
 dispatch_builtins.ll 36b0ed1bde6830f8
 draw_inputs.ll 313a3d5983afbb38
 dsm2_collective_branch.ll 1ea06bf38fa9e55d
@@ -393,6 +395,7 @@ long_threadgroups.ll c544c2d49013c6c1
 men2_eight_bit_points.ll 2470c0eb260701d3
 mesh_amplified.ll f2d3b12c5732a2cd
 mesh_barrier.ll 621df6fec8d83e94
+mesh_bools.ll 6c18d0eae3989db3
 mesh_clip_distances.ll f7b4acb3bd05f710
 mesh_commands.ll 2f11801f338131e5
 mesh_depth_bias.ll 27952abdbb4fa4ab
@@ -518,6 +521,7 @@ rch_late_discard.ll 54ac0a25537c7b4b
 rch_uniform_branch.ll 073aee564d52ea09
 rch_vertex_math.ll 379d991120521e7a
 rdw_tile_kept.ll acf7523cc17a165f
+read_sampler_loop.ll 363c2d926fe6b4f3
 reconverge_sample.ll 6cc51a11b6fc88dd
 reconverge_select.ll dd07c1051a5b33ed
 reflected_types.ll 23c927832f7d8c23

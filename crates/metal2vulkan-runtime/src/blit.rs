@@ -55,6 +55,7 @@
 //! follows.
 
 use crate::alias::Placement;
+use crate::bound::Size;
 use crate::buffer::{Buffer, BufferObject};
 use crate::command::{Building, CommandBuffer};
 use crate::command_records::CommandRecords;
@@ -1427,7 +1428,7 @@ impl BlitCommandEncoder {
         // device's own kernel, of its layout, its push field in the layout's push range.
         let moves = unsafe {
             decode.record(&core, command, |pipeline, push| {
-                building.bind_compute(&core, command, pipeline);
+                building.bind_compute(&core, command, (pipeline, Size::Whole, false));
                 if building.push_needed(push) {
                     (core.device).cmd_push_constants(command, core.layout, PUSH_STAGES, 0, push);
                 }

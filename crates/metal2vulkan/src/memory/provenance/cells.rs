@@ -26,9 +26,9 @@
 //! It is open too when its slots are not disciplined: two pointer slots overlap, one slot is
 //! accessed as two pointer types, a pointer access at an unknown offset meets any data access, a
 //! data access (a load or store of a non-pointer, a memory intrinsic's bytes) overlaps a pointer
-//! slot, or a data access's bytes are not translation-time constants (a GEP into an array field
-//! reaches its array's bytes, `provenance`'s **Array fields**); unless it is a pool
-//! (below). And every alloca is open when some
+//! slot, or a data access's bytes are not translation-time constants (a GEP into an array
+//! field whose indices stay in their arrays reaches its array's bytes, `provenance`'s **Array
+//! fields**); unless it is a pool (below). And every alloca is open when some
 //! access goes through a thread-space pointer that may be `Dynamic` (it may alias any alloca). A
 //! verification that opens allocas or makes pools reruns the fixpoint with them open or pooled; a
 //! second one opens every alloca, so the analysis runs at most three rounds.
@@ -289,6 +289,8 @@ const ZERO_BYTES: usize = map_entry_bytes::<(InstId, i64, i64), ()>();
 #[derive(Default)]
 pub(crate) struct Cells {
     pub(crate) facts: CellFacts,
+    /// The loads that read `Dynamic` handles whatever their slots hold (`provenance::analyze`).
+    pub(crate) heap: BTreeSet<InstId>,
     /// Every store of a pointer value, `(value, address)`, found once.
     pub(crate) stores: Vec<(Value, Value)>,
     /// The pointer index and address of every load of a pointer, found once.
@@ -387,11 +389,12 @@ impl Cells {
 }
 
 impl Cx<'_> {
-    /// The fact of the pointer that load `id` (pointer index `me`) reads through a pointer with
+    /// The fact of the pointer that load `at` (pointer index `me`) reads through a pointer with
     /// fact `f`, when `f` addresses only forwarding cells: the join of the pointers stored at the
     /// slots it reads. `None` for any other load.
     pub(super) fn cell_load(
         &mut self,
+        at: InstId,
         me: u32,
         f: PtrFact,
         m: &mut Meter,
@@ -427,6 +430,10 @@ impl Cx<'_> {
         if out == PtrFact::BOTTOM && self.cells.settled {
             let s = self.sets.single(Root::Null, m)?;
             out = PtrFact::at(s, 0);
+        }
+        if out != PtrFact::BOTTOM && self.cells.heap.contains(&at) {
+            let s = self.sets.single(Root::Dynamic, m)?;
+            out = self.join(out, PtrFact::unknown(s), m)?;
         }
         Ok(Some(out))
     }

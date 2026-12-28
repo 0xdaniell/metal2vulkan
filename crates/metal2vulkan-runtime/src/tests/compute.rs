@@ -83,6 +83,7 @@ pub(crate) mod on_device {
             handle_float_images: false,
             handle_float_writes: false,
             handle_texel_reads: false,
+            arrays: false,
             planes: false,
             writes_unbound: false,
             writes_records: false,
@@ -973,6 +974,86 @@ entry:
         )
     }
 
+    /// Set 1, the texture and sampler arrays, is bound for compute before the first kernel of a
+    /// command buffer that reads it, not before its first kernel: a kernel of two buffers alone and
+    /// one that reads a texture too, in turn, the first of each command buffer either of them.
+    #[test]
+    fn every_device_binds_the_texture_arrays_before_the_first_kernel_that_reads_them() {
+        use crate::{
+            ComputePipelineDescriptor, FunctionDescriptor, IndexClass, Library, StageSource,
+            StorageMode,
+        };
+        use metal2vulkan_devtools::llvm_assemble_text;
+        /// Whether each dispatch's kernel reads the texture, an encoder's in a list and a command
+        /// buffer's encoders in one of those.
+        const READS: [&[&[bool]]; 3] = [
+            &[&[false, true, false, true], &[true, false]],
+            &[&[true, false, true]],
+            &[&[false], &[true]],
+        ];
+        let libraries = [0, 1].map(|textures| {
+            Library::from_air(&llvm_assemble_text(&slots_kernel(textures, 2))).expect("the library")
+        });
+        each_device(|name, _, device| {
+            let states = libraries.each_ref().map(|library| {
+                let function = library.function("slots").expect("the kernel");
+                let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
+                    FunctionDescriptor::new(function),
+                ));
+                (device
+                    .new_compute_pipeline_state(&descriptor, crate::tests::no_constexpr_samplers))
+                .unwrap_or_else(|error| panic!("{name}: {error}"))
+            });
+            let _grant = (device.grant_indices(IndexClass::Texture, 1, 1)).expect("a grant");
+            let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 4, 4);
+            d.storage_mode = StorageMode::Shared;
+            d.usage = TextureUsage::SHADER_READ;
+            let texture =
+                (device.new_texture(&d, Some(1))).unwrap_or_else(|error| panic!("{name}: {error}"));
+            crate::tests::draw::on_device::put(&texture, 0, 0, &[0xff; 64]);
+            let count = 1 + READS.concat().concat().len();
+            let block = (device.take_block(MemoryClass::Shared, 256 * count as u64))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let buffers: Vec<Buffer> = (0..count)
+                .map(|at| {
+                    let at = 256 * at as u64;
+                    (device.new_buffer(block.id, at, 256, Some(0))).expect("a buffer")
+                })
+                .collect();
+            let (input, mut outputs) = (&buffers[0], buffers[1..].iter());
+            write_words(input, |word| 1000 + word);
+            let queue = device.new_command_queue(3).expect("a queue");
+            for encoders in READS {
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut wants = Vec::new();
+                for dispatches in encoders {
+                    let mut encoder = (command_buffer
+                        .compute_command_encoder(DispatchType::Serial))
+                    .expect("an encoder");
+                    for &reads in *dispatches {
+                        let into = outputs.next().expect("a buffer for each dispatch");
+                        let mut bind = || {
+                            encoder.set_compute_pipeline_state(&states[usize::from(reads)])?;
+                            encoder.set_texture(reads.then_some(&texture), 0)?;
+                            encoder.set_buffer(Some(input), 0, 0)?;
+                            encoder.set_buffer(Some(into), 0, 1)?;
+                            encoder.dispatch_threads([64, 1, 1], [64, 1, 1])
+                        };
+                        bind().unwrap_or_else(|error| panic!("{name}: {error}"));
+                        wants.push((into, reads));
+                    }
+                    encoder.end_encoding();
+                }
+                ran(name, &command_buffer);
+                for (at, (into, reads)) in wants.into_iter().enumerate() {
+                    let texel = if reads { 1.0f32.to_bits() } else { 0 };
+                    let want: Vec<u32> = (0..64).map(|word| texel + 1000 + word).collect();
+                    assert_eq!(words(into), want, "{name}: {encoders:?}: dispatch {at}");
+                }
+            }
+        });
+    }
+
     /// The most user-space instructions a dispatch of [`slots_kernel`]'s four textures and eight
     /// buffers may retire on the encoding thread, its slots set once before the dispatches, on a
     /// device opened without the validation layer, its count the runtime's and the driver's, in an
@@ -1008,13 +1089,13 @@ entry:
     /// LLVM 23.1.1, 128 bits, on an AMD Zen 4), plus a tenth, rounded up.
     const MOVED_OFFSET_INSTRUCTIONS: u64 = 1_000;
 
-    /// The same of one after another buffer was bound at a slot, the bind and the dispatch together:
-    /// what a kernel that reaches textures finds again of its slots. Lavapipe's 2 985 (4 354 less
-    /// 1 369) in the lavapipe image, plus a tenth, rounded up.
-    const OTHER_BUFFER_INSTRUCTIONS: u64 = 3_284;
+    /// The same of one after another buffer of the same memory was bound at a slot, the bind and the
+    /// dispatch together. Lavapipe's 1 396 (2 720 less 1 324) in the lavapipe image, plus a tenth,
+    /// rounded up.
+    const OTHER_BUFFER_INSTRUCTIONS: u64 = 1_536;
 
-    /// And of one after another texture was: 2 999 there (4 368 less 1 369), plus a tenth, rounded
-    /// up.
+    /// And of one after another texture was, what a kernel that reaches textures finds again of its
+    /// slots: 2 999 there (4 368 less 1 369), plus a tenth, rounded up.
     const OTHER_TEXTURE_INSTRUCTIONS: u64 = 3_299;
 
     /// The user-space instructions a dispatch retires on the encoding thread, 512 dispatches in
@@ -1033,9 +1114,10 @@ entry:
     /// past the first count where the device reaches a kernel's buffers at their addresses, and
     /// printed alone where it binds them, whose driver takes the push. And 512 after another buffer
     /// was bound at a slot, and 512 after another texture was, held likewise to
-    /// [`OTHER_BUFFER_INSTRUCTIONS`] and [`OTHER_TEXTURE_INSTRUCTIONS`]: the dispatch asks each
-    /// slot again what the kernel's content depends on, and a texture no more than its ID where
-    /// nothing else depends on it.
+    /// [`OTHER_BUFFER_INSTRUCTIONS`] and [`OTHER_TEXTURE_INSTRUCTIONS`]: after another buffer of the
+    /// same memory the dispatch looks at that slot again, writes its words and its descriptor and
+    /// takes its block, and after another texture it asks each slot again what the kernel's content
+    /// depends on, and a texture no more than its ID where nothing else depends on it.
     /// Printed per dispatch, and held, in an optimised build where the kernel offers the counter
     /// (Linux; `crate::tests::budget`).
     ///
@@ -1234,11 +1316,11 @@ entry:
     /// The most user-space instructions a dispatch of [`LCG_STEP`] with its own `set_bytes` of
     /// the four-byte increment before it may retire on the encoding thread, the call's and the
     /// dispatch's together, on a device that reaches a kernel's buffers at their addresses, opened
-    /// without the validation layer, in an optimised build: lavapipe's 2 251 in the lavapipe
+    /// without the validation layer, in an optimised build: lavapipe's 2 185 in the lavapipe
     /// image (llvmpipe, LLVM 23.1.1, 128 bits, on an AMD Zen 4), plus a tenth, rounded up. The
     /// cards measured each bind a kernel's buffers, the form [`BOUND_SET_BYTES_INSTRUCTIONS`]
     /// holds.
-    const ADDRESS_SET_BYTES_INSTRUCTIONS: u64 = 2_477;
+    const ADDRESS_SET_BYTES_INSTRUCTIONS: u64 = 2_404;
 
     /// The same on a device that binds a kernel's buffers (`DeviceProfile::binds_kernel_buffers`),
     /// a bar for each driver, as the driver's own calls are most of the count on some: the count
@@ -1580,9 +1662,9 @@ entry:
     /// The most user-space instructions a compute encoder of one dispatch may retire on the
     /// encoding thread, open to end, on a device that reaches a kernel's buffers at their
     /// addresses, opened without the validation layer, its count the runtime's and the driver's, in
-    /// an optimised build: lavapipe's 3 272 in the lavapipe image (llvmpipe, LLVM 23.1.1, 128 bits,
+    /// an optimised build: lavapipe's 3 224 in the lavapipe image (llvmpipe, LLVM 23.1.1, 128 bits,
     /// on an AMD Zen 4), plus a tenth, rounded up.
-    const ENCODER_INSTRUCTIONS: u64 = 3_600;
+    const ENCODER_INSTRUCTIONS: u64 = 3_547;
 
     /// The user-space instructions a compute encoder of one dispatch retires on the encoding thread
     /// from its open to its end, as an image filter or a frame graph encodes one: a serial encoder

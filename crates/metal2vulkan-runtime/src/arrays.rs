@@ -24,7 +24,8 @@
 //! attachment feedback loop reads them (`crate::render_encoder`), or at the first draw that reads
 //! through the texture's shadow (`crate::shadow`). The storage-texture array's level elements are
 //! `floor::LEVEL_ELEMENTS`, in runs of 1 to `floor::LEVEL_RUN` elements, a power of two
-//! ([`LevelRuns`]), which `PushField::TextureLevelBase` names ([`Arrays::place_levels`]).
+//! ([`LevelRuns`]), which `PushField::TextureLevelBase` names ([`Arrays::place_levels`]), and for a
+//! texture reached through a handle its entry of the level table ([`Arrays::name_levels`]).
 //!
 //! Set 2 is the second-plane array (`pipeline::SECOND_PLANE_SET`), its last `floor::PLANE_FETCHES`
 //! elements each the alpha plane, in the attachment feedback layout, of a texture over a surface's
@@ -42,6 +43,7 @@
 //! The consumer names each range of indices it takes ([`Device::grant_indices`]), so resource IDs
 //! are chosen on the guest's side and reproduce in replay.
 
+use crate::bound::Size;
 use crate::counters::{Counters, Gauge, Metric, Part};
 use crate::device::lock;
 use crate::error::{Error, Limit, Refusal};
@@ -49,11 +51,11 @@ use crate::floor::{
     BelowFloor, Missing, LEVEL_ELEMENTS, LEVEL_RUN, PLANE_ELEMENTS, SAMPLERS, SAMPLER_ARRAYS,
     SAMPLER_ELEMENTS, SAMPLER_VARIANTS, TEXTURES,
 };
-use crate::texel_swizzles::{self, Table};
+use crate::index_tables::{IndexTable, IndexTables};
 use crate::Device;
 use ash::vk;
 use metal2vulkan::device::KERNEL_BUFFER_BINDINGS;
-use metal2vulkan::metal::resource_word::TexelSwizzle;
+use metal2vulkan::metal::resource_word::{HandleLevels, TexelSwizzle};
 use metal2vulkan::pipeline::{
     INPUT_ATTACHMENT_SET, IN_PLACE_COLORS, OCCUPANCY_BINDING, OCCUPANCY_SAMPLED_WORD_BASE,
     OCCUPANCY_SECOND_PLANE_WORD_BASE, OCCUPANCY_STORAGE_TEXEL_WORD_BASE,
@@ -820,6 +822,9 @@ pub(crate) struct Arrays {
     /// Set 0's layout: empty, or, on a device that binds a kernel's buffer arguments
     /// ([`buffer_bindings`]), the kernel's storage buffers.
     first: vk::DescriptorSetLayout,
+    /// On such a device, set 0's layout in the pipelines of the kernels of each smaller size
+    /// ([`Size`]): the same bindings, of its slots alone.
+    smaller: [Option<vk::DescriptorSetLayout>; Size::SMALLER],
     /// Set 1's layout.
     layout: vk::DescriptorSetLayout,
     /// The pool of the one set, which destroying it frees.
@@ -848,6 +853,9 @@ pub(crate) struct Arrays {
     /// Optional fetch-tail elements past [`SAMPLED_ELEMENTS`] in set 1's sampled-texture array.
     pub(crate) fetch_elements: u32,
     pub(crate) grants: Mutex<Grants>,
+    /// The tables by the index of a texture's resource ID, whose entries are written under the
+    /// grants' lock.
+    pub(crate) tables: IndexTables,
     /// The sampler each sampler array's element at each index holds, plain, comparison and
     /// integer texture, as last written: a default, or a sampler the index's owner holds, so a
     /// handle here is never one destroyed. Written under the grants' lock.
@@ -932,10 +940,19 @@ impl Arrays {
         [self.first, self.layout]
     }
 
-    /// Set 0's layout, of a kernel's storage buffers on a device that binds them
+    /// Set 0's layout of `size`, of a kernel's storage buffers on a device that binds them
     /// (`crate::bound`).
-    pub(crate) fn buffer_layout(&self) -> vk::DescriptorSetLayout {
-        self.first
+    pub(crate) fn buffer_layout(&self, size: Size) -> vk::DescriptorSetLayout {
+        (self.smaller.get(size.at()).copied().flatten()).unwrap_or(self.first)
+    }
+
+    /// The set layouts of the pipelines of the kernels of each size smaller than the whole
+    /// ([`Size`]), on a device that binds a kernel's buffers: set 0, then set 1.
+    pub(crate) fn smaller_set_layouts(
+        &self,
+    ) -> [Option<[vk::DescriptorSetLayout; 2]>; Size::SMALLER] {
+        self.smaller
+            .map(|first| first.map(|first| [first, self.layout]))
     }
 
     /// Set 2's layout, the second-plane array's, where the device's limits hold it.
@@ -1054,6 +1071,9 @@ impl Arrays {
                 (None, _) if displaced => self.plane_set().map(|set| (set, NULL_SAMPLED)),
                 _ => None,
             };
+            if displaced {
+                (self.tables).write(IndexTable::HandleLevels, index, 0);
+            }
             elements.texels = texels.or(displaced.then_some([vk::BufferView::null(); 2]));
             // SAFETY: the caller's contract; the texture owns the index, and the lock is held.
             unsafe { self.write(device, index, &elements) };
@@ -1067,7 +1087,7 @@ impl Arrays {
     /// displaced, it writes the index's texture elements null too (the sampled, the storage, the
     /// second and set 2's), which a texture there may have held. The
     /// descriptor-slot gauge rises where no object held the index. The index's entry of the swizzle
-    /// `table` is `swizzle` from here. Its owner word, which [`Arrays::vacate_texels`] takes.
+    /// table is `swizzle` from here. Its owner word, which [`Arrays::vacate_texels`] takes.
     ///
     /// Err: [`Refusal::IndicesNotGranted`].
     ///
@@ -1081,7 +1101,7 @@ impl Arrays {
         device: &ash::Device,
         counters: &Counters,
         (index, views): (u32, [vk::BufferView; 2]),
-        (table, swizzle): (&Table, TexelSwizzle),
+        swizzle: TexelSwizzle,
     ) -> Result<Owner, Error> {
         let mut grants = lock(&self.grants);
         let Placed { owner, displaced } = grants.place(IndexClass::Texture, index)?;
@@ -1093,16 +1113,17 @@ impl Arrays {
             let null = vk::ImageView::null();
             elements = Elements::texture(None, Some(null), Some(NULL_SAMPLED));
             elements.plane = self.plane_set().map(|set| (set, NULL_SAMPLED));
+            (self.tables).write(IndexTable::HandleLevels, index, 0);
         }
         elements.texels = Some(views);
-        texel_swizzles::write(table, index, swizzle);
+        (self.tables).write(IndexTable::TexelSwizzles, index, swizzle.0);
         // SAFETY: the caller's contract; the texture buffer owns the index, and the lock is held.
         unsafe { self.write(device, index, &elements) };
         Ok(owner)
     }
 
     /// The texture buffer of `owner` goes from `index`: where it still owns the index, the index
-    /// is free, its texel-buffer elements are null again and its entry of the swizzle `table` is each
+    /// is free, its texel-buffer elements are null again and its entry of the swizzle table is each
     /// channel's own, and the descriptor-slot gauge falls.
     /// A displaced texture buffer's going touches nothing.
     ///
@@ -1114,11 +1135,10 @@ impl Arrays {
         device: &ash::Device,
         counters: &Counters,
         (index, owner): (u32, Owner),
-        table: &Table,
     ) {
         let mut grants = lock(&self.grants);
         if grants.vacate(IndexClass::Texture, index, owner) {
-            texel_swizzles::write(table, index, TexelSwizzle::default());
+            (self.tables).write(IndexTable::TexelSwizzles, index, 0);
             let elements = Elements {
                 texels: Some([vk::BufferView::null(); 2]),
                 ..Elements::default()
@@ -1186,6 +1206,7 @@ impl Arrays {
             let mut elements = Elements::texture(None, Some(null), second.then_some(NULL_SAMPLED));
             elements.plane = self.plane_set().map(|set| (set, NULL_SAMPLED));
             elements.texels = texels.then_some([vk::BufferView::null(); 2]);
+            (self.tables).write(IndexTable::HandleLevels, index, 0);
             // SAFETY: the caller's contract; the lock is held, so no object is placed there
             // before its elements are null.
             unsafe { self.write(device, index, &elements) };
@@ -1625,6 +1646,20 @@ impl Arrays {
         }
     }
 
+    /// Names the run of level elements of the texture of `owner` at `index` in the textures' level
+    /// table, as `entry`, where the texture still owns the index. The entry goes as the texture
+    /// vacates the index, or as another object displaces it there.
+    ///
+    /// The run stays the texture's until then, and no pending work reads the entry but by a level
+    /// of a texture no program declared: the texture takes its entry at the first launch that may
+    /// read it.
+    pub(crate) fn name_levels(&self, (index, owner): (u32, Owner), entry: HandleLevels) {
+        let grants = lock(&self.grants);
+        if grants.owns(IndexClass::Texture, index, owner) {
+            (self.tables).write(IndexTable::HandleLevels, index, entry.0);
+        }
+    }
+
     /// The texture of `levels` levels whose run is at `first` goes: each of its elements is null
     /// again, the run is free, and the level-elements gauge falls.
     ///
@@ -1860,6 +1895,7 @@ impl Arrays {
     pub(crate) unsafe fn destroy(&self, device: &ash::Device, counters: &Counters) {
         let made = Made {
             first: Some(self.first),
+            smaller: self.smaller,
             layout: Some(self.layout),
             pool: Some(self.pool),
             plain: Some(self.plain),
@@ -1883,6 +1919,7 @@ impl Arrays {
 #[derive(Default)]
 struct Made {
     first: Option<vk::DescriptorSetLayout>,
+    smaller: [Option<vk::DescriptorSetLayout>; Size::SMALLER],
     layout: Option<vk::DescriptorSetLayout>,
     pool: Option<vk::DescriptorPool>,
     plain: Option<vk::Sampler>,
@@ -1912,6 +1949,18 @@ impl Made {
         let first = unsafe { device.create_descriptor_set_layout(&first, None) }
             .map_err(Error::vulkan("vkCreateDescriptorSetLayout"))?;
         self.first = Some(first);
+        if buffers > 0 {
+            for (made, slots) in self.smaller.iter_mut().zip(Size::SLOTS) {
+                let bindings: Vec<_> = (bindings.iter().copied())
+                    .filter(|binding| binding.binding % KERNEL_BUFFER_BINDINGS < slots)
+                    .collect();
+                let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+                // SAFETY: the device is live, and it supports the layout these bindings are of.
+                let layout = unsafe { device.create_descriptor_set_layout(&info, None) }
+                    .map_err(Error::vulkan("vkCreateDescriptorSetLayout"))?;
+                *made = Some(layout);
+            }
+        }
         // SAFETY: the device is live, with the update-after-bind features of each binding's type
         // (the floor's). Fall back to no fetch tail if layout support refuses the extra slots.
         let occupancy = null_fallback.is_some();
@@ -2035,6 +2084,7 @@ impl Made {
         Ok(Arrays {
             occupancy: self.fallback.map(|_| Mutex::new(Occupancy::new())),
             first,
+            smaller: self.smaller,
             layout,
             pool,
             set,
@@ -2046,6 +2096,7 @@ impl Made {
             fallback: self.fallback,
             fetch_elements,
             grants: Mutex::new(grants),
+            tables: IndexTables::default(),
             samplers: Mutex::new(
                 vec![[plain, compare, plain]; SAMPLER_ELEMENTS as usize].into_boxed_slice(),
             ),
@@ -2078,10 +2129,8 @@ impl Made {
                     device.destroy_descriptor_set_layout(second, None);
                 }
             }
-            for layout in [self.planes_layout, self.layout, self.first]
-                .into_iter()
-                .flatten()
-            {
+            let others = [self.planes_layout, self.layout, self.first];
+            for layout in others.into_iter().chain(self.smaller).flatten() {
                 device.destroy_descriptor_set_layout(layout, None);
             }
         }

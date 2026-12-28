@@ -193,6 +193,22 @@ pub enum Refusal {
         /// The heap's bytes.
         heap_len: u64,
     },
+    /// A heap placed in a block the consumer took for buffers alone
+    /// ([`Device::take_buffer_block`](crate::Device::take_buffer_block)): a heap's texture
+    /// ([`Device::new_heap_texture`](crate::Device::new_heap_texture),
+    /// [`Device::new_heap_texture_for_views`](crate::Device::new_heap_texture_for_views)) or buffer
+    /// ([`Device::new_heap_buffer`](crate::Device::new_heap_buffer)). Refused is what names the
+    /// block as a heap's; a buffer placed in the block
+    /// ([`Device::new_buffer`](crate::Device::new_buffer)) and a texture over it, a linear image or
+    /// a texture buffer ([`Buffer::new_texture`](crate::Buffer::new_texture)), are made as in any
+    /// block. On a device whose driver has the fault the word is for, the block's memory takes no
+    /// optimal image, as a heap's textures are; the refusal is the same on every device.
+    ///
+    /// Basis: ours (the consumer said the block holds no heap; Metal's heaps have no such word).
+    BuffersOnlyBlock {
+        /// The block.
+        block: BlockId,
+    },
     /// A Managed buffer whose bytes are in a Private block
     /// ([`Device::new_managed_buffer`](crate::Device::new_managed_buffer)): a Managed buffer's
     /// bytes are the consumer's, which it writes, and a Private block has no pages the consumer
@@ -2643,8 +2659,9 @@ pub enum DrawKind {
     /// a negative width or past the bounds a draw records a viewport within, or one of a depth
     /// range past `[0, 1]` where the draw's pass has a depth attachment or its fragment function
     /// may read `[[position]]`'s z or w. No twin draws it for a vertex function that writes
-    /// `[[viewport_array_index]]` while the viewports set need different maps or have different
-    /// ranges, for a vertex function the consumer compiled, for a mesh draw, or, under the `Clamp`
+    /// `[[viewport_array_index]]` where one of the viewports set has a depth range past `[0, 1]` and
+    /// another a different range, or where they need different maps (they differ in direction, or
+    /// one lies past the bounds), for a vertex function the consumer compiled, for a mesh draw, or, under the `Clamp`
     /// depth clip mode, for a depth range all of which lies past `[0, 1]` where the fragment
     /// function may read `[[position]]`'s z or w.
     Viewport,
@@ -2884,15 +2901,18 @@ pub enum RenderPassKind {
     ResolveUsage,
     /// A depth or stencil resolve the device's resolve modes do not offer
     /// (`VkPhysicalDeviceDepthStencilResolveProperties`): a depth attachment's `Min` or `Max`
-    /// filter where `supportedDepthResolveModes` lacks its mode; the stencil filter
-    /// `DepthResolvedSample`, the stencil of the sample the depth resolve keeps, which no Vulkan
-    /// resolve mode is; or the two aspects of one depth-stencil attachment resolving where the
-    /// device pairs no such resolves (`independentResolveNone` for one aspect alone,
+    /// filter where `supportedDepthResolveModes` lacks its mode; or the two aspects of one
+    /// depth-stencil attachment resolving where the device pairs no such resolves (`independentResolveNone` for one aspect alone,
     /// `independentResolve` for two modes; VUID-VkRenderingInfo-pDepthAttachment-06104 and
     /// -06105). Without the attachment feedback loop, whose passes are render pass objects, one
     /// aspect alone is such a pair too where the pass attaches no other
     /// (VUID-VkSubpassDescriptionDepthStencilResolve-pDepthStencilResolveAttachment-03185).
     ResolveFilter,
+    /// The stencil filter `DepthResolvedSample`, the stencil of the sample the depth resolve keeps,
+    /// beside a depth that resolves by `Min` or `Max`, or does not resolve. No Vulkan resolve mode
+    /// is it, and no query says which sample a depth resolve kept. Beside a depth that resolves by
+    /// `Sample0` it is sample 0's stencil, which every device resolves.
+    DepthResolvedSample,
     /// A store action an encoder sets that does not resolve (`setColorStoreAction:atIndex:` and
     /// its depth and stencil siblings), for an attachment whose pass left its store action
     /// `Unknown` with a resolve texture: the rendering began resolving into the texture, as Vulkan
@@ -3403,7 +3423,10 @@ pub enum Limit {
     /// writes or reads at a level other than the constant 0 (MSL `write(color, coord, lod)` at a
     /// level the function computes), or a texture written through its storage alias (the crate's
     /// README, known gaps of textures) to a slot its function writes or reads through
-    /// `access::read_write`, where no free run of set 1's level elements holds the texture's
+    /// `access::read_write`; or a dispatch or a draw of a function that writes or reads textures at
+    /// such a level through a handle (an argument buffer's texture, a resource ID), whose encoder
+    /// declares (`useResource:usage:`) or binds a texture of more than one level made for shader
+    /// writes: where no free run of set 1's level elements holds the texture's
     /// levels: each such texture holds the shortest run of 1, 2, 4, 8 or 16 elements that holds a
     /// single-level storage view of each of its levels, from its first such bind until it is
     /// released and its work retired, so 4,096 textures of 9 to 15 levels fill them, and 32,760 of
@@ -3940,6 +3963,11 @@ impl fmt::Display for Refusal {
             } => write!(
                 f,
                 "a heap buffer of {length} bytes at offset {offset} leaves its heap of {heap_len} bytes"
+            ),
+            Refusal::BuffersOnlyBlock { block } => write!(
+                f,
+                "block {} was taken for buffers alone, and takes no heap",
+                block.get()
             ),
             Refusal::ManagedBlockPrivate { block } => write!(
                 f,
@@ -4542,7 +4570,7 @@ impl fmt::Display for Refusal {
             } => {
                 let why = match kind {
                     SamplePositionsKind::Unsupported => {
-                        "the device has no programmable sample positions"
+                        "the device answers programmableSamplePositionsSupported no"
                     }
                     SamplePositionsKind::Count => "more positions than samples",
                     SamplePositionsKind::Coordinate => "a coordinate outside [0, 1)",

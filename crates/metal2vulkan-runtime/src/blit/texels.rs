@@ -5,6 +5,7 @@
 //! kernel 0.4 ms (a Core Ultra 7 155U, both in one run).
 
 use super::{buffer_copy, sides, BlitCommandEncoder, BufferLayout, Lies, Side, TexturePlace};
+use crate::bound::Size;
 use crate::buffer::{Buffer, BufferObject};
 use crate::counters::Metric;
 use crate::error::{Error, Refusal};
@@ -132,7 +133,7 @@ impl BlitCommandEncoder {
         // contract.
         unsafe {
             building.order(command, &[], Metric::BlitBarriers);
-            building.bind_compute(&core, command, pipeline);
+            building.bind_compute(&core, command, (pipeline, Size::Whole, true));
             if building.push_needed(&push) {
                 device.cmd_push_constants(command, core.layout, PUSH_STAGES, 0, &push);
             }
