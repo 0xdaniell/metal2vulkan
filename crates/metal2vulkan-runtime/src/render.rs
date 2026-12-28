@@ -532,6 +532,8 @@ pub(crate) struct Addresses {
     pub(crate) whole: bool,
     /// A field is [`FieldValue::TexelSwizzles`].
     pub(crate) texels: bool,
+    /// A field is [`FieldValue::HandleLevels`].
+    pub(crate) levels: bool,
 }
 
 impl Addresses {
@@ -543,6 +545,7 @@ impl Addresses {
                 FieldValue::ZeroAddress => of.zero = true,
                 FieldValue::IndirectRange => of.whole = true,
                 FieldValue::TexelSwizzles => of.texels = true,
+                FieldValue::HandleLevels => of.levels = true,
                 _ => {}
             }
         }
@@ -559,6 +562,8 @@ pub(crate) struct Draws {
     pub(crate) buffers: Vec<(usize, u32, Access)>,
     /// Each texture slot a function uses, likewise.
     pub(crate) textures: Vec<(usize, u32, Access)>,
+    /// The same slots, a bit each, by table.
+    pub(crate) texture_slots: [u128; TABLES],
     /// Each texture slot a function only queries, with its function, sorted: its interface entry
     /// samples, reads and writes nothing (`TextureAccess`), as a query of its width, height,
     /// depth, array length, level count or sample count reads no texel. A draw reads no
@@ -692,6 +697,10 @@ pub(crate) struct Draws {
     pub(crate) reaches_unbound: bool,
     /// Whether a function writes memory (`PipelineInterface::writes_memory`).
     pub(crate) writes_memory: bool,
+    /// Whether the images its functions touch are those its texture slots hold, which they only
+    /// read, and they write no memory: a pass whose first draw touches nothing earlier passes wrote
+    /// may run beside them (`crate::unordered`).
+    pub(crate) slots_alone: bool,
     /// The bytes of the push range the functions read, from 0.
     pub(crate) push_len: u32,
     /// Each field: where it goes, the tables it reads, and its value.
@@ -782,6 +791,86 @@ pub(crate) struct SplitReads {
 }
 
 impl Draws {
+    /// Whether every image its functions may read or write, but the pass's own attachments, is at a
+    /// slot of [`textures`](Self::textures), which they read alone, and no function writes memory:
+    /// what a draw touches is then what its slots hold ([`slots_alone`](Self::slots_alone)).
+    ///
+    /// Every field is named, with no `..`: a new one is said here to reach nothing more, or the
+    /// runtime does not compile.
+    fn reaches_slots_alone(&self) -> bool {
+        let Draws {
+            stored,
+            reads_unbound,
+            writes_unbound,
+            unbound_storage,
+            reaches_unbound,
+            writes_memory,
+            copies_commands,
+            encodes,
+            handle_float_images,
+            handle_float_writes,
+            handle_texel_reads,
+            // What a draw reads of buffers: a write of one orders itself (`crate::unordered`).
+            constant_data: _,
+            buffers: _,
+            queried: _,
+            texel_buffers: _,
+            usages: _,
+            extended_slots: _,
+            storage_reads: _,
+            formatless: _,
+            own_pixel: _,
+            bicubic: _,
+            levels: _,
+            bindings: _,
+            strides: _,
+            rotated_blend_color: _,
+            texel_swizzles: _,
+            push_len: _,
+            fields: _,
+            addresses: _,
+            offsets: _,
+            ids: _,
+            pushes_levels: _,
+            blocks: _,
+            spills: _,
+            first_instance_zero: _,
+            patches: _,
+            factor_stride: _,
+            factor_scale: _,
+            control_point_index_type: _,
+            records: _,
+            mesh_records: _,
+            patch_records: _,
+            selects_viewport: _,
+            stencil_bit: _,
+            reads_front_facing: _,
+            // What it reads of its pass's attachments, which the pass answers for.
+            fetched: _,
+            split_reads: _,
+            planes_fetched: _,
+            in_place_colors: _,
+            in_place_textures: _,
+            inputs: _,
+            // The slots, the second planes of what they hold, and what is answered from other
+            // fields.
+            textures: _,
+            texture_slots: _,
+            planes: _,
+            early: _,
+            reaches_commands: _,
+            asks_textures: _,
+            lasts: _,
+            plain: _,
+            slots_alone: _,
+        } = self;
+        stored.is_empty()
+            && encodes.is_empty()
+            && !(*reads_unbound || *writes_unbound || *unbound_storage || *reaches_unbound)
+            && !(*writes_memory || *copies_commands)
+            && !(*handle_float_images || *handle_float_writes || *handle_texel_reads)
+    }
+
     /// What its functions may reach through a handle that only a content lowered for it reads or
     /// writes as Metal does.
     pub(crate) fn through_handles(&self) -> Handles {
@@ -852,6 +941,10 @@ pub(crate) struct RenderCompiled {
     /// declares may ask of the next draw though nothing bound changed ([`stands`](Self::stands));
     /// any resource past its slots; or what an earlier pass wrote, in its vertex stages.
     pub(crate) past_slots: bool,
+    /// Whether a draw of another state before it leaves more to ask than what is bound: it is
+    /// [`past_slots`](Self::past_slots), or may touch an image its slots don't hold
+    /// ([`Draws::slots_alone`]).
+    pub(crate) looks_again: bool,
     /// Whether a draw of points rasterizes them: the vertex function writes `[[point_size]]`, or
     /// the descriptor names the point class, under which Metal draws a point of a function that
     /// writes no size 1 pixel wide (the module writes `PointSize` 1.0). Under any other class
@@ -2515,6 +2608,7 @@ fn draws(
                     texel_swizzles[at] = true;
                     FieldValue::TexelSwizzles
                 }
+                PushField::HandleLevels => FieldValue::HandleLevels,
                 PushField::TessellationFactorAddress => FieldValue::TessellationFactors,
                 PushField::TessellationFactorInstanceStride => FieldValue::TessellationFactorStride,
                 PushField::TessellationFactorScale => {
@@ -2717,6 +2811,8 @@ fn draws(
         unbound_storage: translated.unbound_storage_textures,
         reaches_unbound: translated.reaches_unbound_handles,
         writes_memory: translated.writes_memory,
+        slots_alone: false,
+        texture_slots: [0; TABLES],
         push_len,
         fields,
         addresses,
@@ -2756,6 +2852,10 @@ fn draws(
         || !draws.bicubic.is_empty()
         || !draws.levels.is_empty();
     draws.reaches_commands = draws.copies_commands || !draws.encodes.is_empty();
+    draws.slots_alone = draws.reaches_slots_alone();
+    for &(table, slot, _) in &draws.textures {
+        draws.texture_slots[table] |= 1 << slot;
+    }
     draws.lasts = !(draws.patches
         || draws.first_instance_zero
         || draws.pushes_levels
@@ -2832,6 +2932,12 @@ fn table_of(stage: Stage) -> Option<usize> {
         Stage::Mesh => Some(MESH),
         _ => None,
     }
+}
+
+/// The slots of `masks`, a mask a table, of the functions that run before the fragment function (a
+/// vertex function, or a mesh state's object and mesh functions) and of the fragment function.
+fn before_the_fragments(masks: [u32; TABLES]) -> (u32, u32) {
+    (masks[VERTEX] | masks[OBJECT] | masks[MESH], masks[FRAGMENT])
 }
 
 /// Whether `later`, the draws of another content of the state of `whole`, write no more than
@@ -3655,6 +3761,7 @@ impl RenderCompiled {
             named,
             word_handles: handles.unwrap_or(false),
             past_slots,
+            looks_again: past_slots || !draws.slots_alone,
             rasterizes_points: pipeline.graphics.writes_point_size
                 || content.class == PrimitiveTopologyClass::Point,
             interpolates_at_sample: pipeline.graphics.interpolates_at_sample,
@@ -5592,6 +5699,9 @@ impl RenderPipelineState {
 
     /// No Metal counterpart: bitmasks `(vertex, fragment)` of buffer slots (`0..31`) that draws
     /// with this pipeline may read or write (including fixed-function and pulled vertex inputs).
+    /// A mesh state's first mask holds its object and mesh functions' slots together: a set bit
+    /// says that one of the two uses its own slot of that index, not which.
+    /// [`buffer_accesses`](Self::buffer_accesses) answers each of them alone.
     /// Returns `(u32::MAX, u32::MAX)` if any shader reads or writes through an unbound address
     /// (`reads_unbound || writes_unbound`).
     pub fn used_buffer_masks(&self) -> (u32, u32) {
@@ -5620,7 +5730,7 @@ impl RenderPipelineState {
                 _ => {}
             }
         }
-        (masks[VERTEX], masks[FRAGMENT])
+        before_the_fragments(masks)
     }
 
     /// No Metal counterpart: whether a draw with this pipeline may write memory, a buffer's or a
@@ -5630,8 +5740,9 @@ impl RenderPipelineState {
     }
 
     /// No Metal counterpart: bitmasks `(vertex, fragment)` of buffer slots (`0..31`) that draws
-    /// with this pipeline may write. Returns `(u32::MAX, u32::MAX)` if any shader writes through
-    /// an unbound address (`writes_unbound`).
+    /// with this pipeline may write. A mesh state's first mask holds its object and mesh functions'
+    /// slots together, as [`used_buffer_masks`](Self::used_buffer_masks) does. Returns
+    /// `(u32::MAX, u32::MAX)` if any shader writes through an unbound address (`writes_unbound`).
     pub fn writable_buffer_masks(&self) -> (u32, u32) {
         let draws = &self.inner.compiled.draws;
         if draws.writes_unbound {
@@ -5641,7 +5752,7 @@ impl RenderPipelineState {
             || OffsetLayout::writable_slots(&draws.buffers),
             |layout| layout.writable,
         );
-        (masks[VERTEX], masks[FRAGMENT])
+        before_the_fragments(masks)
     }
 
     /// `maxTotalThreadsPerObjectThreadgroup`: a mesh state's object stage's maximum by Metal's

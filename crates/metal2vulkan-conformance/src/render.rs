@@ -2432,9 +2432,6 @@ pub enum RenderStep {
         after: RenderStages,
         before: RenderStages,
     } => "memoryBarrierWithResources",
-    /// `textureBarrier`, deprecated: what the draws before it wrote to the pass's own textures is
-    /// there for the fragment functions of the draws after it.
-    TextureBarrier => "textureBarrier",
     /// `setFragmentTexture:atTextureIndex:samplerState:atSamplerIndex:`, private: a texture and a
     /// sampler bound by one call.
     FragmentTextureSampled {
@@ -3079,11 +3076,11 @@ impl ReadAt {
     }
 }
 
-/// One blit encoder: the fence it waits for ahead of its commands, the commands in their order, and
+/// One blit encoder: the fences it waits for ahead of its commands, the commands in their order, and
 /// the fence it updates behind them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlitPass {
-    pub waits: Option<Handle>,
+    pub waits: Vec<Handle>,
     pub steps: Vec<BlitStep>,
     pub updates: Option<Handle>,
 }
@@ -3092,7 +3089,7 @@ impl BlitPass {
     /// The encoder of `steps` beside no fence.
     pub const fn new(steps: Vec<BlitStep>) -> Self {
         Self {
-            waits: None,
+            waits: Vec::new(),
             steps,
             updates: None,
         }
@@ -3100,10 +3097,7 @@ impl BlitPass {
 
     /// The words a case's input fingerprint covers.
     pub fn words(&self) -> Vec<u8> {
-        let mut words = vec![
-            u8::from(self.waits.is_some()),
-            u8::from(self.updates.is_some()),
-        ];
+        let mut words = vec![self.waits.len() as u8, u8::from(self.updates.is_some())];
         for step in &self.steps {
             words.extend(step.words());
         }

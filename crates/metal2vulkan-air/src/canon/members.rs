@@ -36,7 +36,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::budget::Meter;
 use crate::error::Error;
 use crate::intrinsics::{AirIntrinsic, FunctionTable};
-use crate::ir::{BlockId, Body, Call, Callee, Const, ConstExpr, Constant, FastMath, Idx};
+use crate::ir::{BlockId, Body, Call, Callee, CastOp, Const, ConstExpr, Constant, FastMath, Idx};
 use crate::ir::{Inst, InstId, InstKind, ModuleParts, Type, TypeId, TypeTable, Value};
 
 use super::devirt::{self, TableParam};
@@ -139,28 +139,49 @@ pub(super) fn read_all(
 
 /// [`read_all`], where `body` chooses between struct values that hold a pointer: a function that
 /// returns one of two structs of textures leaves a `select` or `phi` of them, and lowering follows a
-/// pointer through a choice of pointers. And where it reads a member of a struct too large for lowering
-/// to hold ([`oversized`]).
+/// pointer through a choice of pointers. Where a pointer read out of a struct value is one side of a
+/// choice, or the body also stores a pointer or takes one as an integer: a function that takes such a
+/// struct by value and writes a texture of it through a reference stores an `extractvalue`, where
+/// lowering writes the texture itself, and writes it as a number wherever that texture is read. And
+/// where it reads a member of a struct too large for lowering to hold ([`oversized`]).
 pub(super) fn chosen(
     body: Body,
     parts: &mut ModuleParts,
     params: &[TypeId],
     m: &mut Meter,
 ) -> Result<Body, Error> {
+    let pointer = |v: &Value| {
+        let Value::Inst(id) = v else { return None };
+        let inst = body.insts.get(*id)?;
+        matches!(parts.types.get(inst.ty), Some(Type::Ptr { .. })).then_some(inst)
+    };
+    let member =
+        |v: &Value| pointer(v).is_some_and(|i| matches!(i.kind, InstKind::ExtractValue { .. }));
+    let choice = |i: &Inst| holds_pointer(&parts.types, i.ty);
     // The struct read last, which is no large one: the members of one are read one after another.
     let mut held = None;
-    let mut any = false;
-    for i in body.insts.values() {
+    let (mut read, mut moved, mut any) = (false, false, false);
+    for (id, inst) in body.insts.iter() {
         m.tick(1)?;
-        any = match &i.kind {
-            InstKind::Select { .. } | InstKind::Phi { .. } => holds_pointer(&parts.types, i.ty),
-            InstKind::ExtractValue { agg, .. } => {
-                let ty = body.value_ty(&parts.consts, params, *agg);
-                ty != std::mem::replace(&mut held, ty)
-                    && ty.is_some_and(|ty| oversized(&parts.types, ty))
+        match &inst.kind {
+            InstKind::Select { t, f, .. } => any |= choice(inst) || member(t) || member(f),
+            InstKind::Phi { incoming, .. } => {
+                any |= choice(inst) || incoming.iter().any(|(v, _)| member(v));
             }
-            _ => false,
-        };
+            InstKind::ExtractValue { agg, .. } => {
+                read |= member(&Value::Inst(id));
+                let ty = body.value_ty(&parts.consts, params, *agg);
+                any |= ty != std::mem::replace(&mut held, ty)
+                    && ty.is_some_and(|ty| oversized(&parts.types, ty));
+            }
+            InstKind::Store { val: v, .. }
+            | InstKind::Cast {
+                op: CastOp::PtrToInt,
+                v,
+            } => moved |= pointer(v).is_some(),
+            _ => {}
+        }
+        any |= read && moved;
         if any {
             break;
         }
@@ -323,9 +344,12 @@ fn holds_address(parts: &ModuleParts, v: Value, m: &mut Meter) -> Result<bool, E
         Some(Const::Aggregate(_) | Const::Expr(ConstExpr::Cast { .. })) => {}
         _ => return Ok(false),
     }
-    let mut stack = vec![c];
+    let (mut stack, mut met) = (vec![c], BTreeSet::new());
     while let Some(c) = stack.pop() {
         m.tick(1)?;
+        if !met.insert(c) {
+            continue;
+        }
         match parts.consts.get(c).map(|k| &k.value) {
             Some(Const::FuncAddr(_)) => return Ok(true),
             Some(Const::Aggregate(of)) => stack.extend(of.iter().copied()),
@@ -381,35 +405,13 @@ fn holds_pointer(types: &TypeTable, ty: TypeId) -> bool {
 
 /// The most scalars, a vector's lanes counted singly, and the deepest nesting of a struct or array
 /// that lowering holds as one value (`lower::arith::legal`'s bounds).
-const HELD_SCALARS: u64 = 256;
-const HELD_DEPTH: u32 = 8;
+const HELD_SCALARS: u32 = 256;
+const HELD_DEPTH: u16 = 8;
 
 /// Whether `ty` is a struct or array that lowering holds as no one value, for its size.
 fn oversized(types: &TypeTable, ty: TypeId) -> bool {
-    is_struct(types, ty) && scalars(types, ty, 0, HELD_SCALARS).is_none()
-}
-
-/// The scalars of `ty`, or `None` where they are more than `budget` or nested past [`HELD_DEPTH`].
-/// An array's element is walked once, with its share of the budget.
-fn scalars(types: &TypeTable, ty: TypeId, depth: u32, budget: u64) -> Option<u64> {
-    if depth > HELD_DEPTH {
-        return None;
-    }
-    let n = match types.get(ty) {
-        Some(Type::Array { len: 0, .. }) => 0,
-        Some(Type::Array { elem, len }) => {
-            len.checked_mul(scalars(types, *elem, depth + 1, budget / len)?)?
-        }
-        Some(Type::Struct { fields, .. }) => {
-            let mut used = 0;
-            for f in fields {
-                used += scalars(types, *f, depth + 1, budget - used)?;
-            }
-            used
-        }
-        _ => u64::from(types.lanes(ty).unwrap_or(1)),
-    };
-    (n <= budget).then_some(n)
+    let (scalars, levels) = types.scalars(ty);
+    is_struct(types, ty) && (scalars > HELD_SCALARS || levels > HELD_DEPTH)
 }
 
 /// Whether a struct value of type `ty` is read by its members.

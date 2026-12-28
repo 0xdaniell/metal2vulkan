@@ -49,7 +49,7 @@ use crate::air::Entry;
 use crate::budget::{tree_bytes, Growth, Meter};
 use crate::device::function_storage;
 use crate::device::requirements::VkLimit;
-use crate::device::subgroup::{self, SimdClass, SubgroupRequirement, Tier};
+use crate::device::subgroup::{self, SimdClass, SubgroupModel, SubgroupRequirement, Tier};
 use crate::device::DeviceProfile;
 use crate::error::{
     invariant, Capability, DiagName, Error, Feature, IdentityCause, ImageblockCause, LowerFamily,
@@ -215,14 +215,16 @@ pub struct FamilyPlans {
 }
 
 impl FamilyPlans {
-    /// Call `f` with each value instruction `id` (`inst`) of `body` reads where it stands, as
-    /// the families lower it: none for an instruction that emits nothing (a planned index
-    /// extension, or a `ptrtoint` whose bits go only into forwarding cells); the value a forwarding
-    /// `extractvalue` forwards, instead of its aggregate; the values a saturation is computed from
-    /// (`arith::saturate`), instead of its operands; and otherwise each operand, a use of an index
-    /// extension reading the extension's narrow operand. A typed access whose chain takes its `getelementptr`'s index operands reads those
-    /// too. A phi reads nothing where it stands: its copies read at the end of each incoming block
-    /// ([`FamilyPlans::incoming_read`]).
+    /// Call `f` with each value instruction `id` (`inst`) of `body` reads where it stands, as the
+    /// families lower it: none for an instruction that emits nothing (a planned index extension, a
+    /// `ptrtoint` whose bits go only into forwarding cells, or a store whose bytes nothing reads);
+    /// the value a forwarding `extractvalue` forwards, instead of its aggregate; the values a
+    /// saturation is computed from (`arith::saturate`), instead of its operands; the handle whose
+    /// resource ID a store writes, instead of the `ptrtoint` of it that it stores
+    /// (`access::handle::written`); and otherwise each operand, a use of an index extension reading
+    /// the extension's narrow operand. A typed access whose chain takes its `getelementptr`'s index
+    /// operands reads those too. A phi reads nothing where it stands: its copies read at the end of
+    /// each incoming block ([`FamilyPlans::incoming_read`]).
     ///
     /// This is the one hook for what an instruction reads: the block-crossing values (`select`),
     /// each block's imports and the predicated walk's reloads (`lower::emit`), and the predicated
@@ -258,6 +260,7 @@ impl FamilyPlans {
             .index_extensions
             .iter()
             .chain(&self.access.cell_bits)
+            .chain(&self.access.unread_stores)
         {
             mark(id, ReadIndex::READS_NOTHING);
         }
@@ -266,6 +269,9 @@ impl FamilyPlans {
         }
         for &id in self.access.typed_indices.keys() {
             mark(id, ReadIndex::TYPED_INDICES);
+        }
+        for &id in &self.access.data_handles {
+            mark(id, ReadIndex::WRITES_HANDLE);
         }
         ReadIndex { flags }
     }
@@ -290,6 +296,12 @@ impl FamilyPlans {
         if named(id, ReadIndex::FORWARDED) {
             if let Some(s) = self.arith.saturations.get(&id) {
                 return s.for_each_value(|v| f(read(v)));
+            }
+        }
+        if named(id, ReadIndex::WRITES_HANDLE) {
+            if let Some((handle, ptr)) = access::handle::written(body, &self.access, id) {
+                f(read(handle));
+                return f(read(ptr));
             }
         }
         let forwarded = if named(id, ReadIndex::FORWARDED) {
@@ -333,6 +345,8 @@ impl ReadIndex {
     const FORWARDED: u8 = 2;
     /// A typed access that reads its GEP's index operands (`access::AccessPlan::typed_indices`).
     const TYPED_INDICES: u8 = 4;
+    /// A store of a handle's resource ID (`access::AccessPlan::data_handles`).
+    const WRITES_HANDLE: u8 = 8;
 
     /// Whether a plan of kind `bit` may name instruction `id`.
     fn names(&self, id: InstId, bit: u8) -> bool {
@@ -462,6 +476,16 @@ pub struct SelectCx<'a> {
 }
 
 impl<'a> SelectCx<'a> {
+    /// The subgroup facts the function runs under: the profile's, a post-tessellation vertex
+    /// function's vertex stage being Vulkan's tessellation evaluation stage.
+    pub fn subgroups(&self) -> SubgroupModel {
+        let model = &self.profile.fields().subgroup;
+        match self.families.tessellation.eval {
+            Some(_) => model.of_evaluation(),
+            None => *model,
+        }
+    }
+
     /// Whether the function holds its buffers to what its accesses state
     /// (`LoweringInputs::stated_alignments`): a kernel on a device that binds its buffers, where
     /// the view of a bound buffer has one element size, so an access of 16 bytes is one only where
@@ -1375,6 +1399,8 @@ fn select_body(
     select_params(cx)?;
     // The `half` chains' operations held at `float` precision, before any of them is selected.
     cx.families.arith.held_at_float = arith::half_chain::plan(cx, m)?;
+    // The differences computed the other way round, before any of them is selected.
+    cx.families.arith.turned = arith::difference::plan(cx, m)?;
 
     for (b, block) in body.blocks.iter() {
         for id in block.inst_ids() {
@@ -1552,7 +1578,6 @@ fn finish(
     simd::partly_live(&mut cx, &sel.strategy, m)?;
     simd::whole_quads(&mut cx, &sel.strategy, m)?;
     simd::finish(&mut cx, m)?;
-    tessellation::finish(&mut cx)?;
     sync::memory_model::finish(&mut cx)?;
     arith::finish(&mut cx, m)?;
 
@@ -1589,7 +1614,7 @@ fn finish(
     // `Direct` tier pins the device's widest mode (`simd::widest_pin`) emulates them on every
     // dispatch, which no variant selects, unless the emulated tier refuses it below or the kernel
     // keeps the pin (`widest_pin`, a plan made again past its driver's stage bound).
-    let model = &p.fields().subgroup;
+    let model = &cx.subgroups();
     let variant = cx.inputs.emulated_simdgroups && stage == Stage::Kernel;
     // A kernel whose every cross-lane operation stays inside its quad takes its quads from the
     // subgroup at the size the device gives, where the device's narrowest size is below 32: no
@@ -1628,9 +1653,9 @@ fn finish(
     // The threadgroup arena's words, now that every access and the tier are known.
     access::local::choose_words(&mut cx, tier);
     let requirement = if cx.families.simd.quad_free {
-        subgroup::quad_requirement(stage, &p.fields().subgroup)
+        subgroup::quad_requirement(stage, model)
     } else {
-        subgroup::requirement(tier, stage, &p.fields().subgroup)
+        subgroup::requirement(tier, stage, model)
     };
     let dispatch = match stage {
         Stage::Kernel | Stage::Object | Stage::Mesh => Some(dispatch::plan_kernel(&mut cx, tier)?),
@@ -1702,7 +1727,8 @@ fn identity_unsourced(f: &RuntimeFact) -> bool {
 /// (`PushField::RenderTargetArrayLength`); the address of the runtime's memory that holds a
 /// kernel's private arena past the floor (`PushField::PrivateArenaAddress`), and of the
 /// pipeline's constant data (`PushField::ConstantDataAddress`); the address of the texture
-/// buffers' swizzle table (`PushField::TexelSwizzles`); the draw's viewport
+/// buffers' swizzle table (`PushField::TexelSwizzles`) and of the textures' level table
+/// (`PushField::HandleLevels`); the draw's viewport
 /// count, at or past which a vertex function that writes `[[viewport_array_index]]` stores
 /// `ViewportIndex` 0 (`PushField::ViewportCount`); the draw's viewport depth range, which a
 /// vertex function under the depth range fold folds into its position
@@ -1780,6 +1806,7 @@ fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
         | PushField::PrivateArenaAddress
         | PushField::ConstantDataAddress
         | PushField::TexelSwizzles
+        | PushField::HandleLevels
         | PushField::ViewportCount
         | PushField::DepthRangeFold
         | PushField::ViewportFold

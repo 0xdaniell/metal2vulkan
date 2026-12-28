@@ -22,7 +22,7 @@ use crate::values::{
     StoreActionOptions, VisibilityResultMode, VisibilityResultType,
 };
 use crate::work::Plane;
-use metal2vulkan::metal::{BarrierScope, DataType, PixelFormat, PrimitiveType, TriangleFillMode};
+use metal2vulkan::metal::{DataType, PixelFormat, PrimitiveType, TriangleFillMode};
 use metal2vulkan::pipeline::LinkedFunctions;
 use metal2vulkan_runtime as rt;
 
@@ -132,8 +132,10 @@ fn store(action: StoreAction) -> Answer<rt::StoreAction> {
     })
 }
 
-/// An attachment's store action options, refused where set: the runtime's attachments have no
-/// field for them.
+/// A depth or stencil attachment's store action options, refused where set: the runtime's
+/// attachments have no field for them. A colour attachment's one option,
+/// `MTLStoreActionOptionCustomSamplePositions`, is left out, as the program that uses the runtime
+/// leaves it out: the samples it keeps the positions of resolve to their average wherever they lie.
 fn optionless(options: StoreActionOptions) -> Answer<()> {
     if options != StoreActionOptions::default() {
         return Err(Failure::unavailable("storeActionOptions"));
@@ -910,7 +912,7 @@ impl RtSide<'_> {
                 })(),
                 RenderWork::Blit(pass) => (|| {
                     let mut blit = command_buffer.blit_command_encoder().map_err(of_rt)?;
-                    if let Some(fence) = pass.waits {
+                    for &fence in &pass.waits {
                         blit.wait_for_fence(self.held_fence(fence)?)
                             .map_err(of_rt)?;
                     }
@@ -1186,7 +1188,6 @@ impl RtSide<'_> {
         descriptor.render_target_array_length = pass.array_length;
         for (at, color) in pass.colors.iter().enumerate() {
             let Some(held) = color.texture else { continue };
-            optionless(color.options)?;
             let attachment = (descriptor.color_attachments.get_mut(at))
                 .ok_or_else(|| Failure::named("NoSuchAttachment", format!("color {at}")))?;
             attachment.texture = Some(self.held_texture(held)?.clone());
@@ -1795,9 +1796,6 @@ impl RtSide<'_> {
             }
             RenderStep::BarrierScope { scope, .. } => {
                 encoder.memory_barrier_with_scope(*scope).map_err(of_rt)
-            }
-            RenderStep::TextureBarrier => {
-                (encoder.memory_barrier_with_scope(BarrierScope::RENDER_TARGETS)).map_err(of_rt)
             }
             // The runtime's calls name no stages: a use declares the access for every one, and a
             // barrier orders every one.
