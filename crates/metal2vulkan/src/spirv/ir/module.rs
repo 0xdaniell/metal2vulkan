@@ -1222,8 +1222,10 @@ pub struct Phi {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Merge {
-    /// `OpSelectionMerge`.
-    Selection { merge: BlockId },
+    /// `OpSelectionMerge`; `uniform` where its condition is known to be one value over the draw
+    /// or dispatch, which has it written `DontFlatten`: a driver that flattens a short selection
+    /// (NIR's peephole select) has every invocation compute the arm none takes.
+    Selection { merge: BlockId, uniform: bool },
     /// `OpLoopMerge`. Only `FunctionBuilder::loop_` creates one, and it records a [`LoopMeta`].
     Loop { merge: BlockId, cont: BlockId },
 }

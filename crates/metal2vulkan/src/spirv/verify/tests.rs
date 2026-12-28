@@ -517,7 +517,12 @@ fn a_merge_declaration_fits_its_terminator() {
 fn a_block_merges_one_construct() {
     let k0 = kernel();
     let (e, m2) = (k0.at(0), k0.at(7));
-    let v = tampered(|k| k.block(e).merge = Some(Merge::Selection { merge: m2 }));
+    let v = tampered(|k| {
+        k.block(e).merge = Some(Merge::Selection {
+            merge: m2,
+            uniform: false,
+        })
+    });
     assert_eq!(v, Violation::SharedMerge(m2));
 }
 
@@ -538,7 +543,12 @@ fn a_continue_target_lies_inside_its_loop() {
 fn constructs_nest() {
     let k0 = kernel();
     let (e, c1, m1) = (k0.at(0), k0.at(5), k0.at(3));
-    let v = tampered(|k| k.block(e).merge = Some(Merge::Selection { merge: c1 }));
+    let v = tampered(|k| {
+        k.block(e).merge = Some(Merge::Selection {
+            merge: c1,
+            uniform: false,
+        })
+    });
     assert_eq!(v, Violation::ConstructNesting(m1));
 }
 

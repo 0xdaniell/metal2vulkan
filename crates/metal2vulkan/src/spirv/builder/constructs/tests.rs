@@ -158,7 +158,13 @@ fn if_merges_fall_through_values_by_phi_in_arm_order() {
     });
     let (header, phi, one, two, merge) = out.expect("ran");
     let h = blk(&m, header);
-    assert_eq!(h.merge, Some(Merge::Selection { merge }));
+    assert_eq!(
+        h.merge,
+        Some(Merge::Selection {
+            merge,
+            uniform: false
+        })
+    );
     let Terminator::CondBranch { t: tb, f: fb, .. } = h.term else {
         panic!("header ends in a conditional branch: {:?}", h.term);
     };
@@ -227,7 +233,7 @@ fn arms_that_exit_add_no_phi_incoming() {
         .blocks()
         .iter()
         .filter_map(|b| match b.merge {
-            Some(Merge::Selection { merge }) => Some(merge),
+            Some(Merge::Selection { merge, .. }) => Some(merge),
             _ => None,
         })
         .collect();
@@ -417,7 +423,13 @@ fn switch_targets_one_fresh_block_per_case_and_merges_by_phi() {
     });
     let (header, vals, merge) = out.expect("ran");
     let h = blk(&m, header);
-    assert_eq!(h.merge, Some(Merge::Selection { merge }));
+    assert_eq!(
+        h.merge,
+        Some(Merge::Selection {
+            merge,
+            uniform: false
+        })
+    );
     let Terminator::Switch { default, cases, .. } = &h.term else {
         panic!("switch");
     };

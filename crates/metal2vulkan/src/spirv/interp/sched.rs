@@ -411,7 +411,7 @@ fn structured_order(m: &TypedModule, entry: Option<BlockId>, order: &mut [u32]) 
                 s.push(merge);
                 s.push(cont);
             }
-            Some(crate::spirv::ir::Merge::Selection { merge }) => s.push(merge),
+            Some(crate::spirv::ir::Merge::Selection { merge, .. }) => s.push(merge),
             None => {}
         }
         match &blk.term {

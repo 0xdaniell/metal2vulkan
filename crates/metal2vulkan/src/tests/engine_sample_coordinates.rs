@@ -621,13 +621,13 @@ declare {{ <4 x float>, i8 }} @air.gather_texture_2d.v4f32(ptr addrspace(1), ptr
     )
 }
 
-/// A texture slot's pixel-coordinate factor through a runtime sampler slot is made once per pair,
-/// in the function's first block: a kernel that samples one pair at two coordinates and gathers it
-/// at a third site holds one division on every committed profile, by the size it is pushed for the
-/// slot (`PushField::TextureSize`), and no query of the image. Each site multiplies by the factor
-/// (1 for a normalized sampler), so none divides.
+/// A texture slot's pixel coordinates through a runtime sampler slot are scaled behind a branch at
+/// each site: a kernel that samples one pair at two coordinates and gathers it at a third holds
+/// three selections marked `DontFlatten`, one division in each, by the size it is pushed for the
+/// slot (`PushField::TextureSize`), and no query of the image. A normalized sampler's sites divide
+/// and multiply nothing.
 #[test]
-fn a_pairs_pixel_factor_is_made_once() {
+fn a_pairs_pixel_coordinates_are_scaled_behind_a_branch() {
     use crate::spirv_binary::parse_bytes;
     use crate::spv::Op as O;
     let bc = assemble(&pair_kernel());
@@ -653,9 +653,13 @@ fn a_pairs_pixel_factor_is_made_once() {
         };
         assert_eq!(
             (count(O::ImageQuerySizeLod), count(O::FDiv)),
-            (0, 1),
+            (0, 3),
             "{stem}: level-0 size queries and divisions"
         );
+        let kept = (crate::pipeline::testing::spirv_insts(&a.module.words).iter())
+            .filter(|i| i[0] & 0xffff == O::SelectionMerge as u32 && i[2] == 2)
+            .count();
+        assert_eq!(kept, 3, "{stem}: selections a driver must not flatten");
         let sizes = (a.interface.push.fields.iter())
             .filter(|f| matches!(f.field, PushField::TextureSize(s) if s.index == 0))
             .count();
