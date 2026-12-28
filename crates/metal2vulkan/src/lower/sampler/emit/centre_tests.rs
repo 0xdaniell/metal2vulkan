@@ -81,7 +81,9 @@ fn kernel() -> BResult<TypedModule> {
     let zero = f.u32_const(0)?;
     let zero = f.module().const_value(zero)?;
     let pixel = f.binary(BinOp::INotEqual, flag, zero)?;
-    let factor = super::pair_factor(&mut f, pixel, size, (1, 1))?;
+    let inverse = super::pair_factor(&mut f, size, (1, 1))?;
+    let one = f.f32_value(1.0)?;
+    let factor = f.select(pixel, inverse, one)?;
     let at = super::factored(&mut f, x, 1, Some(pixel), factor)?;
     for (k, v) in [factor, at].into_iter().enumerate() {
         let bits = f.convert(ConvOp::Bitcast, v, u32_)?;

@@ -891,7 +891,7 @@ fn sampled_native(
     grads: Option<(SValue, SValue)>,
 ) -> BResult<SValue> {
     let (parts, image) = sampled_parts(cx, fb, s.source, s.padded.is_some())?;
-    let si = fb.sampled_image(parts.img, parts.sampler)?;
+    let mut si = fb.sampled_image(parts.img, parts.sampler)?;
     if let SampleOp::QueryLevel { min } = &s.op {
         return query_level(cx, fb, si, *min);
     }
@@ -922,6 +922,8 @@ fn sampled_native(
     // runtime sampler slot, times the pair's factor, made once.
     if let (Pixel::Spec(n), Source::Combined(key)) = (s.pixel, s.source) {
         (coord, grad) = pair_scaled(cx, fb, s, (key, n), image, (coord, grad))?;
+        // A sampled image is consumed in the block that makes it.
+        si = fb.sampled_image(parts.img, parts.sampler)?;
     } else if let Some(spec) = pixel_coordinates(cx, fb, s)? {
         let (size, size_lanes) = base_size(cx, fb, s, si, image)?;
         let position = centre(cx, fb, s, image)?;
@@ -1109,33 +1111,23 @@ pub(super) fn plane_and_gradients(
 }
 
 /// The plane coordinate `coord` of `s`, a sampling of texture slot `key.texture` through runtime
-/// sampler slot `n`, and its gradients `grad`, as the device's normalized sampler reads them: each
-/// times the pair's factor `k`, the coordinate placed first at its texel's centre `floor(x) + 0.5`
-/// where `s`'s position takes one and the slot's word states it ([`PixelPosition::TexelBySpec`]: a
-/// nearest pixel sampler of one isotropic level; [`PixelPosition::Texel`], an integer texture:
-/// any pixel sampler).
+/// sampler slot `n`, and its gradients `grad`, as the device's normalized sampler reads them: as
+/// given for a normalized sampler, and where the slot's word states pixel coordinates each times
+/// `1 / N` of the texture's level-0 size `N`, the coordinate placed first at its texel's centre
+/// `floor(x) + 0.5` where `s`'s position takes one and the word states it
+/// ([`PixelPosition::TexelBySpec`]: a nearest pixel sampler of one isotropic level;
+/// [`PixelPosition::Texel`], an integer texture: any pixel sampler).
 ///
-/// `k` is `1 / N` of the texture's level-0 size `N` where the slot's word states pixel
-/// coordinates, else 1, and both it and the word's tests are made once per pair, in the function's
-/// first block ([`EmitCx::pixel_pair`]): one size query, one division and two tests for every site
-/// of the pair. A pixel sampler's coordinate is the product with the reciprocal, where it was the
-/// quotient: within `PrecisionNote::PixelSamplerScaling`. At the centre the product reads the same
-/// texel: its relative error, the division's and the product's rounding, is a few units of
-/// `2^-24`, which moves `(i + 0.5) · k · N` by under `2^-8` of a texel on every size up to Metal's
-/// largest, 16,384, against the half texel to either edge.
-///
-/// A normalized sampler's coordinate and gradients are each times 1: the value itself but for two
-/// classes. A subnormal may come back a zero: the translation declares no 32-bit denormal mode, so
-/// Vulkan lets any device's `OpFMul` flush one, as RADV's does on the RX 7900 XTX and 780M. A NaN
-/// or an infinity may come back as anything: without a 32-bit `SignedZeroInfNanPreserve` Vulkan
-/// lets the product assume its operands finite, as it lets an image instruction on every entry, so
-/// the sample at one is the device's either way. Neither departs from documented Metal: its
-/// `numeric_limits<float>` (`metal_limits`) gives `has_denorm` as indeterminate, `denorm_min()` as
-/// `FLT_MIN` and no signalling NaN, and its sampler reads a subnormal normalized coordinate as a
-/// zero before addressing (`PrecisionNote::DeviceSampling`), as a flushed one reads. A flush moves
-/// a footprint by under `2^-111` texels on a texture of 16,384 (Metal's largest), which an `f32`
-/// footprint shows only below `2^-86` texels: a level of detail below -70 with or without it, even
-/// with Metal's largest `lodBias` (15.999), so both clamp to the same level and filter.
+/// The word is a push field, one value over the draw, so the scaling is a branch the driver is
+/// told to keep ([`FunctionBuilder::if_uniform`]): nearly every sampler is normalized, and as a
+/// factor of 1 every invocation of every sample computed two divisions, a floor and the selects
+/// (Maps' ground on a Radeon 610M: a frame 9.9 ms, 8.4 as a branch). The word's tests are made once
+/// per pair, in the function's first block ([`EmitCx::pixel_pair`]). A pixel sampler's coordinate
+/// is the product with the reciprocal, where it was the quotient: within
+/// `PrecisionNote::PixelSamplerScaling`. At the centre the product reads the same texel: its
+/// relative error, the division's and the product's rounding, is a few units of `2^-24`, which
+/// moves `(i + 0.5) · k · N` by under `2^-8` of a texel on every size up to Metal's largest,
+/// 16,384, against the half texel to either edge.
 fn pair_scaled(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
@@ -1152,18 +1144,6 @@ fn pair_scaled(
         SamplerWord::PIXEL_COORDINATES,
         PAIR_PIXEL,
     )?;
-    let size_lanes = image.plane + u8::from(image.arrayed);
-    let factor = cx.pixel_pair(fb, (key.texture, n, lanes, PAIR_FACTOR), |cx, fb| {
-        let (size, size_lanes) = match pushed_plane(cx, fb, key.texture, lanes)? {
-            Some(size) => (size, lanes),
-            None => {
-                let (img, _) = identity_image(cx, fb, key)?;
-                let zero = fb.u32_value(0)?;
-                (fb.query(ImageQuery::SizeLod(zero), img)?, size_lanes)
-            }
-        };
-        pair_factor(fb, pixel, size, (lanes, size_lanes))
-    })?;
     let centred = match s.position {
         PixelPosition::Scaled => None,
         PixelPosition::Texel => Some(pixel),
@@ -1175,15 +1155,33 @@ fn pair_scaled(
             return Err(cx.fail("a word's texel centre through a runtime sampler slot"))
         }
     };
-    let coord = factored(fb, coord, lanes, centred, factor)?;
-    let grad = match grad {
-        Some((dx, dy)) => Some((
-            factored(fb, dx, lanes, None, factor)?,
-            factored(fb, dy, lanes, None, factor)?,
-        )),
-        None => None,
-    };
-    Ok((coord, grad))
+    let mut given = vec![coord];
+    given.extend(grad.iter().flat_map(|&(dx, dy)| [dx, dy]));
+    let pixels = given.clone();
+    let scaled: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, cx| {
+        let (size, size_lanes) = match pushed_plane(cx, fb, key.texture, lanes)? {
+            Some(size) => (size, lanes),
+            None => {
+                let (img, _) = identity_image(cx, fb, key)?;
+                let zero = fb.u32_value(0)?;
+                let size = fb.query(ImageQuery::SizeLod(zero), img)?;
+                (size, image.plane + u8::from(image.arrayed))
+            }
+        };
+        let factor = pair_factor(fb, size, (lanes, size_lanes))?;
+        let mut out = Vec::with_capacity(pixels.len());
+        for (i, &x) in pixels.iter().enumerate() {
+            out.push(factored(fb, x, lanes, centred.filter(|_| i == 0), factor)?);
+        }
+        Ok(ArmEnd::FallThrough(out))
+    });
+    let normalized: ArmFn<'_, EmitCx<'_>> = Box::new(move |_, _| Ok(ArmEnd::FallThrough(given)));
+    let Merged(merged) = fb.if_uniform(cx, pixel, scaled, Some(normalized))?;
+    match merged[..] {
+        [coord] => Ok((coord, None)),
+        [coord, dx, dy] => Ok((coord, Some((dx, dy)))),
+        _ => Err(cx.fail("a pair's coordinate without its merged value")),
+    }
 }
 
 /// The base level's size `s` scales or clamps its plane coordinate by, and its components: the
@@ -1234,17 +1232,15 @@ fn pushed_plane(
     }
 }
 
-/// A pair's factor ([`pair_scaled`]) of `lanes` floats: `1 / N` of the level-0 size `size`
-/// (`size_lanes` components, the plane's first) where `bool` `pixel` holds, else 1.
+/// A pixel pair's factor ([`pair_scaled`]) of `lanes` floats: `1 / N` of the level-0 size `size`
+/// (`size_lanes` components, the plane's first).
 pub(super) fn pair_factor(
     fb: &mut FunctionBuilder<'_>,
-    pixel: SValue,
     size: SValue,
     (lanes, size_lanes): (u8, u8),
 ) -> BResult<SValue> {
     let one = f32_splat(fb, 1f32.to_bits(), lanes)?;
-    let inverse = scale(fb, one, size, lanes, size_lanes)?;
-    fb.select(pixel, inverse, one)
+    scale(fb, one, size, lanes, size_lanes)
 }
 
 /// `x` (`lanes` floats), placed at its texel's centre where `bool` `centred` is given and holds,
@@ -1263,14 +1259,11 @@ pub(super) fn factored(
     fb.binary(BinOp::FMul, at, factor)
 }
 
-/// The factor [`pair_scaled`] makes once per pair ([`EmitCx::pixel_pair`]), by the sites' plane
-/// lanes.
-const PAIR_FACTOR: u8 = 0;
 /// The test of the slot's word for pixel coordinates, made once per pair.
-const PAIR_PIXEL: u8 = 1;
+const PAIR_PIXEL: u8 = 0;
 /// The test of the slot's word for a nearest pixel sampler of one isotropic level, made once per
 /// pair.
-const PAIR_NEAREST: u8 = 2;
+const PAIR_NEAREST: u8 = 1;
 
 /// Part `part` of texture slot `texture`'s pair with runtime sampler slot `n`: whether the slot's
 /// word masked by `mask` states a pixel sampler ([`word_states`]), tested once per pair.

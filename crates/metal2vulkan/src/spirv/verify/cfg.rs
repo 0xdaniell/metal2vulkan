@@ -74,7 +74,7 @@ impl Layout {
             let from = BlockId::new(i as u32);
             let f = func_of(m, b.func)?;
             let merge_targets = match b.merge {
-                Some(Merge::Selection { merge }) => [Some(merge), None],
+                Some(Merge::Selection { merge, .. }) => [Some(merge), None],
                 Some(Merge::Loop { merge, cont }) => [Some(merge), Some(cont)],
                 None => [None, None],
             };
@@ -562,10 +562,10 @@ fn collect_constructs(ctx: &FnCtx<'_>, cons: &mut ModuleConstructs) -> Result<()
         let blk = block_of(ctx.m, *b)?;
         let (merge, cont, kind) = match (blk.merge, &blk.term) {
             (None, _) => continue,
-            (Some(Merge::Selection { merge }), Terminator::Switch { .. }) => {
+            (Some(Merge::Selection { merge, .. }), Terminator::Switch { .. }) => {
                 (merge, None, Kind::Switch)
             }
-            (Some(Merge::Selection { merge }), _) => (merge, None, Kind::If),
+            (Some(Merge::Selection { merge, .. }), _) => (merge, None, Kind::If),
             (Some(Merge::Loop { merge, cont }), _) => (merge, Some(cont), Kind::Loop),
         };
         let start = u32::try_from(p).unwrap_or(NONE);

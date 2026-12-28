@@ -146,7 +146,7 @@ fn spine(m: &TypedModule, first: BlockId) -> Vec<BlockId> {
     let mut at = first;
     while let Some(block) = m.blocks.get(at.index()) {
         let next = match (block.merge, &block.term) {
-            (Some(Merge::Selection { merge }), _) => merge,
+            (Some(Merge::Selection { merge, .. }), _) => merge,
             (None, Terminator::Branch(to)) => match m.blocks.get(to.index()).map(|b| b.merge) {
                 Some(Some(Merge::Loop { merge, .. })) => merge,
                 Some(_) if entered.get(to.index()) == Some(&1) => *to,

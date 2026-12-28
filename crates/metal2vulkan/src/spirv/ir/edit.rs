@@ -441,8 +441,9 @@ impl TypedModule {
                 }
             }
             b.merge = match b.merge {
-                Some(Merge::Selection { merge }) => Some(Merge::Selection {
+                Some(Merge::Selection { merge, uniform }) => Some(Merge::Selection {
                     merge: block(merge),
+                    uniform,
                 }),
                 Some(Merge::Loop { merge, cont }) => Some(Merge::Loop {
                     merge: block(merge),

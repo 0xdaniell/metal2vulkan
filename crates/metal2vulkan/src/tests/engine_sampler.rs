@@ -336,17 +336,16 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
 !6 = !{i32 2, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}
 "#;
 
-/// An implicit sample through a runtime sampler slot is one sample instruction and no branch on
+/// An implicit sample through a runtime sampler slot is one sample instruction and one branch on
 /// every committed profile: the bound state's pixel coordinates reach the device's normalized
-/// sampler as the coordinate times a factor the slot's word chooses in ALU (the size's reciprocal,
-/// or 1), with no second sample (`PrecisionNote::PixelSamplerScaling`), and an extended-range
-/// texture's codes are
+/// sampler scaled by the size's reciprocal behind a branch on the slot's word, which holds no
+/// sample (`PrecisionNote::PixelSamplerScaling`), and an extended-range texture's codes are
 /// decoded in ALU and selected by the slot's word (`lower::texture::extended_unorm`), with no
 /// selection or phi. A form that sampled a second time where the word reads pixel coordinates and
 /// one that branched on the word at each site together took one fragment shader of several hundred
 /// such sites from 161,140 words to 315,131.
-/// Where the profile has no native null descriptors the guard of the texture's occupancy is the one
-/// branch.
+/// The branch here holds the scaling alone. Where the profile has no native null descriptors the
+/// guard of the texture's occupancy is the other branch.
 #[test]
 fn a_runtime_samplers_implicit_sample_is_one_sample() {
     let bc = assemble(SLOT_SAMPLE_FRAGMENT);
@@ -356,8 +355,8 @@ fn a_runtime_samplers_implicit_sample_is_one_sample() {
         assert_eq!(count(&a, OP_IMAGE_SAMPLE_EXPLICIT_LOD), 0, "{stem}");
         assert_eq!(count(&a, OP_IMAGE_GATHER), 0, "{stem}");
         let guard = usize::from(!p.fields().descriptors.null_descriptor);
-        assert_eq!(count(&a, OP_SELECTION_MERGE), guard, "{stem}");
-        assert_eq!(count(&a, OP_PHI), guard, "{stem}");
+        assert_eq!(count(&a, OP_SELECTION_MERGE), 1 + guard, "{stem}");
+        assert_eq!(count(&a, OP_PHI), 1 + guard, "{stem}");
         assert_eq!(
             uncontracted_differences(&a.module.words),
             (1, 1),

@@ -478,7 +478,7 @@ fn inst_key(m: &TypedModule, node: &InstNode) -> Result<u64, Error> {
 fn tail_shape(sp: &Spine, b: &Block, at: usize, h: &mut Fnv) {
     let rel = |t: BlockId| sp.pos(t).map_or(i64::MIN, |p| p as i64 - at as i64);
     match b.merge {
-        Some(Merge::Selection { merge }) => (1u8, rel(merge), 0i64).hash(h),
+        Some(Merge::Selection { merge, uniform }) => (1u8, rel(merge), i64::from(uniform)).hash(h),
         Some(Merge::Loop { merge, cont }) => (2u8, rel(merge), rel(cont)).hash(h),
         None => (0u8, 0i64, 0i64).hash(h),
     }
@@ -622,7 +622,7 @@ fn spine(
             // spine block, inside the sequence's construct and not another arm's start.
             let next = match (&b.merge, &b.term) {
                 (
-                    Some(Merge::Selection { merge }),
+                    Some(Merge::Selection { merge, .. }),
                     Terminator::CondBranch { .. } | Terminator::Switch { .. },
                 ) => Some(*merge),
                 (None, Terminator::Branch(t)) if sp.pos(*t) == Some(lp + 1) => {
@@ -1820,8 +1820,17 @@ fn verify(
             }
             match (bj.merge, b0.merge) {
                 (None, None) => {}
-                (Some(Merge::Selection { merge: x }), Some(Merge::Selection { merge: y })) => {
-                    if !same_target(x, y) {
+                (
+                    Some(Merge::Selection {
+                        merge: x,
+                        uniform: u,
+                    }),
+                    Some(Merge::Selection {
+                        merge: y,
+                        uniform: v,
+                    }),
+                ) => {
+                    if u != v || !same_target(x, y) {
                         return Ok(None);
                     }
                 }
@@ -2509,7 +2518,10 @@ fn apply(m: &mut TypedModule, plan: &Plan) -> Result<(), Error> {
     )?;
     {
         let eb = block_mut(m, plan.e)?;
-        eb.merge = Some(Merge::Selection { merge: x });
+        eb.merge = Some(Merge::Selection {
+            merge: x,
+            uniform: false,
+        });
         eb.term = Terminator::CondBranch {
             cond: done,
             t: brk,
@@ -2920,7 +2932,10 @@ fn split_by_trip(
     }
     {
         let bl = block_mut(m, b)?;
-        bl.merge = Some(Merge::Selection { merge: y });
+        bl.merge = Some(Merge::Selection {
+            merge: y,
+            uniform: false,
+        });
         bl.term = Terminator::Switch {
             sel: iv,
             default,

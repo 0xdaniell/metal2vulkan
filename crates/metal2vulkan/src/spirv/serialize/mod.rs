@@ -1603,8 +1603,10 @@ impl Ser<'_> {
             }
         }
         match b.merge {
-            Some(Merge::Selection { merge }) => {
-                w.inst(Op::SelectionMerge, &[self.ids.block(merge)?, 0])?
+            Some(Merge::Selection { merge, uniform }) => {
+                const DONT_FLATTEN: u32 = 2;
+                let control = if uniform { DONT_FLATTEN } else { 0 };
+                w.inst(Op::SelectionMerge, &[self.ids.block(merge)?, control])?
             }
             Some(Merge::Loop { merge, cont }) => {
                 // What the loop asks of the driver's unrolling (`Unrolling`).

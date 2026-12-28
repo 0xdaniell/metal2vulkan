@@ -161,6 +161,28 @@ impl FunctionBuilder<'_> {
         t: ArmFn<'_, C>,
         f: Option<ArmFn<'_, C>>,
     ) -> BResult<Merged> {
+        self.selection(ctx, (c, false), t, f)
+    }
+
+    /// [`if_`](Self::if_) on a bool that is one value over the draw or dispatch (a push field's
+    /// test): kept a branch, whose arm not taken costs no invocation anything.
+    pub fn if_uniform<C>(
+        &mut self,
+        ctx: &mut C,
+        c: Value,
+        t: ArmFn<'_, C>,
+        f: Option<ArmFn<'_, C>>,
+    ) -> BResult<Merged> {
+        self.selection(ctx, (c, true), t, f)
+    }
+
+    fn selection<C>(
+        &mut self,
+        ctx: &mut C,
+        (c, uniform): (Value, bool),
+        t: ArmFn<'_, C>,
+        f: Option<ArmFn<'_, C>>,
+    ) -> BResult<Merged> {
         const OP: crate::spv::Op = crate::spv::Op::BranchConditional;
         let header = self.open_construct()?;
         match self.num(c)? {
@@ -175,7 +197,7 @@ impl FunctionBuilder<'_> {
         };
         let m = self.module().new_block(func)?;
         self.terminate(
-            Some(Merge::Selection { merge: m }),
+            Some(Merge::Selection { merge: m, uniform }),
             Terminator::CondBranch {
                 cond: c,
                 t: tb,
@@ -319,7 +341,10 @@ impl FunctionBuilder<'_> {
         let db = self.module().new_block(func)?;
         let m = self.module().new_block(func)?;
         self.terminate(
-            Some(Merge::Selection { merge: m }),
+            Some(Merge::Selection {
+                merge: m,
+                uniform: false,
+            }),
             Terminator::Switch {
                 sel,
                 default: db,
