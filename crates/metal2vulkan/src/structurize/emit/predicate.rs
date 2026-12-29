@@ -614,7 +614,8 @@ fn stmt<E: CodeEmitter>(
         | Stmt::Jump(_)
         | Stmt::SetSel { .. }
         | Stmt::SetPending(_)
-        | Stmt::ClearPending(_) => Err(BuildError::Control(ControlRule::NoCurrentBlock)),
+        | Stmt::ClearPending(_)
+        | Stmt::ResetPending(_) => Err(BuildError::Control(ControlRule::NoCurrentBlock)),
     }
 }
 

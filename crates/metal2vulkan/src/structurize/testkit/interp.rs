@@ -342,6 +342,12 @@ pub fn run_tree(
                     pending = 0;
                 }
             }
+            Stmt::ResetPending(label) => {
+                if pending != label.pending_value() {
+                    quiet("reset", pending)?;
+                }
+                pending = 0;
+            }
             Stmt::GuardPending(body) => {
                 if pending == 0 {
                     next = Some(*body);

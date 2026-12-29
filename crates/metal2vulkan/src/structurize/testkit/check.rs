@@ -5,7 +5,7 @@
 //!   orphaned, and children precede parents.
 //! - No duplication: every expected original block is in exactly one `Code`, and no other block
 //!   is.
-//! - P7 is complete: no `Block` or `Jump` is left; `SetPending`, `ClearPending`, and
+//! - P7 is complete: no `Block` or `Jump` is left; `SetPending`, `ClearPending`, `ResetPending`, and
 //!   `GuardPending` appear only with a `pending` variable, which no `SetSel` or `Dispatch` uses.
 //! - `Break`/`Continue` only inside a `Loop`; every selector index is in range; `Dispatch` has
 //!   arms; switch cases have literals, distinct across the switch.
@@ -93,7 +93,10 @@ pub fn check_structured(s: &Structured, originals: &BTreeSet<BlockId>) -> Result
             Stmt::Block { .. } | Stmt::Jump(_) => {
                 return Err(format!("{id:?}: P6 statement {st:?} left after P7"));
             }
-            Stmt::SetPending(_) | Stmt::ClearPending(_) | Stmt::GuardPending(_)
+            Stmt::SetPending(_)
+            | Stmt::ClearPending(_)
+            | Stmt::ResetPending(_)
+            | Stmt::GuardPending(_)
                 if s.pending.is_none() =>
             {
                 return Err(format!("{id:?}: {st:?} without a pending variable"));

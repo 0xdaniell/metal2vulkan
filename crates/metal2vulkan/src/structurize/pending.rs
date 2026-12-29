@@ -8,7 +8,8 @@
 //!   out of the arms reaches `code(Y)`.
 //! - **Non-tail jump.** `SetPending(Y)`, then fall out. Every `Seq` position after a statement
 //!   that may finish with a label pending becomes `GuardPending(rest)`
-//!   (`if pending == NONE { rest }`), and `Block(Y, S)` becomes `Seq[S, ClearPending(Y)]`.
+//!   (`if pending == NONE { rest }`), and `Block(Y, S)` becomes `Seq[S, ClearPending(Y)]`, or
+//!   `Seq[S, ResetPending(Y)]` where no label other than `Y` may be pending after `S`.
 //!   `code(Y)` itself is guarded exactly when a label other than `Y` may still be pending after
 //!   the clear, which falls out of the same rule one `Seq` up.
 //!
@@ -24,7 +25,11 @@
 //! Three linear passes over the P6 arena (parents before children to hand down the tail label and
 //! depth; children before parents for the minimum; children before parents to rebuild), and the
 //! output adds at most one `GuardPending` and one `Seq` per `Seq` position and one `ClearPending`
-//! per label.
+//! or `ResetPending` per label.
+//!
+//! `ResetPending` stores a constant, so it ends the chain of selects that one `ClearPending` after
+//! another makes of `pending`. NVIDIA's compiler follows every path through that chain: a kernel
+//! that inlined 16 calls with early returns, one `Block` each, took it over 4 GB and minutes.
 
 use super::cfg::{at, at_mut, with_scratch, Charged};
 use super::loops::NONE;
@@ -142,7 +147,10 @@ fn lower(
                     *at_mut(&mut used, label.index())? = true;
                 }
             }
-            Stmt::SetPending(_) | Stmt::ClearPending(_) | Stmt::GuardPending(_) => {
+            Stmt::SetPending(_)
+            | Stmt::ClearPending(_)
+            | Stmt::ResetPending(_)
+            | Stmt::GuardPending(_) => {
                 return Err(invariant("P7 input already holds pending statements"));
             }
             Stmt::Code(_)
@@ -218,7 +226,15 @@ fn lower(
             Stmt::Block { label, body } => {
                 let body = *at(&new_of, body.index())?;
                 if *at(&used, label.index())? {
-                    let clear = out.push(meter, Stmt::ClearPending(*label))?;
+                    // `pending` is `NONE` at the block's start (a guard skips the block otherwise), so
+                    // after it only the targets of the non-tail jumps inside can be pending.
+                    let others = *at(&min_target, id.index())? < depth;
+                    let clear = if others {
+                        Stmt::ClearPending(*label)
+                    } else {
+                        Stmt::ResetPending(*label)
+                    };
+                    let clear = out.push(meter, clear)?;
                     Some(match body {
                         Some(b) => out.seq(meter, &[b, clear])?,
                         None => clear,
@@ -282,7 +298,10 @@ fn lower(
             | Stmt::Continue
             | Stmt::Return(_)
             | Stmt::Unreachable) => Some(out.push(meter, leaf.clone())?),
-            Stmt::SetPending(_) | Stmt::ClearPending(_) | Stmt::GuardPending(_) => {
+            Stmt::SetPending(_)
+            | Stmt::ClearPending(_)
+            | Stmt::ResetPending(_)
+            | Stmt::GuardPending(_) => {
                 return Err(invariant("P7 input already holds pending statements"));
             }
         };
