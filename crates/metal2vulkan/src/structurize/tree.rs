@@ -103,6 +103,9 @@ pub enum Stmt {
     SetPending(Label),
     /// `pending = (pending == label) ? NONE : pending`, branch-free.
     ClearPending(Label),
+    /// `pending = NONE`, where `pending` is `label` or `NONE`: a [`Stmt::ClearPending`] at which no other
+    /// label can be pending.
+    ResetPending(Label),
     /// `if pending == NONE { body }`.
     GuardPending(StmtId),
     /// Return from the entry.

@@ -104,7 +104,9 @@ fn a_jump_past_another_merge_goes_through_pending() {
     let s = structured(&[vec![1, 4], vec![2, 3], vec![5], vec![4], vec![5], vec![]]);
     assert!(s.pending.is_some());
     assert_eq!(count(&s, |st| matches!(st, Stmt::SetPending(_))), 1);
-    assert_eq!(count(&s, |st| matches!(st, Stmt::ClearPending(_))), 1);
+    // the only label that can be pending where it is cleared: a plain store
+    assert_eq!(count(&s, |st| matches!(st, Stmt::ResetPending(_))), 1);
+    assert_eq!(count(&s, |st| matches!(st, Stmt::ClearPending(_))), 0);
     assert_eq!(count(&s, |st| matches!(st, Stmt::GuardPending(_))), 1);
     assert_eq!(s.selectors, 1);
 }

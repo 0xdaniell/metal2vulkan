@@ -14,6 +14,7 @@
 //! | `Break` / `Continue` | `break_` / `continue_` of the innermost loop |
 //! | `SetSel` / `SetPending` | a store of the constant |
 //! | `ClearPending(Y)` | `pending = (pending == Y) ? 0 : pending`, branch-free |
+//! | `ResetPending(Y)` | a store of `0` |
 //! | `GuardPending(s)` | `if_(pending == 0, s)` |
 //! | `Return(v)` | [`CodeEmitter::on_return`] |
 //! | `Unreachable` | `OpUnreachable` |
@@ -251,7 +252,10 @@ fn check_tree(s: &Structured, meter: &mut Meter) -> Result<(), Error> {
                     return Err(invariant(format!("{id:?}: P6 statement in a P7 tree")));
                 }
                 Stmt::SetSel { sel, .. } | Stmt::Dispatch { sel, .. } => sel_ok(sel)?,
-                Stmt::SetPending(_) | Stmt::ClearPending(_) | Stmt::GuardPending(_)
+                Stmt::SetPending(_)
+                | Stmt::ClearPending(_)
+                | Stmt::ResetPending(_)
+                | Stmt::GuardPending(_)
                     if s.pending.is_none() =>
                 {
                     return Err(invariant(format!(
@@ -652,6 +656,11 @@ fn simple<E: CodeEmitter>(
             let cleared = fb.select(eq, zero, p)?;
             let ptr = cx.pending_ptr(fb)?;
             fb.store(ptr, cleared, MemAccess::default())?;
+        }
+        Stmt::ResetPending(_) => {
+            let ptr = cx.pending_ptr(fb)?;
+            let zero = cx.konst(fb, 0)?;
+            fb.store(ptr, zero, MemAccess::default())?;
         }
         Stmt::Return(v) => {
             cx.c.on_return(*v, fb)?;

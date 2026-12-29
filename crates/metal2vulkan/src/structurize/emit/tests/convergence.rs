@@ -247,6 +247,17 @@ impl Simt<'_> {
                     ..Exits::default()
                 }
             }
+            Stmt::ResetPending(label) => {
+                for &l in &mask {
+                    let pending = &mut self.lanes[l].pending;
+                    assert!(*pending == 0 || *pending == label.pending_value());
+                    *pending = 0;
+                }
+                Exits {
+                    fall: mask,
+                    ..Exits::default()
+                }
+            }
             Stmt::Return(v) => {
                 for l in mask {
                     let r = v.map(|v| self.lanes[l].value(v));
